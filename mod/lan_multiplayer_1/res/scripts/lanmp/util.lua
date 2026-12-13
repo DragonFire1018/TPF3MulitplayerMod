@@ -67,6 +67,21 @@ function util.inCircle(p, area)
   return util.dist2d(p, area) <= area.r
 end
 
+-- Text-Hash ohne Bit-Operationen (Lua 5.1), Ergebnis < 2^31
+local MOD = 2147483629
+function util.hash(s)
+  local h = 5381
+  for i = 1, #s do
+    h = (h * 33 + s:byte(i)) % MOD
+  end
+  return h
+end
+
+-- Reihenfolge-unabhängige Kombination von Hashes
+function util.hashAdd(a, b)
+  return (a + b) % MOD
+end
+
 function util.formatMoney(v)
   local neg = v < 0
   local s = string.format("%d", math.floor(math.abs(v) + 0.5))

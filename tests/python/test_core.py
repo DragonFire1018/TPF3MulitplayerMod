@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "bridge"))
 
-from tpf3mp.core import HOST_PID, SAVE_NAME, HostCore  # noqa: E402
+from tpf3mp.core import HOST_PID, MISMATCH_LIMIT, SAVE_NAME, HostCore, compare_fingerprints  # noqa: E402
 
 
 class Clock:
@@ -46,8 +46,9 @@ class HostCoreTest(unittest.TestCase):
     def test_join_pauses_host_and_requests_save(self):
         pid, out, _ = self.core.join("Ben")
         self.assertEqual(pid, "p2")
-        self.assertEqual(types(out, HOST_PID), ["pause", "save_request"])
-        self.assertEqual(to(out, HOST_PID)[1]["name"], SAVE_NAME)
+        host_types = types(out, HOST_PID)
+        self.assertEqual(host_types[-2:], ["pause", "save_request"])
+        self.assertEqual(to(out, HOST_PID)[-1]["name"], SAVE_NAME)
         self.assertIn("welcome", types(out, pid))
 
     def test_activation_unpauses_and_delivers_backlog(self):
@@ -135,6 +136,144 @@ class HostCoreTest(unittest.TestCase):
         self.assertEqual(to(out, HOST_PID)[0]["from"], pid)
         out = self.core.handle(HOST_PID, {"t": "chat", "text": "Hallo"})
         self.assertEqual(to(out, pid)[0]["fromName"], "Anna")
+
+
+
+def fingerprint(slot, edges=10, vpos=None, oh=5):
+    return {"t": "sync_check", "slot": slot, "gt": slot * 20.0,
+            "infra": {"edges": edges, "ex": 100.0, "ey": 50.0, "ez": 0.0, "eh": 1, "cons": 2, "cx": 0, "cy": 0,
+                      "ch": 2, "objs": 3, "oh": oh},
+            "fleet": {"vehicles": 4, "vh": 9, "lines": 1, "lh": 7},
+            "vpos": vpos or {"p1:v1": [0, 0]}}
+
+
+class LobbyTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.clock = Clock()
+        self.core = HostCore("Anna", players_file=os.path.join(self.tmp, "players.json"), clock=self.clock,
+                             lobby=True)
+
+    def test_join_in_lobby_does_not_sync(self):
+        pid, out, _ = self.core.join("Ben")
+        self.assertNotIn("save_request", types(out, HOST_PID))
+        welcome = to(out, pid)[0]
+        self.assertEqual(welcome["t"], "welcome")
+        self.assertFalse(welcome["started"])
+        self.assertEqual(self.core.players[pid].state(), "Lobby")
+
+    def test_settings_ready_and_start(self):
+        pid, _, _ = self.core.join("Ben")
+        self.assertFalse(self.core.all_ready())
+        out = self.core.handle(pid, {"t": "lobby", "company": "Ben Bahn AG", "color": [0, 0, 1], "ready": True})
+        plist = to(out, pid)[0]["players"]
+        ben = [p for p in plist if p["id"] == pid][0]
+        self.assertEqual(ben["company"], "Ben Bahn AG")
+        self.assertEqual(ben["color"], [0.0, 0.0, 1.0])
+        self.assertTrue(ben["ready"])
+        self.assertTrue(self.core.all_ready())
+        # Nur der Gastgeber darf starten
+        self.assertEqual(self.core.handle(pid, {"t": "start_game"}), [])
+        out = self.core.handle(HOST_PID, {"t": "start_game"})
+        self.assertTrue(self.core.started)
+        self.assertIn("save_request", types(out, HOST_PID))
+        self.assertIn("pause", types(out, HOST_PID))
+        # Einstellungen bleiben dauerhaft
+        core2 = HostCore("Anna", players_file=os.path.join(self.tmp, "players.json"), clock=self.clock, lobby=True)
+        pid2, _, _ = core2.join("Ben")
+        self.assertEqual(core2.players[pid2].company, "Ben Bahn AG")
+
+    def test_drop_in_after_start(self):
+        self.core.start_game()
+        pid, out, _ = self.core.join("Carla")
+        self.assertIn("save_request", types(out, HOST_PID))
+        self.assertTrue(to(out, pid)[0]["started"])
+
+    def test_different_default_colors(self):
+        p2, _, _ = self.core.join("Ben")
+        p3, _, _ = self.core.join("Carla")
+        colors = [p.color for p in self.core.players.values()]
+        self.assertEqual(len({tuple(c) for c in colors}), 3)
+
+
+class DesyncTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.clock = Clock()
+        self.core = HostCore("Anna", players_file=os.path.join(self.tmp, "players.json"), clock=self.clock)
+        self.pid, _ = HostCoreTest.join_and_sync(self)
+
+    # join_and_sync braucht assert-Methoden – DesyncTest ist ein TestCase
+    def test_matching_fingerprints(self):
+        self.core.handle(HOST_PID, fingerprint(3))
+        out = self.core.handle(self.pid, fingerprint(3, vpos={"p1:v1": [30, 40]}))
+        st = to(out, self.pid)[0]
+        self.assertEqual(st["t"], "sync_status")
+        self.assertTrue(st["ok"])
+        self.assertAlmostEqual(st["drift"], 50)
+
+    def test_order_independent(self):
+        out = self.core.handle(self.pid, fingerprint(4))
+        self.assertEqual(out, [])
+        out = self.core.handle(HOST_PID, fingerprint(4))
+        self.assertTrue(to(out, self.pid)[0]["ok"])
+
+    def test_desync_triggers_resync(self):
+        for i in range(MISMATCH_LIMIT):
+            self.core.handle(HOST_PID, fingerprint(10 + i))
+            out = self.core.handle(self.pid, fingerprint(10 + i, edges=9))
+        st = [m for m in to(out, self.pid) if m["t"] == "sync_status"][0]
+        self.assertTrue(st["desync"])
+        self.assertIn("save_request", types(out, HOST_PID))
+        self.assertFalse(self.core.players[self.pid].active)
+        self.assertEqual(self.core.desyncs, 1)
+
+    def test_single_mismatch_tolerated(self):
+        self.core.handle(HOST_PID, fingerprint(1))
+        out = self.core.handle(self.pid, fingerprint(1, oh=6))
+        self.assertFalse(to(out, self.pid)[0]["ok"])
+        self.core.handle(HOST_PID, fingerprint(2))
+        out = self.core.handle(self.pid, fingerprint(2))
+        self.assertTrue(to(out, self.pid)[0]["ok"])
+        self.assertTrue(self.core.players[self.pid].active)
+
+    def test_ops_in_flight_are_not_a_desync(self):
+        out = self.core.handle(HOST_PID, {"t": "op", "lseq": 1, "kind": "build", "data": {}})
+        g = out[0][1]["gseq"]
+        self.core.handle(HOST_PID, fingerprint(7, edges=11))
+        # Mitspieler hat den Bau noch nicht ausgeführt -> kein Vergleich
+        out = self.core.handle(self.pid, fingerprint(7, edges=10) | {"applied": g - 1})
+        self.assertEqual(out, [])
+        # Beim nächsten Takt ist er ausgeführt -> Vergleich
+        self.core.handle(HOST_PID, fingerprint(8, edges=11))
+        out = self.core.handle(self.pid, fingerprint(8, edges=11) | {"applied": g})
+        self.assertTrue(to(out, self.pid)[0]["ok"])
+        # Eigener Bau des Mitspielers, den der Gastgeber noch nicht hat
+        out = self.core.handle(self.pid, {"t": "op", "lseq": 1, "kind": "build", "data": {}})
+        g2 = out[0][1]["gseq"]
+        self.core.handle(HOST_PID, fingerprint(9, edges=11) | {"applied": g2 - 1})
+        out = self.core.handle(self.pid, fingerprint(9, edges=12) | {"applied": g})
+        self.assertEqual(out, [])
+
+    def test_vehicle_drift(self):
+        same, reason, drift = compare_fingerprints(fingerprint(1), fingerprint(1, vpos={"p1:v1": [1000, 0]}))
+        self.assertFalse(same)
+        self.assertIn("Fahrzeuge", reason)
+
+    def test_ack_and_speed_relayed_to_host(self):
+        out = self.core.handle(self.pid, {"t": "ack", "gt": 12.5})
+        m = to(out, HOST_PID)[0]
+        self.assertEqual((m["t"], m["from"], m["gt"]), ("ack", self.pid, 12.5))
+        out = self.core.handle(self.pid, {"t": "speed_request", "speed": 2})
+        self.assertEqual(to(out, HOST_PID)[0]["fromName"], "Ben")
+        self.assertEqual(self.core.handle(HOST_PID, {"t": "ack", "gt": 1}), [])
+
+    def test_terrain_op_and_vehicle_config_owner(self):
+        out = self.core.handle(self.pid, {"t": "op", "lseq": 1, "kind": "terrain", "data": {}})
+        self.assertEqual(types(out, HOST_PID), ["op"])
+        out = self.core.handle(self.pid, {"t": "op", "lseq": 2, "kind": "fleet",
+                                          "data": {"op": "vehicle.config", "nid": "p1:v1"}})
+        self.assertEqual(types(out, self.pid), ["reject"])
 
 
 if __name__ == "__main__":

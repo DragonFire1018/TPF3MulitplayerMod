@@ -2,6 +2,11 @@
 -- Wird vom End-to-End-Test (tests/python/test_e2e.py) zusammen mit zwei
 -- echten Bridges gestartet.
 --
+-- Ablauf: Lobby -> Start -> Karte übertragen -> gemeinsames Bauen (Gleise,
+-- Bahnhof, Asset, Oberleitung, Signale, Wegpunkt, Gelände) -> eigene Linien
+-- und Fahrzeuge -> Tempo-Wunsch des Mitspielers -> künstlicher Desync beim
+-- Mitspieler -> automatische Neusynchronisation.
+--
 --   lua5.1 tests/lua/sim_player.lua <host|client> <austauschordner> <spielstandordner> <ausgabe.json> <dauer_s>
 package.path = "mod/lan_multiplayer_1/res/scripts/?.lua;tests/lua/?.lua;" .. package.path
 
@@ -15,7 +20,7 @@ local DT = 0.05
 local world, session
 local function newSession(store)
   session = Session.new({ api = world:api(), fs = io, dir = exDir, store = store or {},
-    config = { startCapital = 1000000 } })
+    config = { startCapital = 1000000, syncPeriod = 3 } })
 end
 
 if role == "host" then
@@ -32,6 +37,8 @@ newSession()
 
 local done = {}
 local activeAt = nil
+local resyncs, desyncInjected, reloads = 0, nil, 0
+local syncFrames, activeFrames = 0, 0
 local function once(name, cond, fn)
   if not done[name] and cond then done[name] = true; fn() end
 end
@@ -66,11 +73,19 @@ while world.clockValue < duration do
   -- Laden eines empfangenen Spielstands simulieren (wie im Spiel: alles neu)
   if world.reloadRequested then
     local name = world.reloadRequested
-    world = W.load(saveDir .. "/" .. name .. ".sav", { saveDir = saveDir, idShift = 1000 })
+    resyncs = resyncs + session.stats.resyncs
+    local clockValue = world.clockValue
+    world = W.load(saveDir .. "/" .. name .. ".sav", { saveDir = saveDir, idShift = 1000 * (reloads + 1) })
+    world.clockValue = clockValue
+    reloads = reloads + 1
     newSession(world.persisted)
   end
 
   if session:isActive() and session.started and not activeAt then activeAt = t end
+  if role == "client" and session:isActive() and session.started and activeAt and t > activeAt + 2 then
+    activeFrames = activeFrames + 1
+    if session.timesync.state:find("^synchron") then syncFrames = syncFrames + 1 end
+  end
   local others = 0
   for _, p in ipairs((session:status() or {}).players or {}) do
     if p.id ~= session:playerId() and p.active then others = others + 1 end
@@ -87,6 +102,16 @@ while world.clockValue < duration do
         local line = world:createLineLocal("Host-Linie", { findCon("station", 0, 0), findCon("station", 1000, 0) })
         local v = world:buyVehicleLocal(findCon("depot", 50, 50), { { model = "host_lok.mdl" } }, 200000)
         world.vehicles[v].line = line
+      end)
+      once("asset", t > done.clientInAt + 2.0, function()
+        local _, param = world:buildConstruction("asset/tree_group_large.con", { x = 300, y = 300 }, 500,
+          { density = 3 })
+        localEvent("constructionBuilder", param)
+      end)
+      once("catenary", t > done.clientInAt + 3.0, function()
+        local e = world:findEdgeBetween({ x = 0, y = 0 }, { x = 1000, y = 0 })
+        local _, param = world:upgradeEdge(e, { catenary = true })
+        localEvent("trackBuilder", param)
       end)
       -- Regelverstoß: Fahrzeug des Mitspielers auf eigene Linie setzen
       once("steal", t > done.clientInAt + 6.0 and vehicleOfOwner("p2") ~= nil, function()
@@ -107,6 +132,26 @@ while world.clockValue < duration do
         local v = world:buyVehicleLocal(findCon("depot", 50, 50), { { model = "client_bus.mdl" } }, 100000)
         world.vehicles[v].line = line
       end)
+      once("signals", t > activeAt + 4.0, function()
+        -- Signale und Wegpunkt auf das Gleis des Gastgebers
+        local e = world:findEdgeBetween({ x = 1000, y = 0 }, { x = 1000, y = 800 })
+        localEvent("trackBuilder", world:placeObject(e, 0.3, "railroad/signal_new_block.mdl", true, "SIGNAL"))
+        localEvent("trackBuilder", world:placeObject(e, 0.7, "railroad/signal_path_new.mdl", false, "SIGNAL", true))
+        localEvent("trackBuilder", world:placeObject(e, 0.5, "railroad/waypoint.mdl", true, "WAYPOINT"))
+      end)
+      once("terrain", t > activeAt + 5.0, function()
+        localEvent("terrainBuilder", world:terraform({ x = 600, y = 600 }, 25, 5))
+      end)
+      once("speed", t > activeAt + 6.0, function()
+        world.speed = 2        -- Spieler klickt auf "schneller" -> Wunsch an den Gastgeber
+      end)
+      -- Künstlicher Desync: ein Gleis verschwindet nur hier, ohne Meldung
+      once("desync", t > activeAt + 10.0, function()
+        local e = world:findEdgeBetween({ x = 1000, y = 800 }, { x = 1500, y = 800 })
+        world:removeEdge(e)
+        session.infra:scanArea({ x = 1250, y = 800, r = 300 }, true)
+        desyncInjected = t
+      end)
     end
     world.cursor = { x = 1200, y = 700, z = 0 }
   end
@@ -123,5 +168,8 @@ f:write(json.encode({
   presence = presence, warnings = session.fleet.warnings, sync = vm.sync, gt = world.gt,
   timediff = session.timesync.lastDiff,
   logs = session.logLines, owners = session.fleet:countByOwner(),
+  resyncs = resyncs + session.stats.resyncs, reloads = reloads, desyncInjected = desyncInjected,
+  syncRatio = activeFrames > 0 and syncFrames / activeFrames or 0,
+  userSpeed = session:isHost() and session.pacer.userSpeed or session.timesync.hostSpeed,
 }))
 f:close()

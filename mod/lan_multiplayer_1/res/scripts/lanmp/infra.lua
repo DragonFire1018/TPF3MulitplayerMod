@@ -1,7 +1,9 @@
--- Gemeinsame Infrastruktur: Gleise, Straßen, Bahnhöfe, Depots, Häfen, Flughäfen.
+-- Gemeinsame Infrastruktur: Gleise, Straßen, Brücken, Tunnel, Signale,
+-- Wegpunkte, Bahnhöfe, Depots, Häfen, Flughäfen, Assets.
 --
 -- Prinzip: Die Mod hält einen Cache aller vom Spieler gebauten Kanten
--- (Gleis/Straße) und Konstruktionen. Nach jeder Bauaktion (oder periodisch im
+-- (Gleis/Straße), Kanten-Objekte (Signale, Wegpunkte, Haltestellen am
+-- Straßenrand) und Konstruktionen. Nach jeder Bauaktion (oder periodisch im
 -- Kamerabereich) wird ein Bereich neu eingelesen und mit dem Cache verglichen.
 -- Die Differenz ist die lokale Änderung, die an die Mitspieler geht.
 --
@@ -17,6 +19,20 @@ local function midpoint(e)
   return { x = (e.p0.x + e.p1.x) / 2, y = (e.p0.y + e.p1.y) / 2, z = ((e.p0.z or 0) + (e.p1.z or 0)) / 2 }
 end
 
+local function less(a, b)
+  if a.x ~= b.x then return a.x < b.x end
+  if a.y ~= b.y then return a.y < b.y end
+  return (a.z or 0) < (b.z or 0)
+end
+
+local function edgeKey(p0, p1)
+  local a, b = util.rvec(p0), util.rvec(p1)
+  local s1, s2 = table.concat(a, ","), table.concat(b, ",")
+  if s2 < s1 then s1, s2 = s2, s1 end
+  return s1 .. "|" .. s2
+end
+Infra.edgeKey = edgeKey
+
 local function edgeSig(e)
   return util.signature({ util.rvec(e.p0), util.rvec(e.p1), util.rvec(e.t0 or { x = 0, y = 0, z = 0 }),
     util.rvec(e.t1 or { x = 0, y = 0, z = 0 }), e.kind, e.data })
@@ -24,6 +40,25 @@ end
 
 local function conSig(c)
   return util.signature({ c.fileName, util.rvec(c.pos), c.params })
+end
+
+-- Kanten-Objekt normalisieren: Endpunkte sortiert, param/Seite entsprechend
+local function normObject(e, o)
+  local p0, p1, param, left = e.p0, e.p1, o.param or 0.5, o.left and true or false
+  if less(p1, p0) then
+    p0, p1, param, left = p1, p0, 1 - param, not left
+  end
+  return { p0 = p0, p1 = p1, param = param, left = left, oneWay = o.oneWay and true or false,
+    model = o.model, kind = o.kind, name = o.name }
+end
+
+local function objectKey(o)
+  return edgeKey(o.p0, o.p1) .. "|" .. string.format("%.2f", o.param) .. "|" .. tostring(o.model) ..
+    "|" .. tostring(o.left)
+end
+
+local function objectSig(o)
+  return util.signature({ o.oneWay, o.kind, o.name })
 end
 
 -- Netzwerk-Darstellung (ohne lokale ID)
@@ -39,18 +74,26 @@ function Infra.new(api, log)
   local self = setmetatable({}, Infra)
   self.api = api
   self.log = log or function() end
-  self.edges = {}  -- lokale ID -> { rec, sig }
+  self.edges = {}    -- lokale ID -> { rec, sig }
   self.cons = {}
+  self.objects = {}  -- Objekt-Schlüssel -> { rec, sig }
   self.scanned = false
   return self
 end
 
-function Infra:storeEdge(e) self.edges[e.id] = { rec = e, sig = edgeSig(e) } end
+function Infra:storeEdge(e)
+  self.edges[e.id] = { rec = e, sig = edgeSig(e) }
+  for _, o in ipairs(e.objects or {}) do
+    local n = normObject(e, o)
+    self.objects[objectKey(n)] = { rec = n, sig = objectSig(n) }
+  end
+end
+
 function Infra:storeCon(c) self.cons[c.id] = { rec = c, sig = conSig(c) } end
 
 -- Komplettes Einlesen beim Sitzungsstart (still, ohne zu senden).
 function Infra:fullScan()
-  self.edges, self.cons = {}, {}
+  self.edges, self.cons, self.objects = {}, {}, {}
   local world = { x = 0, y = 0, r = 1e9 }
   for _, e in ipairs(self.api.getEdgesInArea(world) or {}) do
     if e.owned ~= false then self:storeEdge(e) end
@@ -59,38 +102,91 @@ function Infra:fullScan()
     if c.owned ~= false then self:storeCon(c) end
   end
   self.scanned = true
-  self.log(string.format("Infrastruktur eingelesen: %d Kanten, %d Konstruktionen",
-    util.count(self.edges), util.count(self.cons)))
+  self.log(string.format("Infrastruktur eingelesen: %d Kanten, %d Signale/Wegpunkte, %d Konstruktionen",
+    util.count(self.edges), util.count(self.objects), util.count(self.cons)))
+end
+
+local function emptyOp()
+  return { edgesAdd = {}, edgesRemove = {}, objectsAdd = {}, objectsRemove = {},
+    consAdd = {}, consRemove = {}, consUpdate = {} }
+end
+
+function Infra.isEmpty(op)
+  return #op.edgesAdd + #op.edgesRemove + #op.objectsAdd + #op.objectsRemove
+    + #op.consAdd + #op.consRemove + #op.consUpdate == 0
 end
 
 -- Bereich neu einlesen. Gibt eine Bau-Operation (oder nil) zurück.
 -- silent=true: nur Cache aktualisieren (z.B. nach Anwenden einer Fremd-Operation).
 function Infra:scanArea(area, silent)
   local api = self.api
-  local op = { edgesAdd = {}, edgesRemove = {}, consAdd = {}, consRemove = {}, consUpdate = {} }
+  local op = emptyOp()
 
   -- Kanten ------------------------------------------------------------------
   local seen = {}
+  local scannedKeys = {}     -- Kanten (per Endpunkte), die jetzt im Bereich existieren
+  local addedKeys = {}       -- neu hinzugekommene Kanten (ihre Objekte gehen mit)
+  local nowObjects = {}
   for _, e in ipairs(api.getEdgesInArea(area) or {}) do
     if e.owned ~= false then
       seen[e.id] = true
+      local key = edgeKey(e.p0, e.p1)
+      scannedKeys[key] = true
       local old = self.edges[e.id]
       local sig = edgeSig(e)
       if not old then
         op.edgesAdd[#op.edgesAdd + 1] = edgeNet(e)
+        addedKeys[key] = true
       elseif old.sig ~= sig then
+        -- Ausbau (Oberleitung, Gleistyp, Straßentyp …): ersetzen
         op.edgesRemove[#op.edgesRemove + 1] = { p0 = old.rec.p0, p1 = old.rec.p1, kind = old.rec.kind }
         op.edgesAdd[#op.edgesAdd + 1] = edgeNet(e)
+        addedKeys[key] = true
       end
       self.edges[e.id] = { rec = e, sig = sig }
+      for _, o in ipairs(e.objects or {}) do
+        local n = normObject(e, o)
+        nowObjects[objectKey(n)] = n
+      end
     end
   end
+  local removedKeys = {}
   for id, entry in pairs(self.edges) do
     if not seen[id] and (util.inCircle(entry.rec.p0, area) or util.inCircle(entry.rec.p1, area)
         or util.inCircle(midpoint(entry.rec), area)) then
       if not api.entityExists(id) then
         op.edgesRemove[#op.edgesRemove + 1] = { p0 = entry.rec.p0, p1 = entry.rec.p1, kind = entry.rec.kind }
+        removedKeys[edgeKey(entry.rec.p0, entry.rec.p1)] = true
         self.edges[id] = nil
+      end
+    end
+  end
+
+  -- Kanten-Objekte (Signale, Wegpunkte …) -------------------------------------
+  for key, o in pairs(nowObjects) do
+    local old = self.objects[key]
+    local sig = objectSig(o)
+    local ek = edgeKey(o.p0, o.p1)
+    if addedKeys[ek] then
+      -- Neue/ersetzte Kante: der Empfänger baut die Kante neu, also alle
+      -- ihre Objekte mitschicken (sonst gingen Signale beim Ausbau verloren).
+      op.objectsAdd[#op.objectsAdd + 1] = o
+    elseif not old then
+      op.objectsAdd[#op.objectsAdd + 1] = o
+    elseif old.sig ~= sig then
+      op.objectsRemove[#op.objectsRemove + 1] = old.rec
+      op.objectsAdd[#op.objectsAdd + 1] = o
+    end
+    self.objects[key] = { rec = o, sig = sig }
+  end
+  for key, entry in pairs(self.objects) do
+    if not nowObjects[key] then
+      local ek = edgeKey(entry.rec.p0, entry.rec.p1)
+      if scannedKeys[ek] then
+        op.objectsRemove[#op.objectsRemove + 1] = entry.rec
+        self.objects[key] = nil
+      elseif removedKeys[ek] then
+        self.objects[key] = nil      -- geht mit der Kante weg
       end
     end
   end
@@ -144,10 +240,7 @@ function Infra:scanArea(area, silent)
     if not usedAdd[i] then op.consAdd[#op.consAdd + 1] = conNet(a) end
   end
 
-  if silent then return nil end
-  if #op.edgesAdd + #op.edgesRemove + #op.consAdd + #op.consRemove + #op.consUpdate == 0 then
-    return nil
-  end
+  if silent or Infra.isEmpty(op) then return nil end
   return op
 end
 
@@ -157,26 +250,37 @@ function Infra.opArea(op)
   local function add(p) if p then pts[#pts + 1] = util.vec(p) end end
   for _, e in ipairs(op.edgesAdd or {}) do add(e.p0); add(e.p1) end
   for _, e in ipairs(op.edgesRemove or {}) do add(e.p0); add(e.p1) end
+  for _, o in ipairs(op.objectsAdd or {}) do add(o.p0); add(o.p1) end
+  for _, o in ipairs(op.objectsRemove or {}) do add(o.p0); add(o.p1) end
   for _, c in ipairs(op.consAdd or {}) do add(c.pos) end
   for _, c in ipairs(op.consRemove or {}) do add(c.pos) end
   for _, c in ipairs(op.consUpdate or {}) do add(c.pos); add(c.match and c.match.pos) end
   return util.boundingCircle(pts, 150)
 end
 
--- Grobe Prüfsumme über die Infrastruktur (Diagnose: sind beide Welten gleich?)
-function Infra:checksum()
-  local n, sx, sy = 0, 0, 0
+-- Fingerabdruck der Infrastruktur für die Desync-Erkennung.
+-- Zahlen werden mit Toleranz verglichen (Fließkomma), Texte exakt (Hash).
+function Infra:fingerprint()
+  local fp = { edges = 0, ex = 0, ey = 0, ez = 0, eh = 0, cons = 0, cx = 0, cy = 0, ch = 0, objs = 0, oh = 0 }
   for _, e in pairs(self.edges) do
-    n = n + 1
-    sx = sx + util.round(e.rec.p0.x + e.rec.p1.x, 1)
-    sy = sy + util.round(e.rec.p0.y + e.rec.p1.y, 1)
+    local r = e.rec
+    fp.edges = fp.edges + 1
+    fp.ex = fp.ex + r.p0.x + r.p1.x
+    fp.ey = fp.ey + r.p0.y + r.p1.y
+    fp.ez = fp.ez + (r.p0.z or 0) + (r.p1.z or 0)
+    fp.eh = util.hashAdd(fp.eh, util.hash(tostring(r.kind) .. util.signature(r.data)))
   end
-  local c = 0
-  for _, k in pairs(self.cons) do
-    c = c + 1
-    sx = sx + util.round(k.rec.pos.x, 1)
+  for _, c in pairs(self.cons) do
+    fp.cons = fp.cons + 1
+    fp.cx = fp.cx + c.rec.pos.x
+    fp.cy = fp.cy + c.rec.pos.y
+    fp.ch = util.hashAdd(fp.ch, util.hash(tostring(c.rec.fileName) .. util.signature(c.rec.params)))
   end
-  return string.format("%d/%d/%d/%d", n, c, math.floor(sx) % 100000, math.floor(sy) % 100000)
+  for _, o in pairs(self.objects) do
+    fp.objs = fp.objs + 1
+    fp.oh = util.hashAdd(fp.oh, util.hash(tostring(o.rec.model) .. tostring(o.rec.left) .. tostring(o.rec.oneWay)))
+  end
+  return fp
 end
 
 return Infra

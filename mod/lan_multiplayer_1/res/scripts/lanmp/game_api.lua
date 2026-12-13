@@ -20,6 +20,9 @@
 --   buyVehicle(rec, cb(ok, id)) / sellVehicle(id, cb) / setVehicleLine(v, l, stop, cb)
 --   renameEntity(id, name, cb) / createLine(rec, cb(ok, id)) / updateLine(id, rec, cb)
 --   deleteLine(id, cb)
+--   replaceVehicle(id, config, cb)
+--   isTerrainTool(id, name, param) / captureTerrain(area) / applyTerrain(data, cb)
+--   setMarker(id, pos, r, color, filled) / clearMarker(id)
 --   eventArea(id, name, param) / persist(tbl) / saveGame(name) / getModDir() / log(msg)
 --   diagnose() -> Liste { name, ok, info }
 
@@ -157,6 +160,9 @@ local function entitiesInArea(area, typ)
   end) or {}
 end
 
+local transfToList
+local function transfToListLate(t) return transfToList(t) end
+
 local function edgeConstruction(id)
   local ok, c = pcall(function()
     return api.engine.system.streetConnectorSystem.getConstructionEntityForEdge(id)
@@ -188,6 +194,40 @@ local function readEdge(id)
       tramTrackType = st.tramTrackType,
     } or {}
   end
+  -- Brücke / Tunnel
+  pcall(function()
+    if e.type == 1 then
+      rec.data.bridge = api.res.bridgeTypeRep.getName(e.typeIndex)
+    elseif e.type == 2 then
+      rec.data.tunnel = api.res.tunnelTypeRep.getName(e.typeIndex)
+    end
+  end)
+  -- Kanten-Objekte: Signale, Wegpunkte, Haltestellen am Straßenrand
+  rec.objects = {}
+  pcall(function()
+    local p0, p1 = rec.p0, rec.p1
+    local len2 = (p1.x - p0.x) ^ 2 + (p1.y - p0.y) ^ 2
+    for _, o in ipairs(list(e.objects)) do
+      local oid, side = o[1], o[2]
+      local ok, obj = pcall(function()
+        local mil = comp(oid, "MODEL_INSTANCE_LIST")
+        local inst = mil and list(mil.fatInstances)[1]
+        local model = inst and api.res.modelRep.getName(inst.modelId)
+        local tf = inst and transfToListLate(inst.transf) or {}
+        local px, py = tf[13] or p0.x, tf[14] or p0.y
+        local param = len2 > 0 and (((px - p0.x) * (p1.x - p0.x) + (py - p0.y) * (p1.y - p0.y)) / len2) or 0.5
+        local sl = comp(oid, "SIGNAL_LIST")
+        local sig = sl and list(sl.signals)[1]
+        return {
+          entity = oid, model = model, param = math.max(0, math.min(1, param)),
+          left = side == 1 or side == true,
+          kind = sig and ((sig.type == 2) and "WAYPOINT" or "SIGNAL") or "OBJECT",
+          oneWay = sig and sig.type == 1 or false,
+        }
+      end)
+      if ok and obj and obj.model then rec.objects[#rec.objects + 1] = obj end
+    end
+  end)
   return rec
 end
 
@@ -202,7 +242,7 @@ function A.getEdgesInArea(area)
   return res
 end
 
-local function transfToList(t)
+transfToList = function(t)
   local r = {}
   local ok = pcall(function() for i = 1, 16 do r[i] = t[i] end end)
   if ok and r[16] then return r end
@@ -237,8 +277,9 @@ function A.getConstructionsInArea(area)
     local ok, rec = pcall(function()
       local c = comp(id, "CONSTRUCTION")
       if not c then return nil end
-      -- Nur vom Spieler gebaute Konstruktionen (keine Städte, Industrien)
-      if comp(id, "PLAYER_OWNED") == nil then return nil end
+      -- Nur vom Spieler gebaute Konstruktionen und Assets (keine Städte, Industrien)
+      local isAsset = type(c.fileName) == "string" and c.fileName:match("^asset/") ~= nil
+      if comp(id, "PLAYER_OWNED") == nil and not isAsset then return nil end
       local tf = transfToList(c.transf)
       local nameC = comp(id, "NAME")
       return {
@@ -325,7 +366,24 @@ local function makeEdge(e, entityId, node0, node1)
     seg.streetEdge.hasBus = e.data.hasBus and true or false
     if e.data.tramTrackType then seg.streetEdge.tramTrackType = e.data.tramTrackType end
   end
+  if e.data.bridge then
+    seg.comp.type = 1
+    seg.comp.typeIndex = api.res.bridgeTypeRep.find(e.data.bridge)
+  elseif e.data.tunnel then
+    seg.comp.type = 2
+    seg.comp.typeIndex = api.res.tunnelTypeRep.find(e.data.tunnel)
+  end
   return seg
+end
+
+local function near(a, b, tol)
+  return math.abs(a.x - b.x) + math.abs(a.y - b.y) + math.abs((a.z or 0) - (b.z or 0)) < (tol or 1.0)
+end
+
+-- Objekt-Parameter (normalisiert auf o.p0 -> o.p1) auf die echte Kantenrichtung umrechnen
+local function objectOnEdge(o, edgeRec)
+  if near(edgeRec.p0, o.p0) then return o.param, o.left end
+  return 1 - o.param, not o.left
 end
 
 local function mat4(t)
@@ -373,6 +431,13 @@ function A.applyBuild(op, cb)
       return newNodes[key]
     end
     local i = 0
+    local newEdges = {}   -- Endpunkt-Schlüssel -> neue (negative) Entity-ID
+    local function ekey(p0, p1)
+      local a = string.format("%.0f,%.0f,%.0f", p0.x, p0.y, p0.z or 0)
+      local b = string.format("%.0f,%.0f,%.0f", p1.x, p1.y, p1.z or 0)
+      if b < a then a, b = b, a end
+      return a .. "|" .. b
+    end
     for _, e in ipairs(op.edgesAdd or {}) do
       -- Sicherheitsnetz: existiert die Kante schon (z.B. doppelt zugestellt), nicht erneut bauen
       local existing = findEdge(e.p0, e.p1)
@@ -380,7 +445,46 @@ function A.applyBuild(op, cb)
         local n0, n1 = nodeFor(e.p0), nodeFor(e.p1)
         i = i + 1
         proposal.streetProposal.edgesToAdd[i] = makeEdge(e, nextId, n0, n1)
+        newEdges[ekey(e.p0, e.p1)] = { id = nextId, rec = e }
         nextId = nextId - 1
+      end
+    end
+
+    -- Kanten-Objekte (Signale, Wegpunkte)
+    local objRemove, objAdd = 0, 0
+    for _, o in ipairs(op.objectsRemove or {}) do
+      local eid = findEdge(o.p0, o.p1)
+      local rec = eid and readEdge(eid)
+      if rec then
+        local param, left = objectOnEdge(o, rec)
+        for _, x in ipairs(rec.objects or {}) do
+          if x.model == o.model and math.abs(x.param - param) < 0.03 and x.left == left then
+            objRemove = objRemove + 1
+            proposal.streetProposal.edgeObjectsToRemove[objRemove] = x.entity
+          end
+        end
+      end
+    end
+    for _, o in ipairs(op.objectsAdd or {}) do
+      local target, rec = nil, nil
+      local ne = newEdges[ekey(o.p0, o.p1)]
+      if ne then
+        target, rec = ne.id, ne.rec
+      else
+        target = findEdge(o.p0, o.p1)
+        rec = target and readEdge(target)
+      end
+      if target and rec then
+        local param, left = objectOnEdge(o, rec)
+        local eo = api.type.SimpleStreetProposal.EdgeObject.new()
+        eo.edgeEntity = target
+        eo.param = param
+        eo.left = left
+        eo.oneWay = o.oneWay and true or false
+        eo.model = o.model
+        eo.playerEntity = game.interface.getPlayer()
+        objAdd = objAdd + 1
+        proposal.streetProposal.edgeObjectsToAdd[objAdd] = eo
       end
     end
 
@@ -402,7 +506,7 @@ function A.applyBuild(op, cb)
     end
 
     local updates = op.consUpdate or {}
-    local hasProposal = #removedEdges + i + #toRemove + #(op.consAdd or {}) > 0
+    local hasProposal = #removedEdges + i + #toRemove + #(op.consAdd or {}) + objAdd + objRemove > 0
     local function doUpdates()
       for _, u in ipairs(updates) do
         local id = findConstruction(u.match.pos, u.match.fileName)
@@ -498,12 +602,28 @@ function A.buyVehicle(rec, cb)
   if not ok then cb(false) end
 end
 
+local function makeVehicleConfig(config)
+  local cfg = api.type.TransportVehicleConfig.new()
+  for i, m in ipairs(config.models or {}) do
+    local part = api.type.TransportVehiclePart.new()
+    part.part.modelId = api.res.modelRep.find(m.model)
+    part.part.reversed = m.reversed and true or false
+    part.autoLoadConfig = { 1 }
+    cfg.vehicles[i] = part
+  end
+  return cfg
+end
+
 local function simpleCmd(name, makeFn, cb)
   local ok, err = pcall(function()
     api.cmd.sendCommand(makeFn(), function(_, success) cb(success and true or false) end)
   end)
   note(name, ok, err)
   if not ok then cb(false) end
+end
+
+function A.replaceVehicle(id, config, cb)
+  simpleCmd("replaceVehicle", function() return api.cmd.make.replaceVehicle(id, makeVehicleConfig(config)) end, cb)
 end
 
 function A.sellVehicle(id, cb)
@@ -605,6 +725,9 @@ end
 function A.updateLine(id, rec, cb)
   simpleCmd("updateLine", function() return api.cmd.make.updateLine(id, makeLine(rec)) end, function(ok)
     if ok and rec.name then pcall(function() api.cmd.sendCommand(api.cmd.make.setName(id, rec.name)) end) end
+    if ok and rec.color then
+      try("setLineColor", function() api.cmd.sendCommand(api.cmd.make.setLineColor(id, color(rec))) end)
+    end
     cb(ok)
   end)
 end
@@ -655,6 +778,87 @@ function A.eventArea(id, name, param)
   end
   local cx, cy = (minX + maxX) / 2, (minY + maxY) / 2
   return { x = cx, y = cy, r = math.sqrt((maxX - cx) ^ 2 + (maxY - cy) ^ 2) + 150 }
+end
+
+-- Gelände ----------------------------------------------------------------------------
+-- Erfassen: Höhenraster im Bereich der Geländebearbeitung.
+-- Anwenden: über die mitgelieferte Konstruktion "lanmp/terrain_patch.con", die
+-- das Gelände per terrainAlignment auf die Höhen setzt und danach wieder
+-- entfernt wird (das Gelände bleibt so). Experimentell – siehe Diagnose.
+
+local TERRAIN_MAX_POINTS = 4096
+
+function A.isTerrainTool(id, name, param)
+  return type(id) == "string" and (id:find("terrain") ~= nil or id:find("Terrain") ~= nil)
+end
+
+function A.captureTerrain(area)
+  return try("captureTerrain", function()
+    local r = math.min(area.r, 400)
+    local step = 4
+    while ((2 * r / step + 1) ^ 2) > TERRAIN_MAX_POINTS do step = step * 2 end
+    local x0, y0 = math.floor((area.x - r) / step), math.floor((area.y - r) / step)
+    local nx, ny = math.floor(2 * r / step) + 1, math.floor(2 * r / step) + 1
+    local heights = {}
+    for ix = 0, nx - 1 do
+      for iy = 0, ny - 1 do
+        local h = api.engine.terrain.getHeightAt(api.type.Vec2f.new((x0 + ix) * step, (y0 + iy) * step))
+        heights[#heights + 1] = math.floor(h * 100 + 0.5) / 100
+      end
+    end
+    return { area = { x = area.x, y = area.y, r = r }, step = step, x0 = x0, y0 = y0, nx = nx, ny = ny,
+      heights = heights }
+  end)
+end
+
+function A.applyTerrain(data, cb)
+  local ok, err = pcall(function()
+    local proposal = api.type.SimpleProposal.new()
+    local ce = api.type.SimpleProposal.ConstructionEntity.new()
+    ce.fileName = "lanmp/terrain_patch.con"
+    ce.params = { seed = 0, lanmpStep = data.step, lanmpNx = data.nx, lanmpNy = data.ny,
+      lanmpHeights = data.heights }
+    local ox, oy = data.x0 * data.step, data.y0 * data.step
+    ce.transf = mat4({ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ox, oy, 0, 1 })
+    ce.playerEntity = game.interface.getPlayer()
+    proposal.constructionsToAdd[1] = ce
+    api.cmd.sendCommand(api.cmd.make.buildProposal(proposal, api.type.Context:new(), true), function(res, success)
+      if not success then return cb(false, "Gelände-Patch abgelehnt") end
+      -- Hilfskonstruktion wieder entfernen, das Gelände bleibt verändert
+      local id = res and res.resultEntities and res.resultEntities[1]
+      if id then
+        local rm = api.type.SimpleProposal.new()
+        rm.constructionsToRemove[1] = id
+        api.cmd.sendCommand(api.cmd.make.buildProposal(rm, api.type.Context:new(), true), function()
+          cb(true)
+        end)
+      else
+        cb(true)
+      end
+    end)
+  end)
+  note("applyTerrain", ok, err)
+  if not ok then cb(false, tostring(err)) end
+end
+
+-- Markierungen im Gelände (Position/Baubereich der Mitspieler) ---------------------------
+
+function A.setMarker(id, pos, r, colorRGB, filled)
+  try("setMarker", function()
+    local poly = {}
+    local n = 24
+    for k = 0, n - 1 do
+      local a = k / n * 2 * math.pi
+      poly[#poly + 1] = { pos.x + math.cos(a) * r, pos.y + math.sin(a) * r }
+    end
+    local c = colorRGB or { 1, 0.5, 0 }
+    game.interface.setZone(id, { polygon = poly, draw = true,
+      drawColor = { c[1] or c.r or 1, c[2] or c.g or 0.5, c[3] or c.b or 0, filled and 0.25 or 0.8 } })
+  end)
+end
+
+function A.clearMarker(id)
+  try("clearMarker", function() game.interface.setZone(id, nil) end)
 end
 
 -- Persistenz / Spielstand ------------------------------------------------------------

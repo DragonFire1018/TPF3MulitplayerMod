@@ -19,7 +19,11 @@ local function stopsSig(stops)
 end
 
 local function lineSig(l)
-  return util.signature({ l.name or "", stopsSig(l.stops) })
+  return util.signature({ l.name or "", stopsSig(l.stops), l.color })
+end
+
+local function configSig(cfg)
+  return util.signature(cfg or {})
 end
 
 function Fleet.new(api, log, store)
@@ -83,7 +87,7 @@ function Fleet:baseline()
   end
   for id, v in pairs(self.api.listVehicles() or {}) do
     if not self.rev.v[id] then self:mapNid("v", "p1:legacyV" .. id, id) end
-    self.vehicles[id] = { line = v.line, stop = v.stop, name = v.name }
+    self.vehicles[id] = { line = v.line, stop = v.stop, name = v.name, cfg = configSig(v.config), config = v.config }
   end
   -- Zuordnungen zu nicht mehr existierenden Objekten aufräumen
   for _, kind in ipairs({ "l", "v" }) do
@@ -143,7 +147,7 @@ function Fleet:scan()
       self:mapNid("v", nid, id)
       ops[#ops + 1] = { op = "vehicle.add", nid = nid, pos = v.pos, config = v.config,
         name = v.name, lineNid = lineNid, stop = v.stop }
-      self.vehicles[id] = { line = v.line, stop = v.stop, name = v.name }
+      self.vehicles[id] = { line = v.line, stop = v.stop, name = v.name, cfg = configSig(v.config), config = v.config }
     else
       local nid = self:nidOf("v", id)
       local foreign = Fleet.ownerOf(nid) ~= me
@@ -155,6 +159,17 @@ function Fleet:scan()
         else
           ops[#ops + 1] = { op = "vehicle.setLine", nid = nid, lineNid = lineNid, stop = v.stop }
           known.line, known.stop = v.line, v.stop
+        end
+      end
+      local cfg = configSig(v.config)
+      if known.cfg ~= cfg then
+        if foreign then
+          self:warn("Fahrzeug '" .. tostring(v.name) .. "' gehört " .. tostring(Fleet.ownerOf(nid)) ..
+            " – Umrüstung wird rückgängig gemacht.")
+          self.api.replaceVehicle(id, known.config, function() end)
+        else
+          ops[#ops + 1] = { op = "vehicle.config", nid = nid, config = v.config }
+          known.cfg, known.config = cfg, v.config
         end
       end
       if known.name ~= v.name then
@@ -220,7 +235,7 @@ function Fleet:apply(op, done)
     api.buyVehicle({ pos = op.pos, config = op.config, name = op.name }, function(ok, vid)
       if not (ok and vid) then return done(false, "Fahrzeug konnte nicht gekauft werden") end
       self:mapNid("v", op.nid, vid)
-      local state = { name = op.name }
+      local state = { name = op.name, cfg = configSig(op.config), config = op.config }
       self.vehicles[vid] = state
       local lineId = self:localId("l", op.lineNid)
       if not lineId then return done(true) end
@@ -239,6 +254,16 @@ function Fleet:apply(op, done)
         self.vehicles[vid].line, self.vehicles[vid].stop = lineId, op.stop
       end
       done(ok, ok and nil or "Linienzuweisung fehlgeschlagen")
+    end)
+
+  elseif kind == "vehicle.config" then
+    local vid = self:localId("v", op.nid)
+    if not vid then return done(false, "Fahrzeug unbekannt: " .. tostring(op.nid)) end
+    api.replaceVehicle(vid, op.config, function(ok)
+      if ok and self.vehicles[vid] then
+        self.vehicles[vid].cfg, self.vehicles[vid].config = configSig(op.config), op.config
+      end
+      done(ok, ok and nil or "Umrüstung fehlgeschlagen")
     end)
 
   elseif kind == "vehicle.rename" then
@@ -269,6 +294,41 @@ function Fleet:countByOwner()
   for id in pairs(self.vehicles) do
     local o = Fleet.ownerOf(self:nidOf("v", id)) or "?"
     res[o] = (res[o] or 0) + 1
+  end
+  return res
+end
+
+-- Fingerabdruck für die Desync-Erkennung (nur Netzwerk-IDs, keine lokalen IDs)
+function Fleet:fingerprint()
+  local fp = { vehicles = 0, vh = 0, lines = 0, lh = 0, sx = 0, sy = 0 }
+  for id, v in pairs(self.vehicles) do
+    fp.vehicles = fp.vehicles + 1
+    local s = tostring(self:nidOf("v", id)) .. "|" .. tostring(self:nidOf("l", v.line)) .. "|" .. tostring(v.cfg)
+    fp.vh = util.hashAdd(fp.vh, util.hash(s))
+  end
+  for id, l in pairs(self.lines) do
+    fp.lines = fp.lines + 1
+    fp.lh = util.hashAdd(fp.lh, util.hash(tostring(self:nidOf("l", id)) .. "|" .. tostring(l.rec.name) ..
+      "|" .. #(l.rec.stops or {})))
+    for _, st in ipairs(l.rec.stops or {}) do
+      fp.sx, fp.sy = fp.sx + st.pos.x, fp.sy + st.pos.y
+    end
+  end
+  return fp
+end
+
+-- Positionen einiger Fahrzeuge (nach NID), um Abweichungen zu messen
+function Fleet:positionSample(max)
+  local all = self.api.listVehicles() or {}
+  local nids = {}
+  for id, v in pairs(all) do
+    local nid = self:nidOf("v", id)
+    if nid and v.pos then nids[#nids + 1] = { nid = nid, pos = v.pos } end
+  end
+  table.sort(nids, function(a, b) return a.nid < b.nid end)
+  local res = {}
+  for i = 1, math.min(#nids, max or 40) do
+    res[nids[i].nid] = { math.floor(nids[i].pos.x * 10) / 10, math.floor(nids[i].pos.y * 10) / 10 }
   end
   return res
 end

@@ -1,9 +1,11 @@
 """End-to-End: zwei echte Bridges (Gastgeber + Mitspieler, TCP über localhost)
 und zwei simulierte Spieler (echte Mod-Logik in Lua mit simulierter Welt).
 
-Geprüft wird der komplette Ablauf: Beitreten (Pause, Speichern, Übertragung,
-Laden), gemeinsames Bauen, eigene Fahrzeuge/Linien je Firma, Eigentumsschutz,
-Firmenkassen, Anwesenheit und Zeit-Synchronisation.
+Geprüft wird der komplette Ablauf: Lobby im Browser (Firma, Farbe, Bereit,
+Start), Beitreten (Pause, Speichern, Übertragung, Laden), gemeinsames Bauen
+(Gleise, Bahnhof, Asset, Oberleitung, Signale, Wegpunkt, Gelände), eigene
+Fahrzeuge/Linien je Firma, Eigentumsschutz, Firmenkassen, Anwesenheit,
+Lockstep-Takt, Tempo-Wunsch und Desync-Erkennung mit Neusynchronisation.
 """
 
 import asyncio
@@ -15,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "bridge"))
@@ -22,7 +25,15 @@ sys.path.insert(0, os.path.join(ROOT, "bridge"))
 from tpf3mp.net import ClientRuntime, HostRuntime  # noqa: E402
 
 LUA = shutil.which("lua5.1") or shutil.which("luajit") or shutil.which("lua")
-DURATION = 22
+DURATION = 40
+
+
+def http(port, path, data=None):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/{path}",
+                                 data=None if data is None else json.dumps(data).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return json.loads(r.read().decode())
 
 
 def free_port():
@@ -41,22 +52,44 @@ class EndToEndTest(unittest.TestCase):
         for d in dirs.values():
             os.makedirs(d)
         out_host, out_client = os.path.join(tmp, "host.json"), os.path.join(tmp, "client.json")
-        port = free_port()
+        port, hweb, cweb = free_port(), free_port(), free_port()
+        lobby = {}
 
         async def scenario():
             host = HostRuntime("Anna", dirs["host_ex"], dirs["host_save"], port=port, bind="127.0.0.1",
-                               discovery_port=False, quiet=True)
+                               discovery_port=False, quiet=True, lobby=True, web_port=hweb)
             await host.start()
-            client = ClientRuntime("Ben", dirs["client_ex"], dirs["client_save"], host="127.0.0.1",
-                                   port=port, quiet=True)
+            client = ClientRuntime("Ben", dirs["client_ex"], dirs["client_save"], port=port, quiet=True,
+                                   discovery_port=free_port(), web_port=cweb, auto_connect=False)
             client_task = asyncio.ensure_future(client.run())
+            # Lobby über die Browser-Schnittstelle
+            for _ in range(50):
+                await asyncio.sleep(0.1)
+                if client.web and client.web.server:
+                    break
+            st = await asyncio.to_thread(http, client.web.port, "connect", {"host": f"127.0.0.1:{port}"})
+            for _ in range(50):
+                await asyncio.sleep(0.1)
+                if client.pid:
+                    break
+            await asyncio.to_thread(http, client.web.port, "settings",
+                                    {"company": "Ben Bus GmbH", "color": [0.2, 0.7, 0.3], "ready": True})
+            await asyncio.to_thread(http, client.web.port, "chat", {"text": "Bereit!"})
+            await asyncio.sleep(0.5)
+            lobby["before"] = await asyncio.to_thread(http, host.web.port, "state")
+            lobby["html"] = await asyncio.to_thread(
+                lambda: urllib.request.urlopen(f"http://127.0.0.1:{host.web.port}/", timeout=5).read())
             procs = []
             for role, ex, save, out in (("host", "host_ex", "host_save", out_host),
                                         ("client", "client_ex", "client_save", out_client)):
                 procs.append(await asyncio.create_subprocess_exec(
                     LUA, "tests/lua/sim_player.lua", role, dirs[ex], dirs[save], out, str(DURATION),
                     cwd=ROOT, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE))
+            await asyncio.sleep(3)
+            lobby["started"] = await asyncio.to_thread(http, host.web.port, "start", {})
             results = [await p.communicate() for p in procs]
+            lobby["host_core"] = {"desyncs": host.core.desyncs, "events": list(host.core.events)}
+            lobby["client_state"] = client.web_state()
             client.stop_requested = True
             client_task.cancel()
             await host.stop()
@@ -72,7 +105,19 @@ class EndToEndTest(unittest.TestCase):
             c = json.load(f)
 
         def dump():
-            return json.dumps({"host": h, "client": c}, indent=1, ensure_ascii=False)
+            extra = {k: v for k, v in lobby.items() if k != "html"}
+            return json.dumps({"host": h, "client": c, "bridge": extra}, indent=1, ensure_ascii=False,
+                              default=str)
+
+        # Lobby
+        before = lobby["before"]
+        self.assertFalse(before["started"])
+        ben = [p for p in before["players"] if p["id"] == "p2"][0]
+        self.assertEqual((ben["company"], ben["ready"], ben["state"]), ("Ben Bus GmbH", True, "Lobby – bereit"))
+        self.assertTrue(before["allReady"])
+        self.assertEqual(before["chat"][-1]["text"], "Bereit!")
+        self.assertIn(b"Spiel starten", lobby["html"])
+        self.assertTrue(lobby["started"]["started"])
 
         # Beide Welten sind gleich
         self.assertTrue(c["active"], "Mitspieler wurde nicht synchron\n" + dump())
@@ -85,6 +130,13 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("TRACK:1000,0-1000,800", h["summary"]["edges"])
         self.assertIn("TRACK:1000,800-1500,800", h["summary"]["edges"])
         self.assertIn("station/rail/station.con@1000,800", h["summary"]["cons"])
+        # Asset, Oberleitung, Signale/Wegpunkt, Gelände
+        self.assertIn("asset/tree_group_large.con@300,300", c["summary"]["cons"], dump())
+        self.assertIn("TRACK:0,0-1000,0+Oberleitung", c["summary"]["edges"], dump())
+        self.assertEqual(len(h["summary"]["objects"]), 3, dump())
+        self.assertEqual(h["summary"]["objects"], c["summary"]["objects"], dump())
+        self.assertGreater(h["summary"]["terrainCells"], 0, dump())
+        self.assertEqual(h["summary"]["terrainHash"], c["summary"]["terrainHash"], dump())
         # Eigene Firmen: je ein Fahrzeug auf der eigenen Linie
         self.assertEqual(sorted(h["summary"]["vehicles"]),
                          ["client_bus.mdl/Client-Linie", "host_lok.mdl/Host-Linie"], dump())
@@ -94,15 +146,23 @@ class EndToEndTest(unittest.TestCase):
         self.assertTrue(any("gehört p2" in w for w in h["warnings"]), dump())
         # Firmenkassen: Mitspieler hat für seinen Bau bezahlt, Anzeige beim Mitspieler
         self.assertGreater(h["ledger"]["p2"]["built"], 0, dump())
-        # Gastgeber: Gleis (20.000) + Lok (200.000); Mitspieler: Bahnhof+Gleis+Bus beim Gastgeber angewendet
-        self.assertEqual(h["ledger"]["p1"]["built"], 220000, dump())
-        self.assertEqual(h["ledger"]["p2"]["built"], 160000, dump())
+        # Gastgeber: Gleis 20.000 + Lok 200.000 + Asset 500 + Oberleitung 5.000;
+        # Mitspieler: Bahnhof+Gleis+Bus (beim Gastgeber angewendet) + 3 Signale/Wegpunkt je 2.000 + Gelände 3.000
+        self.assertEqual(h["ledger"]["p1"]["built"], 225500, dump())
+        self.assertEqual(h["ledger"]["p2"]["built"], 169000, dump())
         self.assertEqual(sorted(c["ledger"].keys()), ["p1", "p2"])
         # Anwesenheit: Gastgeber sieht den Mauszeiger des Mitspielers
         self.assertEqual(h["presence"]["p2"]["cursor"]["x"], 1200)
         # Zeit: Mitspieler läuft synchron zum Gastgeber
-        self.assertEqual(c["sync"], "synchron", dump())
+        self.assertGreater(c["syncRatio"], 0.7, dump())
         self.assertLess(abs(c["timediff"]), 2.0, dump())
+        # Tempo-Wunsch des Mitspielers gilt für alle
+        self.assertEqual(h["userSpeed"], 2, dump())
+        # Desync wurde erkannt und automatisch behoben (genau einmal, kein Fehlalarm)
+        self.assertIsNotNone(c["desyncInjected"], dump())
+        self.assertEqual(lobby["host_core"]["desyncs"], 1, dump())
+        self.assertEqual(c["resyncs"], 1, dump())
+        self.assertEqual(c["reloads"], 2, dump())
         self.assertEqual(h["stats"]["failed"] + c["stats"]["failed"], 0, dump())
 
 

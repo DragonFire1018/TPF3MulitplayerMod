@@ -1,18 +1,20 @@
 """Kommandozeile der LAN-Bridge.
 
-    python -m tpf3mp host --name Anna
-    python -m tpf3mp join --name Ben                 (Gastgeber automatisch suchen)
+    python -m tpf3mp host --name Anna                (öffnet die Lobby im Browser)
+    python -m tpf3mp join --name Ben                 (Spiel in der Browser-Lobby auswählen)
     python -m tpf3mp join --name Ben --host 192.168.1.20
+    python -m tpf3mp host --name Anna --no-lobby     (ohne Lobby, Beitritt jederzeit)
 """
 
 import argparse
 import asyncio
 import os
 import sys
+import webbrowser
 
 from . import DEFAULT_PORT, __version__
 from . import paths
-from .net import ClientRuntime, HostRuntime
+from .net import DEFAULT_WEB_PORT, ClientRuntime, HostRuntime
 
 
 def resolve_dirs(args, cfg):
@@ -38,8 +40,14 @@ def main(argv=None):
         p.add_argument("--mod-dir", help="Ordner der Mod (…/mods/lan_multiplayer_1)")
         p.add_argument("--save-dir", help="Spielstand-Ordner von Transport Fever 3")
         p.add_argument("--port", type=int, default=DEFAULT_PORT)
+        p.add_argument("--web-port", type=int, default=DEFAULT_WEB_PORT,
+                       help="Port der Browser-Lobby auf diesem Rechner (0 = keine Browser-Lobby)")
+        p.add_argument("--no-browser", action="store_true", help="Lobby nicht automatisch im Browser öffnen")
         if name == "join":
-            p.add_argument("--host", help="IP des Gastgebers (sonst automatische Suche im LAN)")
+            p.add_argument("--host", help="IP des Gastgebers (sonst Auswahl in der Lobby bzw. automatische Suche)")
+        else:
+            p.add_argument("--no-lobby", action="store_true",
+                           help="Ohne Lobby: das Spiel läuft sofort, Mitspieler steigen direkt ein")
     args = ap.parse_args(argv)
 
     cfg = paths.load_config()
@@ -59,16 +67,36 @@ def main(argv=None):
     print(f"  Spielstände:  {save_dir}")
     print("  Beenden mit Strg+C\n")
 
+    web_port = args.web_port or None
+
+    def open_browser(rt):
+        if rt.web and not args.no_browser:
+            try:
+                webbrowser.open(rt.web.url)
+            except Exception:  # noqa: BLE001 - Browser ist optional
+                pass
+
     async def run_host():
-        rt = HostRuntime(name, exchange_dir, save_dir, port=args.port)
+        rt = HostRuntime(name, exchange_dir, save_dir, port=args.port, lobby=not args.no_lobby,
+                         web_port=web_port)
         await rt.start()
+        if not rt.web and not rt.core.started:
+            rt.out("Ohne Browser-Lobby: Spiel wird sofort gestartet.")
+            rt.start_game()
+        open_browser(rt)
         try:
             await rt.stopped.wait()
         finally:
             await rt.stop()
 
     async def run_join():
-        rt = ClientRuntime(name, exchange_dir, save_dir, host=args.host, port=args.port)
+        rt = ClientRuntime(name, exchange_dir, save_dir, host=args.host, port=args.port, web_port=web_port,
+                           auto_connect=bool(args.host) or not web_port)
+
+        async def opener():
+            await asyncio.sleep(0.5)
+            open_browser(rt)
+        asyncio.ensure_future(opener())
         await rt.run()
 
     try:

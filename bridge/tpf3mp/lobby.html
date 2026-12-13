@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TPF3 LAN-Multiplayer – Lobby</title>
+<style>
+  :root { --bg:#1d2126; --panel:#272c33; --line:#3a414b; --text:#e8e6e1; --muted:#9aa3ad; --accent:#d9a441; --ok:#5cb85c; --bad:#d9534f; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"Segoe UI",system-ui,sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:14px 22px; background:#14171b; border-bottom:2px solid var(--accent); display:flex; align-items:center; gap:16px; }
+  header h1 { margin:0; font-size:20px; letter-spacing:.5px; }
+  header .sub { color:var(--muted); font-size:13px; }
+  header .badge { margin-left:auto; padding:4px 10px; border-radius:12px; font-size:13px; background:var(--line); }
+  main { display:grid; grid-template-columns: 1fr 340px; gap:16px; padding:16px 22px; max-width:1200px; margin:0 auto; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:14px; margin-bottom:16px; }
+  h2 { margin:0 0 10px; font-size:15px; color:var(--accent); text-transform:uppercase; letter-spacing:1px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th { text-align:left; color:var(--muted); font-weight:normal; padding:4px 6px; border-bottom:1px solid var(--line); }
+  td { padding:7px 6px; border-bottom:1px solid #30363f; }
+  .sw { display:inline-block; width:16px; height:16px; border-radius:3px; vertical-align:middle; border:1px solid #0006; }
+  .ready { color:var(--ok); font-weight:bold; }
+  .notready { color:var(--muted); }
+  .me { background:#2f353d; }
+  button { background:#3a414b; color:var(--text); border:1px solid #4a525d; border-radius:4px; padding:7px 14px; font-size:14px; cursor:pointer; }
+  button:hover:not(:disabled) { background:#46505c; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.primary { background:var(--accent); color:#1b1b1b; border-color:#b8862d; font-weight:bold; }
+  button.big { font-size:17px; padding:11px 22px; }
+  input[type=text] { background:#1b1f24; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:7px; font-size:14px; width:100%; }
+  .row { display:flex; gap:8px; align-items:center; margin:8px 0; }
+  .palette { display:flex; gap:6px; flex-wrap:wrap; }
+  .palette .sw { width:28px; height:28px; cursor:pointer; }
+  .palette .sw.sel { outline:3px solid #fff; }
+  .palette .sw.taken { opacity:.3; cursor:not-allowed; }
+  .games div { display:flex; justify-content:space-between; align-items:center; padding:8px; border-bottom:1px solid #30363f; }
+  .muted { color:var(--muted); font-size:13px; }
+  .progress { height:16px; background:#1b1f24; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .progress > div { height:100%; background:linear-gradient(90deg,#b8862d,var(--accent)); width:0; transition:width .3s; }
+  #chatlog { height:220px; overflow-y:auto; font-size:14px; background:#1b1f24; border:1px solid var(--line); border-radius:4px; padding:6px; }
+  #chatlog .from { color:var(--accent); }
+  #log { height:160px; overflow-y:auto; font-family:Consolas,monospace; font-size:12px; color:var(--muted); white-space:pre-wrap; }
+  .notice { border-left:4px solid var(--accent); padding:8px 12px; background:#2f2a1f; margin-bottom:12px; font-size:14px; }
+  .error { border-left-color:var(--bad); background:#3a2222; }
+  .hidden { display:none !important; }
+  ol { margin:6px 0 0 18px; padding:0; font-size:14px; line-height:1.6; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Transport Fever 3 · LAN-Multiplayer</h1>
+  <span class="sub" id="sub">Lobby</span>
+  <span class="badge" id="badge">…</span>
+</header>
+<main>
+  <div>
+    <div id="notice" class="notice hidden"></div>
+
+    <section id="gamesBox" class="hidden">
+      <h2>Spiele im Netzwerk</h2>
+      <div class="games" id="games"><span class="muted">Suche Spiele im LAN …</span></div>
+      <div class="row" style="margin-top:12px">
+        <input type="text" id="manualHost" placeholder="oder IP des Gastgebers, z. B. 192.168.1.20">
+        <button onclick="connectTo(document.getElementById('manualHost').value)">Beitreten</button>
+      </div>
+    </section>
+
+    <section id="playersBox">
+      <h2>Spieler</h2>
+      <table>
+        <thead><tr><th></th><th>Spieler</th><th>Firma</th><th>Status</th><th>Bereit</th></tr></thead>
+        <tbody id="players"></tbody>
+      </table>
+    </section>
+
+    <section id="meBox">
+      <h2>Meine Firma</h2>
+      <div class="row">
+        <input type="text" id="company" maxlength="40" placeholder="Firmenname">
+        <button onclick="saveCompany()">Übernehmen</button>
+      </div>
+      <div class="muted" style="margin:8px 0 4px">Firmenfarbe (Markierungen auf der Karte, Linienfarbe)</div>
+      <div class="palette" id="palette"></div>
+      <div class="row" style="margin-top:14px">
+        <button id="readyBtn" class="big" onclick="toggleReady()">Bereit</button>
+        <button id="startBtn" class="primary big hidden" onclick="startGame()">Spiel starten</button>
+        <button id="resyncBtn" class="hidden" onclick="post('resync',{})">Neu synchronisieren</button>
+      </div>
+    </section>
+
+    <section id="transferBox" class="hidden">
+      <h2>Karte wird übertragen</h2>
+      <div class="progress"><div id="bar"></div></div>
+      <div class="muted" id="transferText" style="margin-top:6px"></div>
+    </section>
+
+    <section>
+      <h2>So geht's</h2>
+      <ol id="howto"></ol>
+    </section>
+  </div>
+
+  <div>
+    <section>
+      <h2>Chat</h2>
+      <div id="chatlog"></div>
+      <div class="row">
+        <input type="text" id="chatText" placeholder="Nachricht …" onkeydown="if(event.key==='Enter')sendChat()">
+        <button onclick="sendChat()">Senden</button>
+      </div>
+    </section>
+    <section>
+      <h2>Protokoll</h2>
+      <div id="log"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+let S = null, chatCount = -1, companyTouched = false;
+const $ = id => document.getElementById(id);
+const css = c => c ? `rgb(${Math.round(c[0]*255)},${Math.round(c[1]*255)},${Math.round(c[2]*255)})` : '#666';
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch]));
+const same = (a, b) => a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.01);
+
+async function post(name, data) {
+  try {
+    const r = await fetch('/api/' + name, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+    if (r.ok) { S = await r.json(); render(); }
+  } catch (e) {}
+}
+async function poll() {
+  try {
+    const r = await fetch('/api/state', {cache:'no-store'});
+    if (r.ok) { S = await r.json(); render(); $('badge').textContent = S.role === 'host' ? 'Gastgeber' : (S.connected ? 'verbunden' : 'nicht verbunden'); }
+  } catch (e) { $('badge').textContent = 'Bridge beendet'; }
+  setTimeout(poll, 700);
+}
+function meP() { return S && (S.players || []).find(p => p.id === S.me); }
+
+function connectTo(addr) { if (addr && addr.trim()) post('connect', {host: addr.trim()}); }
+function saveCompany() { companyTouched = false; post('settings', {company: $('company').value}); }
+function pickColor(c) { post('settings', {color: c}); }
+function toggleReady() { const m = meP(); post('settings', {ready: !(m && m.ready)}); }
+function startGame() {
+  if (!S.allReady && !confirm('Noch nicht alle Spieler sind bereit. Trotzdem starten?')) return;
+  post('start', {});
+}
+function sendChat() { const t = $('chatText').value; if (t.trim()) { post('chat', {text: t}); $('chatText').value = ''; } }
+
+function render() {
+  if (!S) return;
+  const me = meP();
+  const isHost = S.role === 'host';
+  $('sub').textContent = S.started ? 'Spiel läuft' : 'Lobby';
+
+  // Hinweise
+  let note = '', err = false;
+  if (S.error) { note = 'Gastgeber meldet: ' + S.error; err = true; }
+  else if (!isHost && !S.connected) note = S.host ? 'Verbinde mit ' + S.host + ' …' : 'Wähle ein Spiel aus der Liste.';
+  else if (!S.started) note = isHost ? 'Warte auf Mitspieler. Starte das Spiel, wenn alle bereit sind.' : 'Warte, bis der Gastgeber das Spiel startet.';
+  else if (!isHost && me && !me.active && S.synced) note = 'Karte empfangen! Lade jetzt im Spiel den Spielstand „lanmp_sync“ (Hauptmenü → Spiel laden).';
+  else if (!isHost && me && !me.active) note = 'Der Gastgeber speichert die Karte – gleich geht es los …';
+  else if (S.started) note = 'Spiel läuft. Viel Spaß!';
+  $('notice').textContent = note;
+  $('notice').classList.toggle('hidden', !note);
+  $('notice').classList.toggle('error', err);
+
+  // Spieleliste (nur Mitspieler ohne Verbindung)
+  $('gamesBox').classList.toggle('hidden', isHost || S.connected);
+  if (!isHost && !S.connected) {
+    const found = S.found || [];
+    $('games').innerHTML = found.length ? found.map(g =>
+      `<div><span><b>${esc(g.name)}</b> <span class="muted">${esc(g.address)}:${esc(g.port)} · ${esc(g.players)} Spieler · ${g.started ? 'läuft' : 'Lobby'}</span></span>
+       <button class="primary" onclick="connectTo('${esc(g.address)}:${esc(g.port)}')">Beitreten</button></div>`).join('')
+      : '<span class="muted">Suche Spiele im LAN … (läuft beim Gastgeber die Bridge?)</span>';
+  }
+
+  // Spieler
+  $('players').innerHTML = (S.players || []).map(p => `<tr class="${p.id === S.me ? 'me' : ''}">
+    <td><span class="sw" style="background:${css(p.color)}"></span></td>
+    <td>${esc(p.name)} <span class="muted">${esc(p.id)}${p.id === 'p1' ? ' · Gastgeber' : ''}</span></td>
+    <td>${esc(p.company)}</td>
+    <td>${esc(p.state)}${p.drift != null ? ` <span class="muted">(Abw. ${Math.round(p.drift)} m)</span>` : ''}</td>
+    <td>${p.ready ? '<span class="ready">✔ bereit</span>' : '<span class="notready">–</span>'}</td></tr>`).join('');
+
+  // Eigene Einstellungen
+  $('meBox').classList.toggle('hidden', !me);
+  if (me) {
+    if (!companyTouched && document.activeElement !== $('company')) $('company').value = me.company || '';
+    const taken = (S.players || []).filter(p => p.id !== S.me && p.connected).map(p => p.color);
+    $('palette').innerHTML = (S.colors || []).map(c => {
+      const t = taken.some(x => same(x, c)), sel = same(me.color, c);
+      return `<span class="sw ${sel ? 'sel' : ''} ${t ? 'taken' : ''}" style="background:${css(c)}" ${t ? '' : `onclick='pickColor(${JSON.stringify(c)})'`}></span>`;
+    }).join('');
+    $('readyBtn').textContent = me.ready ? 'Nicht bereit' : 'Bereit';
+    $('readyBtn').classList.toggle('hidden', S.started);
+    $('startBtn').classList.toggle('hidden', !isHost || S.started);
+    $('startBtn').textContent = S.allReady ? 'Spiel starten' : 'Spiel starten (nicht alle bereit)';
+    $('resyncBtn').classList.toggle('hidden', !S.started);
+  }
+
+  // Übertragung
+  let tr = null;
+  if (isHost) {
+    const list = Object.entries(S.transfers || {}).filter(([pid, t]) => t.sent < t.total);
+    if (list.length) tr = {got: list[0][1].sent, total: list[0][1].total, who: list[0][0]};
+  } else if (S.transfer && !S.transfer.done) tr = S.transfer;
+  $('transferBox').classList.toggle('hidden', !tr);
+  if (tr) {
+    const pct = tr.total ? Math.min(100, 100 * tr.got / tr.total) : 0;
+    $('bar').style.width = pct.toFixed(1) + '%';
+    $('transferText').textContent = `${(tr.got / 1e6).toFixed(1)} / ${(tr.total / 1e6).toFixed(1)} MB` + (tr.who ? ' an ' + tr.who : '');
+  }
+
+  // Anleitung
+  $('howto').innerHTML = (isHost ? [
+    'Transport Fever 3 starten, die Mod „LAN Multiplayer“ aktivieren und deine Karte laden (oder ein neues Spiel beginnen).',
+    'Mitspieler starten „LAN-MP Beitreten“ und wählen dein Spiel aus.',
+    'Alle wählen Firma und Farbe und klicken „Bereit“.',
+    '„Spiel starten“: das Spiel pausiert, speichert als „lanmp_sync“ und schickt die Karte an alle.',
+    'Spät dazukommen geht jederzeit – das Spiel pausiert kurz und überträgt die Karte.',
+  ] : [
+    'Transport Fever 3 starten und die Mod „LAN Multiplayer“ aktivieren.',
+    'Spiel aus der Liste wählen, Firma und Farbe einstellen, „Bereit“ klicken.',
+    'Nach dem Start kommt die Karte automatisch. Dann im Spiel „lanmp_sync“ laden.',
+    'Sobald du geladen hast, läuft alles synchron – die Mod zeigt oben „synchron (Lockstep)“.',
+  ]).map(x => '<li>' + esc(x) + '</li>').join('');
+
+  // Chat & Protokoll
+  const chat = S.chat || [];
+  if (chat.length !== chatCount) {
+    chatCount = chat.length;
+    $('chatlog').innerHTML = chat.map(c => `<div><span class="from">${esc(c.from)}:</span> ${esc(c.text)}</div>`).join('');
+    $('chatlog').scrollTop = 1e9;
+  }
+  const atBottom = $('log').scrollTop + $('log').clientHeight >= $('log').scrollHeight - 5;
+  $('log').textContent = (S.log || []).join('\n');
+  if (atBottom) $('log').scrollTop = 1e9;
+}
+$('company').addEventListener('input', () => companyTouched = true);
+poll();
+</script>
+</body>
+</html>

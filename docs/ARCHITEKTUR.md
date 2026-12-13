@@ -10,12 +10,14 @@
 | `lanmp/infra.lua` | Cache der Spieler-Infrastruktur; Bereichs-Abgleich → Bau-Operation; Positions-Identifikation. |
 | `lanmp/fleet.lua` | Fahrzeuge & Linien, Netzwerk-IDs (NID) mit Besitzer, Eigentumsschutz. |
 | `lanmp/ledger.lua` | Firmenkassen (nur beim Gastgeber gerechnet). |
-| `lanmp/timesync.lua` | Geschwindigkeitsregelung der Mitspieler. |
+| `lanmp/timesync.lua` | Lockstep: Taktgeber beim Gastgeber (`Pacer`: wartet auf den Langsamsten, Tempo-Wünsche), Nachlauf-Regelung bei Mitspielern (`TimeSync`). |
 | `lanmp/presence.lua` | Kamera, Mausposition, Werkzeug der Mitspieler. |
 | `lanmp/exchange.lua` | Datei-Austausch mit der Bridge. |
 | `lanmp/ui.lua` | Fenster im Spiel. |
 | `bridge/tpf3mp/core.py` | Gastgeber-Logik (ohne Netzwerk, testbar). |
-| `bridge/tpf3mp/net.py` | TCP-Server/-Client, Spielstand-Übertragung. |
+| `bridge/tpf3mp/net.py` | TCP-Server/-Client, Spielstand-Übertragung, Browser-Lobby (HTTP auf 127.0.0.1:47880). |
+| `bridge/tpf3mp/lobby.html` | Lobby-Oberfläche im Browser. |
+| `mod/.../construction/lanmp/terrain_patch.con` | Hilfs-Konstruktion zum Übertragen von Geländeformung. |
 | `bridge/tpf3mp/discovery.py` | UDP-Suche im LAN. |
 | `bridge/tpf3mp/exchange.py` | Datei-Austausch mit der Mod. |
 
@@ -23,7 +25,7 @@
 
 Im Ordner `<mod>/exchange/`:
 
-- `status.json` – von der Bridge, ~1×/s, atomar ersetzt: `epoch`, `role` (`host`/`client`), `playerId`, `players[]`, `connected`, `sessionToken`, `ts`.
+- `status.json` – von der Bridge, ~1×/s, atomar ersetzt: `epoch`, `role` (`host`/`client`), `playerId`, `players[]` (mit `company`, `color`, `ready`, `state`), `connected`, `sessionToken`, `lobbyStarted`, `ts`.
 - `inbox_<epoch>.jsonl` – Bridge → Mod, nur Anhängen.
 - `outbox_<epoch>.jsonl` – Mod → Bridge, nur Anhängen.
 
@@ -31,22 +33,30 @@ Jeder Bridge-Start erzeugt eine neue Epoche (neue Dateien) – es gibt nie zwei 
 
 ## Netzwerkprotokoll (TCP, eine JSON-Nachricht pro Zeile)
 
-Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":1}`; Gastgeber → `welcome` oder `error`.
+Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":2}`; Gastgeber → `welcome` oder `error`.
 
 | Nachricht | Richtung | Inhalt |
 |---|---|---|
-| `op` | Mod → Gastgeber → alle synchronen | `kind` = `build` (Kanten/Konstruktionen hinzu/weg/ausbau) oder `fleet` (`line.add/update/remove`, `vehicle.add/setLine/rename/remove`), `lseq`, `inst` (vom Absender), `gseq`, `from` (vom Gastgeber vergeben) |
+| `op` | Mod → Gastgeber → alle synchronen | `kind` = `build` (Kanten inkl. Brücke/Tunnel, Konstruktionen inkl. Assets, Signale/Wegpunkte: hinzu/weg/ausbau), `terrain` (Höhenraster) oder `fleet` (`line.add/update/remove`, `vehicle.add/setLine/config/rename/remove`); `lseq`, `inst`, `gt` (Spielzeit) vom Absender, `gseq`, `from` vom Gastgeber |
 | `reject` | Gastgeber → Absender | Aktion abgelehnt (Eigentum, nicht synchron) |
 | `applyResult` | Mod → Gastgeber | Anwenden einer Aktion fehlgeschlagen → Hinweis an alle |
-| `time` | Gastgeber-Mod → alle | Spielzeit, Geschwindigkeit (2×/s) |
+| `time` | Gastgeber-Mod → alle | Spielzeit, Geschwindigkeit, Tempo-Wunsch, auf wen gewartet wird (5×/s) |
+| `ack` | Mitspieler-Mod → Gastgeber-Mod | eigene Spielzeit (4×/s) – Grundlage für „der Langsamste bestimmt das Tempo“ |
+| `speed_request` | Mitspieler-Mod → Gastgeber-Mod | Spieler hat Pause/Tempo verstellt |
+| `sync_check` | jede Mod → Gastgeber-Bridge | Prüfsummen je Takt (`slot`), `applied` = zuletzt ausgeführte gseq |
+| `sync_status` | Gastgeber-Bridge → Mitspieler | Ergebnis des Vergleichs; bei `desync` folgt automatisch die Neusynchronisation |
+| `lobby` / `start_game` | Mod oder Browser → Gastgeber | Firma, Farbe, Bereit / Spielstart |
 | `ledger` | Gastgeber-Mod → alle | Firmenkassen (alle 2 s) |
 | `presence` | jede Mod → alle | Kamera, Mausposition, Werkzeug (≤5×/s, nur bei Änderung) |
 | `chat` | jede Mod → alle | Text |
-| `checksum` | Gastgeber-Mod → alle | grobe Prüfsumme der Infrastruktur |
 | `hello` | Mod → Gastgeber | Mod (neu) gestartet; enthält `token` und `saved` (was im geladenen Spielstand steckt) |
 | `pause` / `save_request` / `saved` | Gastgeber-Bridge ↔ Gastgeber-Mod | Beitritts-Ablauf |
 | `file_begin` / `file_chunk` / `file_end` / `sync_ready` | Gastgeber → Mitspieler | Spielstand-Übertragung (Base64, SHA-256 geprüft) |
 | `players`, `info`, `ping` | Gastgeber → Mitspieler | Spielerliste, Hinweise, Lebenszeichen |
+
+## Lobby
+
+Der Gastgeber startet im Lobby-Modus (`started = false`). Mitspieler verbinden sich, wählen Firma/Farbe (dauerhaft in `exchange/players.json`) und melden sich bereit. `start_game` startet für alle Verbundenen den Ablauf unten. Wer danach beitritt, durchläuft ihn sofort (Drop-in). Die Browser-Lobby ist ein kleiner HTTP-Server der Bridge (`GET /`, `GET /api/state`, `POST /api/settings|chat|start|resync|connect`), nur an 127.0.0.1 gebunden.
 
 ## Beitreten / Resync
 
@@ -68,3 +78,13 @@ Lädt der Gastgeber neu, oder lädt ein Mitspieler neu, oder bricht die Verbindu
 ## Anwenden fremder Änderungen
 
 Strikt nacheinander (Warteschlange, je Aktion auf die Rückmeldung des Spiels warten, Zeitlimit 8 s). Bau-Operationen werden zu einem Bauvorschlag: Kanten werden über ihre Endpunkte gefunden (Toleranz 1 m), Endpunkte an bestehende Knoten angeschlossen (0,5 m), neue Knoten innerhalb des Vorschlags zusammengefasst; bereits vorhandene Kanten werden übersprungen.
+
+## Lockstep
+
+- Jede `op` trägt die Spielzeit `gt` des Absenders. Empfänger führen sie erst aus, wenn ihre eigene Spielzeit `gt − 0,05` erreicht hat (höchstens 3 s Wartezeit).
+- Gastgeber-Mod (`Pacer`): sammelt die `ack` der Mitspieler; liegt einer mehr als 1,5 s zurück, setzt er das Spiel auf Pause, bis der aufgeholt hat („warte auf …“). Ändert der Gastgeber selbst das Tempo oder kommt ein `speed_request`, wird das der neue Tempo-Wunsch für alle.
+- Mitspieler-Mod (`TimeSync`): rechnet die Gastgeber-Zeit hoch; > 0,3 s voraus → Pause, > 0,6 s zurück → eine Stufe schneller, sonst Tempo des Gastgebers. Verstellt der Spieler selbst das Tempo, wird daraus ein `speed_request`.
+
+## Desync-Erkennung
+
+Alle `syncPeriod` Spielsekunden (Standard 20) schickt jede Mod ein `sync_check`, sobald keine Fremd-Aktion mehr aussteht. Der Gastgeber merkt sich, welche gseq zum Zeitpunkt der Prüfung vergeben war, und vergleicht Gastgeber und Mitspieler nur, wenn beide Stände genau dieselben Aktionen enthalten (eigene Aktionen bis zur Prüfung, fremde bis `applied`). Verglichen werden Anzahl, Typ-Hashes und Positionssummen (Toleranz 0,5 m je Objekt) von Kanten, Konstruktionen und Signalen, Fahrzeug- und Linien-Hashes sowie die mittlere Abweichung der Fahrzeugpositionen (Grenze 400 m). Zwei Abweichungen hintereinander → `sync_status{desync}` und automatische Neusynchronisation dieses Spielers.

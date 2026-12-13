@@ -27,6 +27,8 @@ function W.new(opts)
   self.clockValue = 0
   self.logs = {}
   self.reloadRequested = nil
+  self.terrain = {}          -- "x,y" (10-m-Raster) -> Höhe
+  self.markers = {}
   return self
 end
 
@@ -78,6 +80,58 @@ function W:removeEdge(id)
   return { proposal = {} }
 end
 
+function W:edgeEnds(id)
+  local e = self.edges[id]
+  return self.nodes[e.n0], self.nodes[e.n1]
+end
+
+function W:findEdgeBetween(p0, p1)
+  for id, e in pairs(self.edges) do
+    local a, b = self.nodes[e.n0], self.nodes[e.n1]
+    if (d3(a, p0) < 1 and d3(b, p1) < 1) or (d3(a, p1) < 1 and d3(b, p0) < 1) then return id end
+  end
+end
+
+-- Signal / Wegpunkt auf eine Kante setzen (param 0..1 ab node0)
+function W:placeObject(edgeId, param, model, left, kind, oneWay)
+  local e = self.edges[edgeId]
+  e.objects = e.objects or {}
+  e.objects[#e.objects + 1] = { param = param, model = model, left = left and true or false,
+    kind = kind or "SIGNAL", oneWay = oneWay and true or false }
+  local a, b = self:edgeEnds(edgeId)
+  local pos = { x = a.x + (b.x - a.x) * param, y = a.y + (b.y - a.y) * param, z = 0 }
+  return { proposal = { position = pos } }
+end
+
+-- Ausbau einer Kante (z.B. Oberleitung): wie im Spiel neue Entity, Signale bleiben
+function W:upgradeEdge(edgeId, changes)
+  local e = self.edges[edgeId]
+  self.edges[edgeId] = nil
+  local id = self:id()
+  local data = {}
+  for k, v in pairs(e.data) do data[k] = v end
+  for k, v in pairs(changes) do data[k] = v end
+  self.edges[id] = { n0 = e.n0, n1 = e.n1, t0 = e.t0, t1 = e.t1, kind = e.kind, data = data,
+    owned = e.owned, objects = e.objects }
+  self.money = self.money - 5000
+  local a, b = self:edgeEnds(id)
+  return id, { proposal = { a = { x = a.x, y = a.y }, b = { x = b.x, y = b.y } } }
+end
+
+-- Gelände anheben/absenken (10-m-Raster)
+local TSTEP = 10
+function W:terraform(center, r, h)
+  for x = math.floor((center.x - r) / TSTEP), math.ceil((center.x + r) / TSTEP) do
+    for y = math.floor((center.y - r) / TSTEP), math.ceil((center.y + r) / TSTEP) do
+      if ((x * TSTEP - center.x) ^ 2 + (y * TSTEP - center.y) ^ 2) <= r * r then
+        self.terrain[x .. "," .. y] = h
+      end
+    end
+  end
+  self.money = self.money - 3000
+  return { proposal = { a = { x = center.x - r, y = center.y - r }, b = { x = center.x + r, y = center.y + r } } }
+end
+
 function W:buildConstruction(fileName, pos, cost, params)
   local id = self:id()
   self.cons[id] = { fileName = fileName, params = params or {},
@@ -115,9 +169,26 @@ function W:summary()
     local k1 = string.format("%.0f,%.0f", a.x, a.y)
     local k2 = string.format("%.0f,%.0f", b.x, b.y)
     if k2 < k1 then k1, k2 = k2, k1 end
-    edges[#edges + 1] = e.kind .. ":" .. k1 .. "-" .. k2
+    edges[#edges + 1] = e.kind .. ":" .. k1 .. "-" .. k2 .. ((e.data and e.data.catenary) and "+Oberleitung" or "")
   end
   table.sort(edges)
+  local objects = {}
+  for _, e in pairs(self.edges) do
+    local a, b = self.nodes[e.n0], self.nodes[e.n1]
+    for _, o in ipairs(e.objects or {}) do
+      local x, y = a.x + (b.x - a.x) * o.param, a.y + (b.y - a.y) * o.param
+      -- Seite in Weltrichtung ausdrücken (unabhängig von der Kantenrichtung)
+      local left = o.left
+      if b.x < a.x or (b.x == a.x and b.y < a.y) then left = not left end
+      objects[#objects + 1] = string.format("%s:%s@%.0f,%.0f/%s", o.kind, o.model, x, y, left and "L" or "R")
+    end
+  end
+  table.sort(objects)
+  local terrain = {}
+  for k, h in pairs(self.terrain) do
+    if h ~= 0 then terrain[#terrain + 1] = k .. "=" .. h end
+  end
+  table.sort(terrain)
   local cons = {}
   for _, c in pairs(self.cons) do
     cons[#cons + 1] = string.format("%s@%.0f,%.0f", c.fileName, c.pos.x, c.pos.y)
@@ -136,7 +207,8 @@ function W:summary()
     vehicles[#vehicles + 1] = (v.config.models[1] and v.config.models[1].model or "?") .. "/" .. lname
   end
   table.sort(vehicles)
-  return { edges = edges, cons = cons, lines = lines, vehicles = vehicles }
+  return { edges = edges, objects = objects, cons = cons, lines = lines, vehicles = vehicles,
+    terrainCells = #terrain, terrainHash = table.concat(terrain, ";") }
 end
 
 -- Speichern / Laden -------------------------------------------------------------
@@ -144,7 +216,7 @@ end
 function W:serialize()
   return json.encode({ nextId = self.nextId, nodes = self.nodes, edges = self.edges, cons = self.cons,
     vehicles = self.vehicles, lines = self.lines, money = self.money, gt = self.gt,
-    persisted = self.persisted })
+    persisted = self.persisted, terrain = self.terrain })
 end
 
 -- JSON-Objektschlüssel sind Strings -> wieder in Zahlen umwandeln
@@ -164,6 +236,7 @@ function W.load(path, opts)
   w.vehicles, w.lines = numKeys(data.vehicles), numKeys(data.lines)
   w.money, w.gt = data.money, data.gt
   w.persisted = data.persisted
+  w.terrain = data.terrain or {}
   return w
 end
 
@@ -185,8 +258,12 @@ function W:api()
 
   local function edgeRec(id, e)
     local a, b = w.nodes[e.n0], w.nodes[e.n1]
+    local objs = {}
+    for i, o in ipairs(e.objects or {}) do
+      objs[i] = { param = o.param, model = o.model, left = o.left, kind = o.kind, oneWay = o.oneWay }
+    end
     return { id = id, p0 = { x = a.x, y = a.y, z = a.z }, p1 = { x = b.x, y = b.y, z = b.z },
-      t0 = e.t0, t1 = e.t1, kind = e.kind, data = e.data, owned = e.owned }
+      t0 = e.t0, t1 = e.t1, kind = e.kind, data = e.data, owned = e.owned, objects = objs }
   end
 
   local function inArea(p, area)
@@ -234,6 +311,41 @@ function W:api()
         local id = w:addEdge(e.p0, e.p1, e.kind, e.data, 10000)
         w.edges[id].t0, w.edges[id].t1 = e.t0, e.t1
       end
+      -- Kanten-Objekte: param/Seite liegen normalisiert vor (p0 -> p1)
+      local function onEdge(o)
+        local eid = w:findEdgeBetween(o.p0, o.p1)
+        if not eid then return nil end
+        local a = w:edgeEnds(eid)
+        if d3(a, o.p0) < 1 then return eid, o.param, o.left end
+        return eid, 1 - o.param, not o.left
+      end
+      for _, o in ipairs(op.objectsRemove or {}) do
+        local eid, param, left = onEdge(o)
+        if eid then
+          local objs = w.edges[eid].objects or {}
+          for i = #objs, 1, -1 do
+            if math.abs(objs[i].param - param) < 0.02 and objs[i].model == o.model and objs[i].left == left then
+              table.remove(objs, i)
+            end
+          end
+        end
+      end
+      for _, o in ipairs(op.objectsAdd or {}) do
+        local eid, param, left = onEdge(o)
+        if eid then
+          local e = w.edges[eid]
+          e.objects = e.objects or {}
+          local dup = false
+          for _, x in ipairs(e.objects) do
+            if math.abs(x.param - param) < 0.02 and x.model == o.model and x.left == left then dup = true end
+          end
+          if not dup then
+            e.objects[#e.objects + 1] = { param = param, model = o.model, left = left, kind = o.kind,
+              oneWay = o.oneWay }
+            w.money = w.money - 2000
+          end
+        end
+      end
       for _, c in ipairs(op.consRemove or {}) do
         for id, k in pairs(w.cons) do
           if d3(k.pos, c.pos) < 2 then w.cons[id] = nil; break end
@@ -275,6 +387,15 @@ function W:api()
         end
       end
       cb(false)
+    end)
+  end
+
+  function A.replaceVehicle(id, config, cb)
+    w:defer(function()
+      if not w.vehicles[id] then return cb(false) end
+      w.vehicles[id].config = config
+      w.money = w.money - 50000
+      cb(true)
     end)
   end
 
@@ -325,7 +446,7 @@ function W:api()
     w:defer(function()
       local stops = resolveStops(rec.stops)
       if not (stops and w.lines[id]) then return cb(false) end
-      w.lines[id].stops, w.lines[id].name = stops, rec.name
+      w.lines[id].stops, w.lines[id].name, w.lines[id].color = stops, rec.name, rec.color
       cb(true)
     end)
   end
@@ -351,6 +472,38 @@ function W:api()
     for _, p in ipairs(pts) do r = math.max(r, math.sqrt((p.x - cx) ^ 2 + (p.y - cy) ^ 2)) end
     return { x = cx, y = cy, r = r + 150 }
   end
+
+  function A.isTerrainTool(id) return id == "terrainBuilder" end
+
+  function A.captureTerrain(area)
+    local x0, x1 = math.floor((area.x - area.r) / TSTEP), math.ceil((area.x + area.r) / TSTEP)
+    local y0, y1 = math.floor((area.y - area.r) / TSTEP), math.ceil((area.y + area.r) / TSTEP)
+    local heights = {}
+    for x = x0, x1 do
+      for y = y0, y1 do heights[#heights + 1] = w.terrain[x .. "," .. y] or 0 end
+    end
+    return { area = area, step = TSTEP, x0 = x0, y0 = y0, nx = x1 - x0 + 1, ny = y1 - y0 + 1, heights = heights }
+  end
+
+  function A.applyTerrain(data, cb)
+    w:defer(function()
+      local i = 0
+      for x = data.x0, data.x0 + data.nx - 1 do
+        for y = data.y0, data.y0 + data.ny - 1 do
+          i = i + 1
+          local h = data.heights[i]
+          if h ~= 0 then w.terrain[x .. "," .. y] = h else w.terrain[x .. "," .. y] = nil end
+        end
+      end
+      w.money = w.money - 3000
+      cb(true)
+    end)
+  end
+
+  function A.setMarker(id, pos, r, color, filled)
+    w.markers[id] = { pos = { x = pos.x, y = pos.y }, r = r, color = color, filled = filled }
+  end
+  function A.clearMarker(id) w.markers[id] = nil end
 
   function A.persist(tbl) w.persisted = json.decode(json.encode(tbl)) end
 

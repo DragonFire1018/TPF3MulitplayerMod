@@ -3,13 +3,15 @@
 import asyncio
 import base64
 import hashlib
+import json
 import os
 import socket
 import time
+from collections import deque
 
 from . import DEFAULT_PORT, PROTOCOL_VERSION, __version__
 from . import discovery, protocol
-from .core import HOST_PID, SAVE_NAME, HostCore
+from .core import COLORS, HOST_PID, SAVE_NAME, HostCore
 from .exchange import Exchange
 
 POLL = 0.05          # s: Outbox der Mod abfragen
@@ -43,11 +45,92 @@ def save_files(save_dir, name=SAVE_NAME):
     return sorted(res)
 
 
+DEFAULT_WEB_PORT = 47880
+LOBBY_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lobby.html")
+
+
+class WebLobby:
+    """Kleiner HTTP-Server (nur 127.0.0.1) für die Lobby im Browser."""
+
+    def __init__(self, runtime, port=DEFAULT_WEB_PORT):
+        self.rt = runtime
+        self.port = port
+        self.server = None
+
+    async def start(self):
+        last = None
+        for port in range(self.port, self.port + 10):
+            try:
+                self.server = await asyncio.start_server(self.on_request, "127.0.0.1", port)
+                self.port = port
+                return port
+            except OSError as e:
+                last = e
+        raise last
+
+    def close(self):
+        if self.server:
+            self.server.close()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}/"
+
+    async def on_request(self, reader, writer):
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
+            lines = head.decode("latin-1").split("\r\n")
+            method, path = lines[0].split(" ")[:2]
+            headers = {}
+            for ln in lines[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            body = b""
+            n = int(headers.get("content-length") or 0)
+            if 0 < n <= 1 << 20:
+                body = await reader.readexactly(n)
+            status, ctype, payload = self.route(method, path.split("?")[0], body)
+            writer.write((f"HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n"
+                          f"Content-Length: {len(payload)}\r\nCache-Control: no-store\r\n"
+                          f"Connection: close\r\n\r\n").encode("latin-1") + payload)
+            await writer.drain()
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+                ConnectionError, ValueError):
+            pass
+        finally:
+            writer.close()
+
+    def route(self, method, path, body):
+        if method == "GET" and path in ("/", "/index.html"):
+            try:
+                with open(LOBBY_HTML, "rb") as f:
+                    return "200 OK", "text/html; charset=utf-8", f.read()
+            except OSError:
+                return "500 Internal Server Error", "text/plain", b"lobby.html fehlt"
+        if path.startswith("/api/"):
+            data = {}
+            if method == "POST":
+                try:
+                    data = json.loads(body.decode("utf-8") or "{}")
+                except ValueError:
+                    return "400 Bad Request", "application/json", b'{"error":"json"}'
+                if not isinstance(data, dict):
+                    data = {}
+            res = self.rt.web_api(method, path[5:], data)
+            if res is None:
+                return "404 Not Found", "application/json", b'{"error":"unknown"}'
+            return "200 OK", "application/json; charset=utf-8", json.dumps(res, ensure_ascii=False).encode("utf-8")
+        return "404 Not Found", "text/plain", b"not found"
+
+
 class Printer:
     def __init__(self, quiet=False):
         self.quiet = quiet
+        self.lines = deque(maxlen=200)
 
     def __call__(self, text):
+        self.lines.append(time.strftime("%H:%M:%S ") + text)
         if not self.quiet:
             print(time.strftime("[%H:%M:%S] ") + text, flush=True)
 
@@ -57,10 +140,13 @@ class Printer:
 # =============================================================================
 class HostRuntime:
     def __init__(self, name, exchange_dir, save_dir, port=DEFAULT_PORT, bind="0.0.0.0",
-                 discovery_port=None, quiet=False):
+                 discovery_port=None, quiet=False, lobby=False, web_port=None):
         self.out = Printer(quiet)
         self.exchange = Exchange(exchange_dir)
-        self.core = HostCore(name, players_file=os.path.join(exchange_dir, "players.json"), on_log=self.out)
+        self.core = HostCore(name, players_file=os.path.join(exchange_dir, "players.json"), on_log=self.out,
+                             lobby=lobby)
+        self.web = WebLobby(self, web_port) if web_port else None
+        self.transfers = {}         # pid -> {"sent", "total"}
         self.save_dir = save_dir
         self.port = port
         self.bind = bind
@@ -74,7 +160,7 @@ class HostRuntime:
     def info(self):
         return {"name": self.core.players[HOST_PID].name, "port": self.port,
                 "players": len([p for p in self.core.players.values() if p.connected]),
-                "version": __version__}
+                "started": self.core.started, "version": __version__}
 
     def dispatch(self, deliveries):
         to_mod = []
@@ -94,7 +180,41 @@ class HostRuntime:
     def write_status(self):
         self.exchange.write_status(role="host", playerId=HOST_PID, players=self.core.player_list(),
                                    connected=True, hostAddress=f"{local_ip()}:{self.port}",
-                                   bridgeVersion=__version__)
+                                   lobbyStarted=self.core.started, bridgeVersion=__version__)
+
+    # Browser-Lobby -----------------------------------------------------------
+    def web_state(self):
+        return {"role": "host", "me": HOST_PID, "connected": True, "started": self.core.started,
+                "allReady": self.core.all_ready(), "host": f"{local_ip()}:{self.port}",
+                "players": self.core.player_list(), "chat": list(self.core.chat),
+                "transfers": self.transfers, "log": list(self.out.lines)[-40:],
+                "desyncs": self.core.desyncs, "colors": COLORS, "version": __version__}
+
+    def web_api(self, method, name, data):
+        if name == "state":
+            return self.web_state()
+        if method != "POST":
+            return None
+        if name == "settings":
+            self.dispatch(self.core.set_settings(HOST_PID, data.get("color"), data.get("company"), data.get("ready")))
+        elif name == "chat":
+            text = str(data.get("text", ""))[:500]
+            if text.strip():
+                msg = {"t": "chat", "text": text}
+                self.dispatch(self.core.handle(HOST_PID, msg))
+                self.exchange.deliver([{"t": "chat", "from": HOST_PID, "fromName": "Ich", "text": text}])
+        elif name == "start":
+            self.start_game()
+        elif name == "resync":
+            self.dispatch(self.core.handle(HOST_PID, {"t": "resync_request"}))
+        else:
+            return None
+        self.write_status()
+        return self.web_state()
+
+    def start_game(self):
+        self.dispatch(self.core.start_game())
+        self.write_status()
 
     async def start(self):
         self.write_status()
@@ -106,6 +226,11 @@ class HostRuntime:
             except OSError as e:
                 self.out(f"Automatische Suche nicht verfügbar ({e}); Mitspieler müssen die IP eingeben.")
         self.out(f"Gastgeber bereit auf {local_ip()}:{self.port} – Mitspieler können jetzt beitreten.")
+        if self.web:
+            await self.web.start()
+            self.out(f"Lobby im Browser: {self.web.url}")
+        if not self.core.started:
+            self.out("Lobby offen – das Spiel startet, wenn du auf 'Spiel starten' klickst.")
         self.tasks = [asyncio.ensure_future(self.poll_mod()), asyncio.ensure_future(self.watch_saves()),
                       asyncio.ensure_future(self.ping_loop())]
 
@@ -118,6 +243,8 @@ class HostRuntime:
             w.close()
         if getattr(self, "udp", None):
             self.udp.close()
+        if self.web:
+            self.web.close()
         self.exchange.clear_status()
         self.stopped.set()
 
@@ -209,11 +336,13 @@ class HostRuntime:
             return
         try:
             total = 0
+            all_size = sum(os.path.getsize(p) for p in files)
+            prog = self.transfers[pid] = {"sent": 0, "total": all_size}
             for path in files:
                 name = os.path.basename(path)
                 h = hashlib.sha256()
                 size = os.path.getsize(path)
-                writer.write(protocol.encode({"t": "file_begin", "name": name, "size": size}))
+                writer.write(protocol.encode({"t": "file_begin", "name": name, "size": size, "total": all_size}))
                 with open(path, "rb") as f:
                     while True:
                         chunk = f.read(CHUNK)
@@ -222,6 +351,7 @@ class HostRuntime:
                         h.update(chunk)
                         writer.write(protocol.encode({"t": "file_chunk", "name": name,
                                                       "data": base64.b64encode(chunk).decode("ascii")}))
+                        prog["sent"] += len(chunk)
                         await writer.drain()
                 writer.write(protocol.encode({"t": "file_end", "name": name, "sha256": h.hexdigest()}))
                 total += size
@@ -237,8 +367,16 @@ class HostRuntime:
 # =============================================================================
 class ClientRuntime:
     def __init__(self, name, exchange_dir, save_dir, host=None, port=DEFAULT_PORT, quiet=False,
-                 discovery_port=None):
+                 discovery_port=None, web_port=None, auto_connect=True):
         self.out = Printer(quiet)
+        self.web = WebLobby(self, web_port) if web_port else None
+        self.auto_connect = auto_connect or bool(host)
+        self.found = []             # gefundene Gastgeber (für die Lobby)
+        self.started = False
+        self.chat = deque(maxlen=100)
+        self.transfer = None
+        self.connect_event = asyncio.Event()
+        self.pending_settings = {}
         self.name = name
         self.exchange = Exchange(exchange_dir)
         self.save_dir = save_dir
@@ -257,9 +395,82 @@ class ClientRuntime:
         self.exchange.write_status(role="client", playerId=self.pid, players=self.players,
                                    connected=self.writer is not None,
                                    hostAddress=f"{self.host}:{self.port}" if self.host else None,
-                                   sessionToken=self.token, bridgeVersion=__version__)
+                                   sessionToken=self.token, lobbyStarted=self.started,
+                                   bridgeVersion=__version__)
+
+    def send(self, msg):
+        if self.writer is not None and not self.writer.is_closing():
+            try:
+                self.writer.write(protocol.encode(msg))
+                return True
+            except (ConnectionError, RuntimeError):
+                pass
+        return False
+
+    # Browser-Lobby -----------------------------------------------------------
+    def web_state(self):
+        return {"role": "client", "me": self.pid, "connected": self.writer is not None and self.pid is not None,
+                "started": self.started, "host": f"{self.host}:{self.port}" if self.host else None,
+                "found": self.found, "players": self.players, "chat": list(self.chat),
+                "transfer": self.transfer, "synced": self.token is not None,
+                "log": list(self.out.lines)[-40:], "error": self.fatal, "colors": COLORS,
+                "version": __version__}
+
+    def web_api(self, method, name, data):
+        if name == "state":
+            return self.web_state()
+        if method != "POST":
+            return None
+        if name == "connect":
+            host = str(data.get("host") or "").strip()
+            if host:
+                if ":" in host:
+                    host, _, port = host.rpartition(":")
+                    try:
+                        self.port = int(port)
+                    except ValueError:
+                        pass
+                elif data.get("port"):
+                    self.port = int(data["port"])
+                self.host = host
+                self.fatal = None
+                self.connect_event.set()
+        elif name == "settings":
+            msg = {"t": "lobby"}
+            for k in ("color", "company", "ready"):
+                if k in data:
+                    msg[k] = data[k]
+            if not self.send(msg):
+                self.pending_settings.update(msg)
+        elif name == "chat":
+            text = str(data.get("text", ""))[:500]
+            if text.strip() and self.send({"t": "chat", "text": text}):
+                self.chat.append({"from": "Ich", "text": text, "ts": time.time()})
+                self.exchange.deliver([{"t": "chat", "from": self.pid, "fromName": "Ich", "text": text}])
+        elif name == "resync":
+            self.send({"t": "resync_request"})
+        else:
+            return None
+        return self.web_state()
+
+    async def discover_loop(self):
+        kw = {"port": self.discovery_port} if self.discovery_port else {}
+        while not self.stop_requested:
+            try:
+                self.found = await discovery.discover(**kw)
+            except OSError:
+                self.found = []
+            await asyncio.sleep(3 if self.writer is None else 15)
 
     async def find_host(self):
+        if not self.auto_connect:
+            # Auswahl in der Browser-Lobby abwarten
+            if not self.host:
+                self.out("Wähle in der Lobby (Browser) ein Spiel aus.")
+            while not self.host and not self.stop_requested:
+                self.connect_event.clear()
+                await self.connect_event.wait()
+            return
         while not self.host and not self.stop_requested:
             self.out("Suche Gastgeber im LAN …")
             kw = {"port": self.discovery_port} if self.discovery_port else {}
@@ -274,25 +485,41 @@ class ClientRuntime:
 
     async def run(self):
         self.write_status()
-        poll = asyncio.ensure_future(self.poll_mod())
+        tasks = [asyncio.ensure_future(self.poll_mod())]
+        if self.web:
+            await self.web.start()
+            self.out(f"Lobby im Browser: {self.web.url}")
+            tasks.append(asyncio.ensure_future(self.discover_loop()))
         try:
             backoff = 1
-            while not self.stop_requested and not self.fatal:
+            while not self.stop_requested:
+                if self.fatal:
+                    if not self.web:
+                        break
+                    # In der Browser-Lobby kann man ein anderes Spiel wählen
+                    self.host = None
+                    self.auto_connect = False
                 await self.find_host()
+                if self.stop_requested:
+                    break
                 try:
                     await self.session()
                     backoff = 1
                 except (ConnectionError, OSError, asyncio.TimeoutError) as e:
                     self.out(f"Verbindung zum Gastgeber fehlgeschlagen: {e}")
                 self.writer = None
+                self.pid = None
                 self.token = None          # nach Wiederverbindung neu synchronisieren
                 self.write_status()
-                if self.stop_requested or self.fatal:
+                if self.stop_requested or (self.fatal and not self.web):
                     break
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 10)
         finally:
-            poll.cancel()
+            for t in tasks:
+                t.cancel()
+            if self.web:
+                self.web.close()
             self.exchange.clear_status()
         if self.fatal:
             self.out("Abbruch: " + self.fatal)
@@ -303,6 +530,9 @@ class ClientRuntime:
         self.writer = writer
         writer.write(protocol.encode({"t": "join", "name": self.name, "proto": PROTOCOL_VERSION,
                                       "version": __version__}))
+        if self.pending_settings:
+            writer.write(protocol.encode(self.pending_settings))
+            self.pending_settings = {}
         await writer.drain()
         pinger = asyncio.ensure_future(self.ping_loop(writer))
         try:
@@ -337,19 +567,28 @@ class ClientRuntime:
         if t == "welcome":
             self.pid = msg.get("playerId")
             self.players = msg.get("players") or []
-            self.out(f"Beigetreten als {self.pid} bei {msg.get('hostName')}")
+            self.started = bool(msg.get("started", True))
+            self.out(f"Beigetreten als {self.pid} bei {msg.get('hostName')}"
+                     + ("" if self.started else " – Lobby, warte auf den Spielstart"))
             self.write_status()
             return
         if t == "players":
             self.players = msg.get("players") or []
+            if "started" in msg:
+                self.started = bool(msg["started"])
             self.write_status()
             return
+        if t == "chat":
+            self.chat.append({"from": msg.get("fromName") or msg.get("from"), "text": msg.get("text"),
+                              "ts": time.time()})
         if t == "file_begin":
             os.makedirs(self.save_dir, exist_ok=True)
             name = os.path.basename(msg["name"])
             tmp = os.path.join(self.save_dir, name + ".lanmp_part")
             self.incoming[name] = {"f": open(tmp, "wb"), "tmp": tmp, "h": hashlib.sha256(),
                                    "size": msg.get("size", 0), "got": 0}
+            if self.transfer is None or self.transfer.get("done"):
+                self.transfer = {"got": 0, "total": msg.get("total") or msg.get("size", 0), "done": False}
             self.out(f"Empfange {name} ({msg.get('size', 0) / 1e6:.1f} MB) …")
             return
         if t == "file_chunk":
@@ -359,6 +598,8 @@ class ClientRuntime:
                 inc["f"].write(data)
                 inc["h"].update(data)
                 inc["got"] += len(data)
+                if self.transfer:
+                    self.transfer["got"] += len(data)
             return
         if t == "file_end":
             name = os.path.basename(msg["name"])
@@ -372,6 +613,8 @@ class ClientRuntime:
                     os.replace(inc["tmp"], os.path.join(self.save_dir, name))
             return
         if t == "sync_ready":
+            if self.transfer:
+                self.transfer["done"] = True
             self.token = msg.get("token")
             self.write_status()
             self.out(f">>> Spielstand empfangen. Bitte jetzt im Spiel '{msg.get('name')}' laden! <<<")

@@ -1,5 +1,13 @@
 -- Sitzungssteuerung: verbindet Spiel (über den Adapter), Bridge (über Dateien)
 -- und die Logik-Module. Wird jeden Frame aus guiUpdate aufgerufen.
+--
+-- Ablauf wie bei OpenTTD / Age of Empires:
+--   * Jede Spieleraktion wird als Befehl (Operation) mit Spielzeit verschickt.
+--   * Der Gastgeber bringt alle Befehle in eine feste Reihenfolge.
+--   * Jeder Rechner führt fremde Befehle zur selben Spielzeit aus.
+--   * Lockstep-Takt: niemand läuft dem anderen davon.
+--   * Regelmäßige Prüfsummen erkennen Abweichungen (Desync) -> automatische
+--     Neusynchronisation.
 
 local json = require "lanmp/json"
 local util = require "lanmp/util"
@@ -13,11 +21,13 @@ local Presence = require "lanmp/presence"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.1.0"
+Session.VERSION = "0.2.0"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.apply", bis neu eingelesen wird
 local APPLY_TIMEOUT = 8           -- s für eine Fremd-Operation
+local HOLD_MAX = 3                -- s: so lange wird höchstens auf die Ausführungszeit gewartet
+local MARKER_TTL = 8              -- s: Baubereich eines Mitspielers bleibt markiert
 
 -- opts: api (Adapter), ui (optional), fs (io), dir (Austauschordner),
 --       store (persistente Tabelle), config
@@ -26,8 +36,9 @@ function Session.new(opts)
   self.api = opts.api
   self.ui = opts.ui
   self.config = opts.config or {}
+  self.syncPeriod = self.config.syncPeriod or 20
   self.store = opts.store or {}
-  self.store.version = 1
+  self.store.version = 2
   self.store.fleet = self.store.fleet or {}
   self.store.ledger = self.store.ledger or {}
   -- Was steckt in diesem Spielstand? (eigene Aktionen bis lseq, fremde bis gseq)
@@ -41,22 +52,27 @@ function Session.new(opts)
   self.fleet = Fleet.new(self.api, log, self.store.fleet)
   self.ledger = Ledger.new(self.store.ledger, self.config.startCapital)
   self.timesync = TimeSync.new(self.config.timesync)
+  self.pacer = TimeSync.Pacer.new(self.config.lockstep)
   self.presence = Presence.new()
 
   self.started = false
   self.lseq = 0
   self.applyQueue = {}
   self.current = nil              -- gerade angewendete Fremd-Operation
-  self.dirtyAreas = {}            -- { area, at } nach lokalen Bauaktionen
+  self.dirtyAreas = {}            -- { area, at, cost, terrain } nach lokalen Bauaktionen
   self.timers = {}
   self.lastFrameMoney = nil
   self.remoteLedger = nil
   self.chat = {}
-  self.stats = { sent = 0, applied = 0, failed = 0, rejected = 0 }
+  self.stats = { sent = 0, applied = 0, failed = 0, rejected = 0, resyncs = 0 }
   self.followPid = nil
   self.notice = nil
-  self.hostChecksum = nil
   self.recentDrops = {}           -- ungeklärte Geldabgänge (für Fahrzeugkäufe)
+  self.markers = {}               -- aktive Markierungs-IDs
+  self.buildMarks = {}            -- pid -> { area, until }
+  self.lastSyncSlot = nil
+  self.pendingCheck = nil
+  self.syncInfo = nil
   return self
 end
 
@@ -82,6 +98,13 @@ function Session:status() return self.ex.status end
 function Session:role() return self.ex.status and self.ex.status.role end
 function Session:isHost() return self:role() == "host" end
 function Session:playerId() return self.ex.status and self.ex.status.playerId end
+
+function Session:playerInfo(pid)
+  for _, p in ipairs((self.ex.status or {}).players or {}) do
+    if p.id == pid then return p end
+  end
+  return nil
+end
 
 -- Ein Mitspieler ist "aktiv", sobald er den Sitzungs-Spielstand geladen hat.
 -- Der Gastgeber schreibt ein Token in den Spielstand; nur wer diesen
@@ -117,8 +140,9 @@ function Session:start(now)
   self.fleet:baseline()
   self.lastFrameMoney = self.api.getMoney()
   if self:isHost() then
-    for _, p in ipairs(st.players or {}) do self.ledger:ensure(p.id, p.name) end
+    for _, p in ipairs(st.players or {}) do self.ledger:ensure(p.id, p.company or p.name) end
   end
+  self.lastSyncSlot = math.floor(self.api.getGameTime() / self.syncPeriod)
   self.started = true
   self:log(string.format("Sitzung aktiv als %s (%s)", st.playerId, st.role))
   self:sendHello()
@@ -126,8 +150,7 @@ end
 
 function Session:sendHello()
   self.ex:send({ t = "hello", modVersion = Session.VERSION, gt = self.api.getGameTime(),
-    active = self:isActive(), token = self.store.sessionToken, checksum = self.infra:checksum(),
-    saved = self.savedSync })
+    active = self:isActive(), token = self.store.sessionToken, saved = self.savedSync })
 end
 
 -- Eingang -----------------------------------------------------------------
@@ -136,43 +159,47 @@ function Session:handle(msg, now)
   local t = msg.t
   if t == "op" then
     if self:isActive() and self.started then
+      msg.recvAt = now
       self.applyQueue[#self.applyQueue + 1] = msg
     end
   elseif t == "presence" then
     self.presence:onRemote(msg, now)
   elseif t == "time" then
     self.timesync:onHostTime(msg, now)
+  elseif t == "ack" then
+    if self:isHost() and msg.from then self.pacer:onAck(msg.from, msg.gt, now) end
+  elseif t == "speed_request" then
+    if self:isHost() then
+      self.pacer:setUserSpeed(msg.speed)
+      self:log(string.format("%s setzt das Tempo auf %s", tostring(msg.fromName or msg.from),
+        msg.speed == 0 and "Pause" or (tostring(msg.speed) .. "x")))
+    end
   elseif t == "ledger" then
     self.remoteLedger = msg.accounts
   elseif t == "reject" then
     self.stats.rejected = self.stats.rejected + 1
-    self:log("Gastgeber hat Aktion #" .. tostring(msg.lseq) .. " abgelehnt: " .. tostring(msg.reason) ..
-      " – Resync empfohlen.")
-    self.notice = "Eine Aktion wurde abgelehnt – bitte Resync ausführen."
+    self:log("Gastgeber hat Aktion #" .. tostring(msg.lseq) .. " abgelehnt: " .. tostring(msg.reason))
   elseif t == "chat" then
     self.chat[#self.chat + 1] = { from = msg.fromName or msg.from, text = msg.text }
     if #self.chat > 50 then table.remove(self.chat, 1) end
   elseif t == "save_request" then
     self:onSaveRequest(msg)
   elseif t == "load_notice" then
-    self.notice = "Spielstand '" .. tostring(msg.name) .. "' wurde empfangen – bitte jetzt laden " ..
-      "(Hauptmenü > Spiel laden)."
+    self.notice = "Karte empfangen – bitte jetzt '" .. tostring(msg.name) .. "' laden (Hauptmenü > Spiel laden)."
     self:log(self.notice)
     if self.api.loadGame then self.api.loadGame(msg.name) end
   elseif t == "pause" then
     if self:isHost() then
-      if msg.on then
-        self.pausedSpeed = self.pausedSpeed or self.api.getGameSpeed()
-        self.api.setGameSpeed(0)
-        self.notice = msg.reason or "Pausiert: Mitspieler tritt bei"
-      else
-        if self.pausedSpeed and self.pausedSpeed > 0 then self.api.setGameSpeed(self.pausedSpeed) end
-        self.pausedSpeed = nil
-        self.notice = nil
-      end
+      self.pacer.holdJoin = msg.on and true or false
+      self.notice = msg.on and (msg.reason or "Pausiert: Mitspieler tritt bei") or nil
     end
-  elseif t == "checksum" then
-    self.hostChecksum = msg.value
+  elseif t == "sync_status" then
+    self.syncInfo = msg
+    if msg.desync then
+      self.stats.resyncs = self.stats.resyncs + 1
+      self.notice = "Desync erkannt (" .. tostring(msg.reason) .. ") – automatische Neusynchronisation."
+      self:log(self.notice)
+    end
   elseif t == "info" then
     self.notice = msg.text
     self:log(tostring(msg.text))
@@ -191,9 +218,6 @@ end
 function Session:doPendingSave(now)
   local ps = self.pendingSave
   if not ps or now < ps.at then return end
-  -- Alle noch nicht gesendeten lokalen Änderungen erfassen. Kam dabei etwas
-  -- Neues hinzu (oder ist es der erste Durchlauf), Zustand sichern und
-  -- nochmal kurz warten, bis die Engine ihn übernommen hat.
   for _, d in ipairs(self.dirtyAreas) do d.at = -math.huge end
   local before = self.lseq
   self:captureLocal(now, true)
@@ -205,7 +229,7 @@ function Session:doPendingSave(now)
   self.pendingSave = nil
   local ok = self.api.saveGame and self.api.saveGame(ps.name)
   if ok then
-    self:log("Spielstand '" .. ps.name .. "' für Mitspieler gespeichert.")
+    self:log("Karte '" .. ps.name .. "' für Mitspieler gespeichert.")
     self.ex:send({ t = "saved", name = ps.name, ok = true })
   else
     self.notice = "Bitte jetzt speichern (Menü > Speichern) unter dem Namen: " .. ps.name
@@ -223,8 +247,13 @@ function Session:processApplyQueue(now)
     end
     return
   end
-  local msg = table.remove(self.applyQueue, 1)
+  local msg = self.applyQueue[1]
   if not msg then return end
+  -- Lockstep: fremde Befehle erst zur selben Spielzeit ausführen wie beim Absender
+  if msg.gt and self.api.getGameTime() < msg.gt - 0.05 and now - (msg.recvAt or now) < HOLD_MAX then
+    return
+  end
+  table.remove(self.applyQueue, 1)
   local cur = { msg = msg, startedAt = now, moneyBefore = self.api.getMoney() }
   self.current = cur
   local done = function(ok, err)
@@ -232,11 +261,16 @@ function Session:processApplyQueue(now)
   end
   local ok, err = pcall(function()
     if msg.kind == "build" then
+      local area = Infra.opArea(msg.data)
+      if area and msg.from then self.buildMarks[msg.from] = { area = area, ["until"] = now + MARKER_TTL } end
       self.api.applyBuild(msg.data, function(success, e)
-        local area = Infra.opArea(msg.data)
         if area then self.infra:scanArea(area, true) end
         done(success, e)
       end)
+    elseif msg.kind == "terrain" then
+      local a = msg.data.area
+      if a and msg.from then self.buildMarks[msg.from] = { area = a, ["until"] = now + MARKER_TTL } end
+      self.api.applyTerrain(msg.data, done)
     else
       self.fleet:apply(msg.data, done)
     end
@@ -262,6 +296,7 @@ function Session:finishApply(ok, err)
     self.lastFrameMoney = self.api.getMoney()
   end
   if msg.gseq then
+    self.appliedGseq = msg.gseq
     self.store.sync.gseq = msg.gseq
     self.persistDirty = true
   end
@@ -291,9 +326,14 @@ function Session:onGuiEvent(id, name, param, now)
       local money = self.api.getMoney()
       if self.lastFrameMoney then cost = self.lastFrameMoney - money end
       self.lastFrameMoney = money   -- dieser Abgang ist damit erklärt
-      self.dirtyAreas[#self.dirtyAreas + 1] = { area = area, at = now, cost = cost }
+      local terrain = self.api.isTerrainTool and self.api.isTerrainTool(id, name, param) or false
+      self.dirtyAreas[#self.dirtyAreas + 1] = { area = area, at = now, cost = cost, terrain = terrain }
     end
   end
+end
+
+function Session:chargeLocal(cost)
+  if self:isHost() and cost and cost > 0 then self.ledger:charge(self:playerId(), cost) end
 end
 
 function Session:captureLocal(now, force)
@@ -302,12 +342,18 @@ function Session:captureLocal(now, force)
   local keep = {}
   for _, d in ipairs(self.dirtyAreas) do
     if now - d.at >= BUILD_EVENT_DELAY and (force or not self:busy()) then
+      local charged = false
+      if d.terrain and self.api.captureTerrain then
+        local data = self.api.captureTerrain(d.area)
+        if data then
+          self:sendOp("terrain", data)
+          self:chargeLocal(d.cost); charged = true
+        end
+      end
       local op = self.infra:scanArea(d.area, false)
       if op then
         self:sendOp("build", op)
-        if self:isHost() and d.cost and d.cost > 0 then
-          self.ledger:charge(self:playerId(), d.cost)
-        end
+        if not charged then self:chargeLocal(d.cost) end
       end
     else
       keep[#keep + 1] = d
@@ -319,8 +365,8 @@ function Session:captureLocal(now, force)
   if (force or not self:busy()) and (force or self:every("fleet", 1.0, now)) then
     for _, op in ipairs(self.fleet:scan()) do
       self:sendOp("fleet", op)
-      if op.op == "vehicle.add" and self:isHost() then
-        self.ledger:charge(self:playerId(), self:takeRecentDrops(now))
+      if op.op == "vehicle.add" or op.op == "vehicle.config" then
+        self:chargeLocal(self:takeRecentDrops(now))
       end
     end
   end
@@ -339,11 +385,11 @@ end
 -- Geldabgänge der letzten Sekunden, die keiner Bauaktion/Fremd-Operation
 -- zugeordnet sind (z.B. ein Fahrzeugkauf), einsammeln.
 function Session:takeRecentDrops(now)
-  local sum, keep = 0, {}
+  local sum = 0
   for _, d in ipairs(self.recentDrops) do
     if now - d.at <= 2.0 then sum = sum + d.amount end
   end
-  self.recentDrops = keep
+  self.recentDrops = {}
   return sum
 end
 
@@ -353,8 +399,89 @@ function Session:trackMoney(now)
     local drop = self.lastFrameMoney - money
     if drop > 0 then self.recentDrops[#self.recentDrops + 1] = { amount = drop, at = now } end
   end
-  -- alte Einträge verwerfen
   while self.recentDrops[1] and now - self.recentDrops[1].at > 5 do table.remove(self.recentDrops, 1) end
+end
+
+-- Lockstep ------------------------------------------------------------------------
+
+function Session:lockstep(now)
+  local gt, speed = self.api.getGameTime(), self.api.getGameSpeed()
+  if self:isHost() then
+    local active, names = {}, {}
+    for _, p in ipairs(self.ex.status.players or {}) do
+      if p.id ~= self:playerId() and p.active and p.connected then active[#active + 1] = p.id end
+      names[p.id] = p.name
+    end
+    local want = self.pacer:update(gt, speed, now, active, names)
+    if want then self.api.setGameSpeed(want) end
+    if self:every("time", 0.2, now) then
+      self.ex:send({ t = "time", gt = self.api.getGameTime(), speed = self.pacer.effective,
+        userSpeed = self.pacer.userSpeed, waiting = self.pacer.waitingFor })
+    end
+  elseif self:isActive() then
+    if self:every("timesync", 0.1, now) then
+      local req = self.timesync:userRequest(speed)
+      if req then
+        self.ex:send({ t = "speed_request", speed = req })
+        self:log("Tempo-Wunsch an den Gastgeber: " .. (req == 0 and "Pause" or (req .. "x")))
+      end
+      local want = self.timesync:desiredSpeed(gt, speed, now)
+      if want then self.api.setGameSpeed(want) end
+    end
+    if self:every("ack", 0.25, now) then
+      self.ex:send({ t = "ack", gt = self.api.getGameTime() })
+    end
+  end
+end
+
+-- Desync-Prüfung (wie OpenTTD) --------------------------------------------------------
+
+function Session:syncCheck(now)
+  if not self:isActive() then return end
+  local slot = math.floor(self.api.getGameTime() / self.syncPeriod)
+  if slot ~= self.lastSyncSlot then
+    self.lastSyncSlot = slot
+    self.pendingCheck = slot
+  end
+  -- erst prüfen, wenn alle empfangenen Befehle ausgeführt sind
+  if self.pendingCheck and not self:busy() and #self.dirtyAreas == 0 then
+    self.ex:send({ t = "sync_check", slot = self.pendingCheck, gt = self.api.getGameTime(),
+      applied = self.appliedGseq or 0,
+      infra = self.infra:fingerprint(), fleet = self.fleet:fingerprint(),
+      vpos = self.fleet:positionSample(40) })
+    self.pendingCheck = nil
+  end
+end
+
+-- Markierungen im Gelände: wo sind / bauen die Mitspieler? ------------------------------
+
+function Session:updateMarkers(now)
+  if not self.api.setMarker then return end
+  local live = {}
+  for pid, p in pairs(self.presence.remote) do
+    local info = self:playerInfo(pid)
+    local f = Presence.focus(p)
+    if f and info and info.connected and now - (p.at or 0) < 10 then
+      local id = "lanmp_cursor_" .. pid
+      local r = math.max(15, math.min(((p.cam and p.cam.dist) or 500) * 0.04, 120))
+      self.api.setMarker(id, f, r, info.color or { 1, 0.5, 0 })
+      live[id] = true
+    end
+  end
+  for pid, m in pairs(self.buildMarks) do
+    local info = self:playerInfo(pid)
+    if now < m["until"] then
+      local id = "lanmp_build_" .. pid
+      self.api.setMarker(id, m.area, m.area.r, info and info.color or { 1, 0.5, 0 }, true)
+      live[id] = true
+    else
+      self.buildMarks[pid] = nil
+    end
+  end
+  for id in pairs(self.markers) do
+    if not live[id] then self.api.clearMarker(id) end
+  end
+  self.markers = live
 end
 
 -- Hauptschleife -------------------------------------------------------------
@@ -381,35 +508,26 @@ function Session:tick(now, wallClock)
   if self.started then
     if self:isActive() then self:processApplyQueue(now) end
     self:captureLocal(now)
+    self:lockstep(now)
+    self:syncCheck(now)
 
     -- Anwesenheit
     if self:every("presence", 0.2, now) then
       local m = self.presence:makeMessage(self.api.getCamera(), self.api.getCursorPos(), now)
       if m then self.ex:send(m) end
     end
+    if self:every("markers", 0.3, now) then self:updateMarkers(now) end
     -- Kamera folgen
     if self.followPid and self:every("follow", 0.2, now) then
       local p = self.presence.remote[self.followPid]
       if p and p.cam then self.api.setCamera(p.cam) end
     end
 
-    if self:isHost() then
-      if self:every("time", 0.5, now) then
-        self.ex:send({ t = "time", gt = self.api.getGameTime(), speed = self.api.getGameSpeed() })
-      end
-      if self:every("ledger", 2.0, now) then
-        local st = self.ex.status
-        for _, p in ipairs(st.players or {}) do self.ledger:ensure(p.id, p.name) end
-        local shares = self:operatingShares()
-        self.ledger:settle(self.api.getMoney(), shares)
-        self.ex:send({ t = "ledger", accounts = self.ledger:snapshot() })
-      end
-      if self:every("checksum", 10.0, now) then
-        self.ex:send({ t = "checksum", value = self.infra:checksum() })
-      end
-    elseif self:isActive() and self:every("timesync", 0.25, now) then
-      local want = self.timesync:desiredSpeed(self.api.getGameTime(), self.api.getGameSpeed(), now)
-      if want then self.api.setGameSpeed(want) end
+    if self:isHost() and self:every("ledger", 2.0, now) then
+      local st = self.ex.status
+      for _, p in ipairs(st.players or {}) do self.ledger:ensure(p.id, p.company or p.name) end
+      self.ledger:settle(self.api.getMoney(), self:operatingShares())
+      self.ex:send({ t = "ledger", accounts = self.ledger:snapshot() })
     end
 
     if self:every("persist", 10.0, now) or (self.persistDirty and self:every("persistDirty", 0.5, now)) then
@@ -457,7 +575,17 @@ end
 
 function Session:requestResync()
   self.ex:send({ t = "resync_request" })
-  self.notice = "Resync angefordert – der Gastgeber speichert, danach Spielstand laden."
+  self.notice = "Resync angefordert – der Gastgeber speichert, danach Karte laden."
+end
+
+-- Lobby: Gastgeber startet das Spiel, Spieler melden sich bereit
+function Session:requestStart()
+  if self:isHost() then self.ex:send({ t = "start_game" }) end
+end
+
+function Session:toggleReady()
+  local me = self:playerInfo(self:playerId())
+  self.ex:send({ t = "lobby", ready = not (me and me.ready) })
 end
 
 function Session:sendChat(text)
@@ -494,24 +622,30 @@ function Session:viewModel(now)
     local pres = self.presence.remote[p.id]
     local focus = Presence.focus(pres)
     players[#players + 1] = {
-      id = p.id, name = p.name, connected = p.connected, isMe = p.id == me,
+      id = p.id, name = p.name, company = p.company, color = p.color, state = p.state,
+      connected = p.connected, isMe = p.id == me,
       tool = pres and Presence.describeTool(pres.tool) or (p.id == me and "du" or "–"),
       focus = focus,
       distance = (focus and myCam) and util.dist2d(focus, myCam) or nil,
       account = accounts[p.id],
-      vehicles = counts[p.id] or 0,
+      vehicles = counts[p.id] or 0, ready = p.ready, drift = p.drift,
       following = self.followPid == p.id,
     }
   end
-  local diverged = self.hostChecksum and not self:isHost() and self.hostChecksum ~= self.infra:checksum()
+  local sync
+  if self:isHost() then
+    sync = self.pacer.waitingFor and ("warte auf " .. self.pacer.waitingFor) or "Taktgeber (Lockstep)"
+  else
+    sync = self.timesync.state
+  end
   return {
     bridge = self.ex.status ~= nil,
     role = st.role, me = me, active = self:isActive(), started = self.started,
     connected = st.connected, host = st.hostAddress, players = players,
-    sync = self:isHost() and "Gastgeber (Taktgeber)" or self.timesync.state,
+    sync = sync, speed = self:isHost() and self.pacer.userSpeed or self.timesync.hostSpeed,
     queue = #self.applyQueue, stats = self.stats, notice = self.notice,
     warnings = self.fleet.warnings, chat = self.chat, log = self.logLines,
-    diverged = diverged,
+    syncInfo = self.syncInfo, lobbyStarted = st.lobbyStarted ~= false,
   }
 end
 
