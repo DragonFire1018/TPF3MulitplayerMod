@@ -1,0 +1,2 @@
+Austauschordner zwischen Mod (im Spiel) und LAN-MP-Bridge.
+Hier legen Mod und Bridge ihre Nachrichtendateien ab. Nicht löschen, nicht bearbeiten.

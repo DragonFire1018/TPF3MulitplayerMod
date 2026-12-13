@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.test_tmp/
+luac.out
+mod/lan_multiplayer_1/exchange/*.jsonl
+mod/lan_multiplayer_1/exchange/*.json
+mod/lan_multiplayer_1/exchange/*.tmp
+mod/lan_multiplayer_1/exchange/mod_selftest.txt
