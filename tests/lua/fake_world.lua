@@ -299,10 +299,12 @@ function W:api()
 
   function A.applyBuild(op, cb)
     w:defer(function()
+      local removedEdges = {}
       for _, r in ipairs(op.edgesRemove or {}) do
         for id, e in pairs(w.edges) do
           local rec = edgeRec(id, e)
           if (d3(rec.p0, r.p0) < 1 and d3(rec.p1, r.p1) < 1) or (d3(rec.p0, r.p1) < 1 and d3(rec.p1, r.p0) < 1) then
+            removedEdges[#removedEdges + 1] = { p0 = rec.p0, p1 = rec.p1, objects = e.objects or {} }
             w.edges[id] = nil
             break
           end
@@ -311,6 +313,20 @@ function W:api()
       for _, e in ipairs(op.edgesAdd or {}) do
         local id = w:addEdge(e.p0, e.p1, e.kind, e.data, 10000)
         w.edges[id].t0, w.edges[id].t1 = e.t0, e.t1
+        -- wie game_api: ersetzt die Kante eine entfernte, bleiben deren Objekte erhalten
+        for _, old in ipairs(removedEdges) do
+          local same = d3(old.p0, e.p0) < 1 and d3(old.p1, e.p1) < 1
+          local rev = d3(old.p0, e.p1) < 1 and d3(old.p1, e.p0) < 1
+          if same or rev then
+            local objs = {}
+            for _, x in ipairs(old.objects) do
+              objs[#objs + 1] = { param = same and x.param or 1 - x.param, left = (same and x.left) or (rev and not x.left),
+                model = x.model, kind = x.kind, oneWay = x.oneWay }
+            end
+            w.edges[id].objects = objs
+            break
+          end
+        end
       end
       -- Kanten-Objekte: param/Seite liegen normalisiert vor (p0 -> p1)
       local function onEdge(o)

@@ -256,6 +256,9 @@ function Session:processApplyQueue(now)
   if msg.gt and self.api.getGameTime() < msg.gt - 0.05 and now - (msg.recvAt or now) < HOLD_MAX then
     return
   end
+  -- Eigene Bauaktionen, die noch nicht erfasst sind, zuerst senden: nach dem
+  -- Anwenden wird der Bereich still eingelesen und würde sie sonst schlucken.
+  if msg.kind == "build" and #self.dirtyAreas > 0 then return end
   table.remove(self.applyQueue, 1)
   local cur = { msg = msg, startedAt = now, moneyBefore = self.api.getMoney() }
   self.current = cur
@@ -351,7 +354,9 @@ function Session:captureLocal(now, force)
   -- 1) Bereiche nach Bauaktionen
   local keep = {}
   for _, d in ipairs(self.dirtyAreas) do
-    if now - d.at >= BUILD_EVENT_DELAY and (force or not self:busy()) then
+    -- nur nicht, während gerade eine Fremd-Aktion ausgeführt wird (wartende
+    -- Fremd-Aktionen ändern die Welt noch nicht)
+    if now - d.at >= BUILD_EVENT_DELAY and (force or not self.current) then
       local op = self.infra:scanArea(d.area, false)
       if op then self:sendOp("build", op) end
       -- Baukosten gehören dem Spieler, der gebaut hat – auch wenn nichts

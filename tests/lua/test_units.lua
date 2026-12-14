@@ -350,5 +350,48 @@ test("Ausgang: eine Datei pro Flush, ohne Bridge nur Weltänderungen behalten", 
   eq(json.decode(b.files.out_abc_2.json)[1].t, "x")
 end)
 
+print("Sitzung")
+test("Eigene Änderung geht nicht verloren, wenn kurz danach eine Fremd-Aktion im selben Bereich ankommt", function()
+  local Session = require "/lanmp/session.lua"
+  -- Gastgeber-Welt a und Mitspieler-Welt b mit derselben Strecke
+  local a, b = twoWorlds()
+  local ea = a:buildTrack({ x = 0, y = 0 }, { x = 400, y = 0 })
+  local eb = b:buildTrack({ x = 0, y = 0 }, { x = 400, y = 0 })
+  local ib = Infra.new(b:api()); ib:fullScan()
+  -- Mitspieler rüstet die Strecke mit Oberleitung aus
+  local _, upParam = b:upgradeEdge(eb, { catenary = true })
+  local foreignOp = ib:scanArea(b:api().eventArea("", "", upParam))
+  truthy(foreignOp, "Fremd-Aktion erwartet")
+
+  local backend = memBackend()
+  backend.files.status = { json = '{"epoch":"e1","role":"host","playerId":"p1","inSeq":0,"players":[]}' }
+  local s = Session.new({ api = a:api(), backend = backend, store = {}, config = { startCapital = 1000000 } })
+  local sent = {}
+  local origSend = s.sendOp
+  s.sendOp = function(self, kind, data) sent[#sent + 1] = data; return origSend(self, kind, data) end
+  local function run(untilT)
+    while a.clockValue < untilT do a:step(0.05); s:tick(a.clockValue, 0) end
+  end
+  run(1.0)
+  truthy(s.started and s:isActive(), "Sitzung aktiv")
+
+  -- Gastgeber setzt ein Signal ...
+  s:onGuiEvent("trackBuilder", "builder.proposalApply",
+    a:placeObject(ea, 0.5, "railroad/signal_new_block.mdl", true, "SIGNAL"), a.clockValue)
+  -- ... und bevor es erfasst ist, kommt die Oberleitung des Mitspielers an
+  s:handle({ t = "op", kind = "build", data = foreignOp, from = "p2", gseq = 1, gt = 0 }, a.clockValue)
+  run(3.0)
+
+  local objs = 0
+  for _, op in ipairs(sent) do objs = objs + #(op.objectsAdd or {}) end
+  truthy(objs == 1, "das eigene Signal muss gesendet werden (gesendet: " .. objs .. ")")
+  eq(a:summary().edges, { "TRACK:0,0-400,0+Oberleitung" })
+  eq(#a:summary().objects, 1, "Signal bleibt in der eigenen Welt")
+  -- beim Mitspieler kommt das Signal nach seiner Oberleitung an: beide Welten gleich
+  for _, op in ipairs(sent) do b:api().applyBuild(op, function() end); flush(b) end
+  eq(b:summary().edges, a:summary().edges)
+  eq(b:summary().objects, a:summary().objects)
+end)
+
 print(string.format("\n%d bestanden, %d fehlgeschlagen", passed, failed))
 os.exit(failed == 0 and 0 or 1)

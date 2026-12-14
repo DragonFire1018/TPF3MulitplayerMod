@@ -450,7 +450,20 @@ function A.applyBuild(op, cb)
       if not existing or removed[existing] then
         local id = newId()
         edgesToAdd[#edgesToAdd + 1] = makeSegment(e, id, nodeFor(e.p0), nodeFor(e.p1))
-        newEdges[edgeKey(e.p0, e.p1)] = { id = id, rec = e, objects = {} }
+        local t = { id = id, rec = e, objects = {} }
+        -- Ersetzt die neue Kante eine entfernte (Ausbau), bleiben deren Objekte
+        -- hier erhalten – auch solche, die der Absender noch nicht kannte
+        -- (gleichzeitig gesetzte Signale). Doppelte filtert Schritt 3.
+        local cur = existing and readEdge(existing)
+        if cur then
+          for _, x in ipairs(cur.objects) do
+            objToRemove[#objToRemove + 1] = x.entity
+            local param, left = objectOnEdge({ p0 = cur.p0, param = x.param, left = x.left }, e.p0)
+            t.objects[#t.objects + 1] = { model = x.model, param = param, left = left, oneWay = x.oneWay,
+              name = x.name }
+          end
+        end
+        newEdges[edgeKey(e.p0, e.p1)] = t
       end
     end
 
@@ -491,8 +504,14 @@ function A.applyBuild(op, cb)
       local t = targetFor(o.p0, o.p1)
       if t then
         local param, left = objectOnEdge(o, t.rec.p0)
-        t.objects[#t.objects + 1] = { model = o.model, param = param, left = left, oneWay = o.oneWay,
-          name = o.name }
+        local dup = false
+        for _, x in ipairs(t.objects) do
+          if x.model == o.model and math.abs(x.param - param) < 0.03 and x.left == left then dup = true end
+        end
+        if not dup then
+          t.objects[#t.objects + 1] = { model = o.model, param = param, left = left, oneWay = o.oneWay,
+            name = o.name }
+        end
       end
     end
     for _, t in pairs(newEdges) do
