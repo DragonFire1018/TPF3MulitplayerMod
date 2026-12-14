@@ -22,6 +22,8 @@ local function widget(kind) return function(t) t._kind = kind; return t end end
 local builtin = {
   Window = widget "Window", Button = widget "Button", TextView = widget "TextView",
   BoxLayout = widget "BoxLayout", TextInputField = widget "TextInputField",
+  Component = widget "Component", FloatingLayout = widget "FloatingLayout",
+  FloatingLayoutChild = widget "FloatingLayoutChild",
   type = { Orientation = { Horizontal = 1, Vertical = 2 } },
 }
 ug_require = function(p)
@@ -81,16 +83,26 @@ local function ok(cond, msg) assert(cond, msg); passed = passed + 1 end
 local bar = ui.LanmpGameBarPlugin()
 ok(bar.children[1].content.text == "LAN-MP: 2 Spieler", "Kurzstatus in der Spielleiste")
 
+-- Am ModEntryPointExtension muss immer ein Layout zurückkommen (kein nil, kein Window)
+local LAYOUTS = { BoxLayout = true, FloatingLayout = true }
+local function entry()
+  local root = render(ui.LanmpWindowPlugin)
+  assert(root and LAYOUTS[root._kind], "Recipe child must be a layout")
+  assert(#find(root, function(n) return n._kind == "Window" end) == 0, "kein builtin.Window ohne Fenster-Container")
+  return root
+end
 states = {}
-ok(render(ui.LanmpWindowPlugin) == nil, "Fenster startet geschlossen")
+local closed = entry()
+ok(#closed.children == 0, "Fenster startet geschlossen (leeres Layout)")
 bar.children[1].onClick()
-local win = render(ui.LanmpWindowPlugin)
-ok(win and win._kind == "Window", "Klick in der Spielleiste öffnet das Fenster")
+local win = entry()
+ok(#win.children == 1 and win.children[1]._kind == "FloatingLayoutChild"
+  and win.children[1].item._kind == "Component", "Klick in der Spielleiste öffnet das Fenster")
 ok(#buttons(win, "Hinspringen") == 1 and #buttons(win, "Folgen") == 1, "Knöpfe nur beim Mitspieler")
 ok(texts(win):find("Ben: hallo", 1, true), "Chat wird angezeigt")
 
 buttons(win, "Diagnose")[1].onClick()
-win = render(ui.LanmpWindowPlugin)
+win = entry()
 local t = texts(win)
 ok(t:find("Diagnose: 2 Spiel-Aufrufe, 1 mit Fehler", 1, true), "Diagnose-Zusammenfassung")
 ok(t:find("FEHL loadGame: nope", 1, true), "fehlgeschlagener Aufruf wird genannt")
@@ -103,29 +115,29 @@ buttons(win, "Determinismus-Test")[1].onClick()
 ok(asked[#asked] == "dettest", "Testknopf schickt dettest")
 view.dettest = "Runde 2 von 4"
 for _, fn in pairs(timers) do fn() end
-win = render(ui.LanmpWindowPlugin)
+win = entry()
 ok(buttons(win, "Determinismus-Test")[1].meta.enabled == false and
   texts(win):find("Determinismus-Test läuft: Runde 2 von 4", 1, true), "Test läuft: Knopf gesperrt")
 view.dettest = nil
 view.dettestResult = { ok = false, text = "Determinismus-Test: NICHT gleich",
   rows = { { round = 0, steps = 0, same = true }, { round = 1, steps = 10, same = false, diff = { "Einwohner (Sims)" } } } }
 for _, fn in pairs(timers) do fn() end
-win = render(ui.LanmpWindowPlugin)
+win = entry()
 t = texts(win)
 ok(t:find("NICHT gleich", 1, true) and t:find("nach 10 Schritten: verschieden – Einwohner (Sims)", 1, true),
   "Ergebnis mit Runden")
 view.role = "client"
 for _, fn in pairs(timers) do fn() end
-ok(#buttons(render(ui.LanmpWindowPlugin), "Determinismus-Test") == 0, "kein Testknopf beim Mitspieler")
+ok(#buttons(entry(), "Determinismus-Test") == 0, "kein Testknopf beim Mitspieler")
 
 view = { bridge = false, userDataFolder = "C:/ud" }
 for _, fn in pairs(timers) do fn() end -- Zeitgeber holt die neue Ansicht
-win = render(ui.LanmpWindowPlugin)
+win = entry()
 t = texts(win)
 ok(t:find("Bridge nicht verbunden", 1, true) and t:find("C:/ud/lanmp", 1, true), "ohne Bridge: Austauschordner")
 ok(#buttons(win, "Diagnose") == 1, "Diagnose auch ohne Bridge")
 
-win.onClose()
-ok(render(ui.LanmpWindowPlugin) == nil, "Schließen")
+buttons(win, "Schließen")[1].onClick()
+ok(#entry().children == 0, "Schließen")
 
 print(("test_ui: %d Prüfungen OK"):format(passed))

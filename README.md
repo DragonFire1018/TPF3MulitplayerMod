@@ -163,7 +163,7 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 - Ob vom Spieler gesetzte Assets einen Besitzer tragen (sonst werden sie nicht als „vom Spieler gebaut“ erkannt).
 - Ob `app` (Speichern/Laden, Userdata) im GUI-Teil des Game-Scripts verfügbar ist, und das genaue Dateiformat von `app.saveUserdata` (die Bridge liest es aus `probe`, statt es anzunehmen).
 - Ob `api.gui.fireGuiScriptEvent` Tabellen als Rückgabewert durchreicht (davon lebt das Fenster).
-- Ob `::ModEntryPointExtension` für Mods gedacht ist (offizielles Beispiel fehlt); falls nicht, bleibt der Status in der Spielleiste und die Browser-Lobby.
+- `::ModEntryPointExtension`: Das Plugin muss immer ein Layout liefern (im Spiel bestätigt: „Recipe child must be a layout“). Das Fenster ist deshalb eine fensterartige Tafel (`Component` mit Stilklasse `fake-builtin-window`) in einem `FloatingLayout`; offen ist, ob die leere Ebene Mausklicks auf die Karte durchlässt.
 - Ob `guiHandleEvent` die `builder.proposalApply`-Ereignisse bekommt (die Missions-Beispiele sprechen dafür).
 - Wo genau das Spiel Spielstände ablegt (die Bridge sucht sie über die Namen aus `probe`).
 - Ob Debug-Befehle (`api.cmd.debug.*`) im normalen Spiel ausgeführt werden und bei Pause rechnen, und ob ein geladener Spielstand pausiert startet (der Determinismus-Test prüft die Spielzeit und meldet, wenn der Startzustand schon verschieden ist).

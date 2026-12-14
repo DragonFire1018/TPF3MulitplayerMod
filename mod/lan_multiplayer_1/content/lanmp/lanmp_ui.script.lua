@@ -3,7 +3,8 @@
 --   LanmpGameBarPlugin  Plugin für "::GameBarInfoDisplayExtension" (Spielleiste):
 --                       Kurzstatus und Knopf zum Öffnen des Fensters.
 --   LanmpWindowPlugin   Plugin für "::ModEntryPointExtension" (Spielansicht):
---                       Fenster mit Mitspielern, Status, Lobby-Knöpfen und Chat.
+--                       Fenster (fensterartige Tafel) mit Mitspielern, Status,
+--                       Lobby-Knöpfen und Chat.
 --
 -- Die Daten kommen vom Game-Script (lan_multiplayer.script), abgefragt mit
 -- api.gui.fireGuiScriptEvent("lanmp_ui", "view") – laut Referenz kann ein
@@ -179,20 +180,42 @@ local function windowContent(v, diag, onDiag)
 	}
 end
 
+-- Ein Plugin am "::ModEntryPointExtension" wird als bildschirmfüllendes
+-- FloatingLayoutChild in die Spieloberfläche gesetzt und muss deshalb immer
+-- ein Layout liefern (nicht nil, kein Window: "Recipe child must be a
+-- layout"). Echte Fenster öffnet das Spiel über den Fenster-Container
+-- (gameCtx.windowContainer), den ein Plugin ohne Parameter nicht erreicht.
+-- Das Fenster ist deshalb ein Component mit der Stilklasse
+-- "fake-builtin-window" – so zeigt auch das Spiel selbst die Legende der
+-- Kartenansichten fensterartig an (layer_react_util.LayerLegendFakeWindow).
+local function panel(v, diag, onDiag, onClose)
+	return builtin.Component{
+		meta = { class = "fake-builtin-window" },
+		layout = builtin.BoxLayout{
+			orientation = builtin.type.Orientation.Vertical,
+			children = {
+				row({ text("LAN Multiplayer", "title"), button("Schließen", onClose, "close") }, "titlebar"),
+				windowContent(v, diag, onDiag),
+			},
+		},
+	}
+end
+
 local LanmpWindowPlugin = react.RegisterPluginRecipe(mod_entry_point.ModEntryPointExtension,
 	"LanmpWindowPlugin", function()
 		local open = react.useState(false)
 		local diag = react.useState(nil)
 		react.onEvent(TOGGLE_EVENT, function() open:set(not open:old()) end)
 		local v = useView()
-		if not open:old() then return nil end
-		return builtin.Window{
-			title = "LAN Multiplayer",
-			closable = true,
-			movable = true,
-			onClose = function() open:set(false) end,
-			content = windowContent(v, diag:old(), function() diag:set(ask("diagnose")) end),
-		}
+		local children = {}
+		if open:old() then
+			children[1] = builtin.FloatingLayoutChild{
+				h = 1, v = 0.2, localKey = "lanmpPanel",
+				item = panel(v, diag:old(), function() diag:set(ask("diagnose")) end,
+					function() open:set(false) end),
+			}
+		end
+		return builtin.FloatingLayout{ id = "lanmp.window", children = children }
 	end)
 
 -- Eine Lua-Datei, auf die mit "datei.script@funktion" verwiesen wird, muss
