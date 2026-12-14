@@ -22,7 +22,7 @@
 --
 -- Schnittstelle (alle Positionen als { x=, y=, z= }):
 --   clock() / wallClock()
---   getGameTime() / getGameSpeed() / setGameSpeed(s) / getMoney()
+--   getGameTime() / getGameSpeed() / setGameSpeed(s) / getMoney() / bookMoney(amount, cb(ok))
 --   getCamera() / setCamera(cam) / getCursorPos()
 --   getEdgesInArea(area) / getConstructionsInArea(area) / entityExists(id)
 --   applyBuild(op, cb(ok, err))
@@ -145,6 +145,23 @@ function A.setGameSpeed(s)
 end
 
 -- "Get balance of the player's bank account." (nil = unbegrenztes Geld)
+-- Kasse angleichen: eine Buchung "Sonstiges" (api.type.JournalEntry,
+-- api.cmd.makeJournalBookAssetCmd; time = -1 wie die Subventionen des Spiels).
+-- Wirkt wie jeder Befehl im nächsten Simulationsschritt; cb(ok) danach.
+function A.bookMoney(amount, cb)
+  local ok = try("bookMoney", function()
+    local e = api.type.JournalEntry.new()
+    e.amount = math.floor(amount + 0.5)
+    e.time = -1
+    e.category.type = api.type.JournalEntry.Type.OTHER
+    api.cmd.sendCommand(api.cmd.makeJournalBookAssetCmd(player(), e), function(_, success)
+      if cb then cb(success and true or false) end
+    end)
+    return true
+  end)
+  if not ok and cb then cb(false) end
+end
+
 function A.getMoney()
   local m = try("getMoney", function()
     return api.engine.util.finance.getPlayersBalance(player())
@@ -526,6 +543,10 @@ local function buildProposal(op, mode)
 
     -- 2) neue Kanten (gleiche Kante nicht doppelt bauen)
     local newEdges = {}      -- Endpunkt-Schlüssel -> { id, rec, objects }
+    -- Dieselben Kanten in fester Reihenfolge: pairs() über Text-Schlüssel läuft
+    -- auf jedem PC anders (Lua mischt Texte mit einem Zufallswert je Prozess),
+    -- und die Reihenfolge der Objekte bestimmt die Entity-IDs.
+    local newEdgeList = {}
     for _, e in ipairs(op.edgesAdd or {}) do
       local existing = findEdge(e.p0, e.p1)
       if not existing or removed[existing] then
@@ -545,6 +566,7 @@ local function buildProposal(op, mode)
           end
         end
         newEdges[edgeKey(e.p0, e.p1)] = t
+        newEdgeList[#newEdgeList + 1] = t
       end
     end
 
@@ -566,6 +588,7 @@ local function buildProposal(op, mode)
         t.objects[#t.objects + 1] = x
       end
       newEdges[k] = t
+      newEdgeList[#newEdgeList + 1] = t
       return t
     end
     for _, o in ipairs(op.objectsRemove or {}) do
@@ -595,7 +618,7 @@ local function buildProposal(op, mode)
         end
       end
     end
-    for _, t in pairs(newEdges) do
+    for _, t in ipairs(newEdgeList) do
       for _, x in ipairs(t.objects) do
         local eo = api.type.SimpleStreetProposal.EdgeObject.new()
         eo.edgeEntity = t.id
@@ -683,7 +706,11 @@ function A.applyBuild(op, cb)
         -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated)
         local ctx = nil
         if cm == "context" then ctx = newContext() end
-        local okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, ctx, true, false)
+        -- playerInitiated = true wie beim Werkzeug des Bauenden: Das Stadt-Skript
+        -- des Spiels wertet nur vom Spieler ausgelöste Bauten aus (Ansehen,
+        -- Statistik, town_util.getProposalStats); mit false rechneten die Städte
+        -- beim Nachbauen anders als beim Bauenden (Befund von MPFever).
+        local okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, ctx, true, true)
         if okCmd then
           if idMode ~= mode then note("buildIdMode:" .. mode, true) end
           if ctxMode ~= cm then note("buildContext:" .. cm, true) end

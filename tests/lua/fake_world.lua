@@ -546,6 +546,12 @@ function W:api()
 
   function A.loadGame(name) w.reloadRequested = name; return true end
   function A.saveGameNames() return {} end
+  function A.bookMoney(amount, cb)
+    w.commands[#w.commands + 1] = function()
+      w.money = w.money + math.floor(amount + 0.5)
+      if cb then w:defer(function() cb(true) end) end
+    end
+  end
   function A.userDataFolder() return "(Test)" end
 
   function A.log(msg) w.logs[#w.logs + 1] = msg end

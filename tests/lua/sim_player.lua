@@ -247,6 +247,6 @@ f:write(json.encode({
   terrainEvents = session.stats.terrain or 0,
   dettestResult = session.dettestResult, speed = world.speed,
   stepOn = session.stepOn, stepDone = session.step and session.step.done or nil, maxTurn = done.maxTurn,
-  ranFree = done.ranFree, stepSpeed = session.stepSpeed, sims = world.sims,
+  ranFree = done.ranFree, stepSpeed = session.stepSpeed, sims = world.sims, money = world.money,
 }))
 f:close()

@@ -657,6 +657,34 @@ class StepLockstepTest(unittest.TestCase):
         self.assertIn("save_request", types(out, HOST_PID))
         self.assertTrue(any("Desync bei Ben" in ev for ev in self.core.events))
 
+    def test_host_corrects_the_money(self):
+        (ben,), e = self.start_with("Ben")
+        fp = {"gt": "1000", "money": "5000.0"}
+
+        def check(n, money, pending=None):
+            self.core.handle(HOST_PID, {"t": "step_check", "e": e, "n": n, "fp": fp})
+            msg = {"t": "step_check", "e": e, "n": n, "fp": dict(fp, money=money)}
+            if pending is not None:
+                msg["moneyPending"] = pending
+            return [m for m in to(self.core.handle(ben, msg), ben) if m["t"] == "money_fix"]
+
+        self.assertEqual(check(25, "4700.0"), [{"t": "money_fix", "e": e, "n": 25, "amount": 300}])
+        # Buchung noch unterwegs: nicht doppelt
+        self.assertEqual(check(50, "4700.0", pending=300), [])
+        self.assertEqual(check(75, "5000.0"), [])
+        self.assertEqual(check(100, "5200.0")[0]["amount"], -200)
+        self.assertEqual(self.core.step_stats["moneyFixes"], 2)
+        self.assertEqual(self.core.desyncs, 0)
+        # Nicht lesbare Kasse: keine Buchung
+        self.assertEqual(check(125, "?: Fehler"), [])
+
+    def test_det_flags_go_into_the_save(self):
+        core = HostCore("Anna", players_file=os.path.join(self.tmp, "p3.json"), clock=self.clock,
+                        lobby=True, step_mode=True, det_order=True)
+        core.join("Ben")
+        req = [m for m in to(core.start_game(), HOST_PID) if m["t"] == "save_request"][0]
+        self.assertEqual(req["det"], {"random": True, "order": True})
+
     def test_check_skipped_while_a_late_op_is_only_at_the_builder(self):
         (ben,), e = self.start_with("Ben")
         for _ in range(3):

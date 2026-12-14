@@ -190,6 +190,11 @@ function stepText(st, isHost) {
   t += ` · exakte Prüfungen ${s.checksOk || 0}/${s.checks || 0} gleich`;
   if (s.late) t += ` · ${s.late} verspätete Aktion(en)`;
   if (s.softDiff) t += ` · Abweichung ohne Neuabgleich: ${s.softDiff.join(', ')}`;
+  if (s.moneyFixes) t += ` · Kasse ${s.moneyFixes}× angeglichen`;
+  if (s.epochs > 1) t += ` · ${s.epochs - 1} Abgleich(e)`;
+  const det = st.det || {};
+  const hl = [det.random ? 'Zufall' : null, det.order ? 'Reihenfolge' : null].filter(Boolean);
+  if (hl.length) t += ` · Gleichlauf-Hilfen: ${hl.join(', ')}`;
   return t;
 }
 function render() {

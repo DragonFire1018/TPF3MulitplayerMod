@@ -23,3 +23,12 @@ host =
 # "ja" = alle Spiele rechnen dieselben Simulationsschritte im Takt des
 # Gastgebers. Laesst sich auch in der Lobby im Browser umschalten.
 lockstep =
+
+# Nur beim Gastgeber, nur im Schritt-Lockstep: Gleichlauf-Hilfen fuer die
+# Skripte des Spiels (Staedte, Industrien ...).
+#   zufall = aus        -> Zufallszahlen NICHT auf allen PCs gleich machen
+#                          (Standard: an)
+#   reihenfolge = sortiert -> Tabellen in fester Reihenfolge durchlaufen
+#                          (Test: kann die Simulation verlangsamen)
+zufall =
+reihenfolge =

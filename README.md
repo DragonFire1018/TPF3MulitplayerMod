@@ -81,10 +81,10 @@ Dafür braucht es keinen Mitspieler: Spiel mit Mod laden, `LAN-MP Gastgeber.bat`
    - „kein Austauschordner beschreibbar“: das Spiel hat keinen der drei Ordner angenommen. Die Tafel nennt unter „Schreiben dort“ die Fehlermeldung je Ordner – bitte die Zeile `[LAN-MP] Kann in keinen Austauschordner schreiben …` aus dem Spiel-Log melden.
    - „Bridge nicht verbunden“: die Mod kann schreiben, aber keine Bridge antwortet.
    - „keine Daten vom Game-Script“: das Game-Script der Mod läuft nicht. Steht im Spiel-Log eine Zeile mit `[LAN-MP]`?
-2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.9“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
-3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.9) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
+2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.10“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
+3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.10) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
 4. **Austauschordner** (siehe Tafel, z.B. `…\local\mod_presets`): dort liegen `probe.lua`, `status.lua` und kurzlebige `in_…`/`out_…`-Dateien (in `mod_presets` jeweils mit `lanmp_` davor). Die Bridge meldet im Konsolenfenster „Die Mod schreibt in …“, wenn sie dorthin wechselt.
-5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.9 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
+5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.10 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
 
 Was sich allein **nicht** prüfen lässt: das Übertragen von Bauten an andere PCs, den Karten-Abgleich und den Determinismus-Test. Dafür braucht es mindestens einen Mitspieler.
 
@@ -165,6 +165,15 @@ Der Determinismus-Test hat im Spiel bestanden: Aus demselben Spielstand rechnen 
 
 Ausschalten (Häkchen weg) lässt die Spiele wieder selbst laufen (normaler Takt über die Spielzeit).
 
+**Gleichlauf-Hilfen (seit 0.5.10):**
+
+- **Kasse:** Der Gastgeber gibt sie vor. Weicht sie bei einer Prüfung ab, bucht die Mod des Mitspielers den Unterschied als „Sonstiges“ (`api.cmd.makeJournalBookAssetCmd`). Das Protokoll zeigt „Kasse an den Gastgeber angeglichen“.
+- **Zufall:** Die Skripte des Spiels (Städte, Industrien, Kredite …) ziehen Zufallszahlen mit `math.random`, und jeder PC zieht andere. Im Schritt-Lockstep hängt eine Zufallszahl nur noch von Spielzeit, Stelle im Code und Anzahl der Züge dort ab. Sie ist damit auf allen PCs gleich. Abschalten: `zufall = aus` in `LAN-MP Einstellungen.txt`.
+- **Reihenfolge (Test):** Lua durchläuft Tabellen mit Text-Schlüsseln auf jedem PC in anderer Reihenfolge, weil Texte mit einem Zufallswert je Programmstart gemischt werden. Laut MPFever ist das **die Hauptursache** dafür, dass Städte auseinanderlaufen. Mit `reihenfolge = sortiert` werden solche Tabellen in der Simulation sortiert durchlaufen. Ob das bei den Skripten des Spiels wirkt und wie viel Rechenzeit es kostet, ist offen; die exakten Prüfungen zeigen es.
+- **Nachgebaute Bauten** gelten als „vom Spieler gebaut“ (wie beim Bauenden). Das Stadt-Skript wertet nur solche Bauten aus. Vorher rechneten die Städte beim Mitspieler anders.
+
+Die Hilfen stehen im Spielstand und gelten ab dem Laden auf allen PCs gleichzeitig. Ein Umschalten wirkt deshalb erst beim nächsten Abgleich.
+
 Ohne Lobby (Beitritt jederzeit, Spiel läuft sofort): `python -m tpf3mp host --no-lobby`. Ohne Browser: `--no-browser` (Adresse steht im Konsolenfenster).
 
 ## Wie es funktioniert
@@ -192,6 +201,21 @@ Ohne Lobby (Beitritt jederzeit, Spiel läuft sofort): `python -m tpf3mp host --n
 
 Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 
+## Von MPFever gelernt
+
+[MPFever](https://github.com/dkdknight/MPFever) ist ein anderes, viel weiter entwickeltes Multiplayer-Projekt für Transport Fever 3: übers Internet, mit eigenem Launcher und dedizierten Servern. Seine Forschungsnotizen (`docs/RESEARCH.md` dort) beschreiben genau, warum Spiele auseinanderlaufen. Diese Mod übernimmt daraus **Erkenntnisse, keinen Code** (MPFever steht unter der GPL-3.0):
+
+- Nachgebaute Bauten mit `playerInitiated = true` (Städte rechnen sonst anders), Kassen-Angleichung über eine Journal-Buchung, deterministischer Zufall und sortierte Reihenfolge in der Simulation (siehe oben), feste Reihenfolge der Signale beim Nachbauen.
+- **Die wichtigste Grenze dieser Mod:** MPFever greift mit einem eigenen Windows-Modul direkt in das Spiel ein, also per Reverse Engineering. So behebt es Dinge, die aus Lua heraus nicht erreichbar sind:
+  - den Zufallswert, mit dem Lua Texte mischt (die Hauptursache);
+  - die Reihenfolge, in der freie Entity-IDs vergeben werden;
+  - Tiere, die parallel auf mehreren Kernen bewegt werden;
+  - Rechenfunktionen, die je nach Windows-Version minimal anders rechnen;
+  - das Alter neuer Straßenstücke.
+
+  Laut MPFever laufen zwei Spiele ohne diese Eingriffe nach etwa 1600 bis 1900 Schritten auseinander (bei 1x etwa 5 bis 6 Minuten Spielzeit), auch ohne dass jemand etwas tut. Diese Mod bleibt bei der offiziellen Schnittstelle. Im Schritt-Lockstep ist deshalb mit einem Abgleich alle paar Minuten zu rechnen, bis die Hilfen oben (vor allem „Reihenfolge“) zeigen, wie weit es auch ohne Eingriff geht.
+- **Auf allen PCs gleich** müssen sein: die Spielversion (Build), die DLCs (die Zusatzpakete setzen eigene Tiere, Personen und Fahrzeuge in die Welt) und die Mods.
+
 ## Stand & Grenzen
 
 | Bereich | Stand |
@@ -203,7 +227,7 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 | Einwohner, Städte, Industrie, Fracht | simuliert jeder PC selbst, werden nicht laufend verglichen → gleich nach jedem Welt-Abgleich (Standard alle 30 min), dazwischen kleine Abweichungen möglich |
 | Fahrzeugpositionen | werden nicht direkt übertragen (die Referenz bietet kein „Fahrzeug versetzen“). Die Desync-Prüfung erkennt auseinanderlaufende Fahrzeuge und synchronisiert neu. |
 | Gleichzeitiges Bauen am selben Fleck | kann kollidieren → Fehlermeldung bzw. Desync → automatischer Resync |
-| Kasse | eine gemeinsame; Einnahmen können zwischen zwei Abgleichen leicht abweichen |
+| Kasse | eine gemeinsame; Einnahmen können zwischen zwei Abgleichen leicht abweichen. Im Schritt-Lockstep gleicht der Gastgeber sie bei jeder Prüfung an (seit 0.5.10). |
 | Mehr als 2 Spieler | vorgesehen (bis 8 Farben), getestet ist der Ablauf mit 2 |
 | Determinismus-Test | fertig, mit simulierter Welt getestet (gleich und absichtlich ungleich); im echten Spiel bestanden (1110 Schritte) |
 | Schritt-Lockstep | fertig, mit simulierter Welt getestet (gleich, absichtlich ungleich, Bauen, Tempo); **im echten Spiel noch nicht erprobt**, umschaltbar |
@@ -225,6 +249,7 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 - Wo genau das Spiel Spielstände ablegt (die Bridge sucht sie über die Namen aus `probe`).
 - Ob Debug-Befehle (`api.cmd.debug.*`) im normalen Spiel ausgeführt werden und bei Pause rechnen, und ob ein geladener Spielstand pausiert startet (der Determinismus-Test prüft die Spielzeit und meldet, wenn der Startzustand schon verschieden ist). Bestätigt (0.5.6): Der Befehl rechnet im Spiel bei Pause, 1110 Schritte gaben auf zwei PCs dasselbe Ergebnis.
 - Schritt-Lockstep: wie lang ein Simulationsschritt in Spielzeit ist (die Bridge misst es; die simulierte Welt nimmt 200 ms an), wie schnell der Befehl im Spiel kleine Schrittzahlen 5-mal pro Sekunde rechnet, ob eine Tempo-Taste des Spiels vor dem Zurücksetzen schon einen Schritt rechnet, und ob Bauvorschläge bei Tempo 0 sofort ausgeführt werden. Die Tafel und die Lobby zeigen die Messwerte; bitte das Protokoll schicken.
+- Gleichlauf-Hilfen (0.5.10): ob die Skripte des Spiels das ersetzte `math.random` bzw. `pairs` benutzen (oder sich vorher eine eigene Kopie gemerkt haben), ob `debug.getinfo` in der Simulation verfügbar ist (sonst zählen alle Stellen gemeinsam), und wie viel Rechenzeit das Sortieren kostet (gemessen mit Lua 5.2: eine Tabelle mit 200 Text-Schlüsseln braucht sortiert etwa 10-mal so lange). Lua vergleicht Texte über die Spracheinstellung des Systems (`strcoll`); stellt das Spiel sie je nach Windows-Sprache um, könnten PCs mit verschiedener Sprache dennoch verschieden sortieren. Ob die Buchung zum Angleichen der Kasse im Finanzfenster als „Sonstiges“ erscheint.
 - Ob ein Spielstand, der gespeichert und wieder geladen wird, exakt dem Zustand im Speicher entspricht. Der Schritt-Lockstep verlässt sich nicht darauf: Bei jedem Abgleich lädt auch der Gastgeber.
 
 ## Fehlerbehebung

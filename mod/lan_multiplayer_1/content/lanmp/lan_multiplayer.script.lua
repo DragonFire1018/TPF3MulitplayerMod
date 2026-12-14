@@ -16,6 +16,7 @@
 local Session = require "/lanmp/session.lua"
 local GameApi = require "/lanmp/game_api.lua"
 local Exchange = require "/lanmp/exchange.lua"
+local Determinism = require "/lanmp/determinism.lua"
 
 local session = nil
 local disabled = false
@@ -92,7 +93,29 @@ end
 
 local script = {}
 
+-- Gleichlauf-Hilfen (determinism.lua): einmal je Lua-Zustand der Simulation,
+-- beim ersten update() nach dem Laden, nach den Flags im Spielstand. So gelten
+-- sie auf allen PCs ab demselben Schritt (alle laden denselben Spielstand).
+local detChecked = false
+local function simGameTime()
+	return api.engine.getComponent(api.engine.util.getWorld(), api.type.ComponentType.GAME_TIME).gameTime
+end
+local function installDeterminism(state)
+	detChecked = true
+	local ok, st = pcall(function() return state:get() end)
+	local lan = ok and type(st) == "table" and type(st.lanmp) == "table" and st.lanmp or nil
+	if not (lan and lan.stepMode) then return end
+	local okI, err = pcall(Determinism.install, _G, {
+		random = lan.detRandom ~= false,
+		order = lan.detOrder == true,
+		gameTime = simGameTime,
+		log = function(msg) GameApi.log("[LAN-MP] " .. msg) end,
+	})
+	if not okI then GameApi.log("[LAN-MP] Gleichlauf-Hilfen nicht möglich: " .. tostring(err)) end
+end
+
 function script.update(userParams, state, dt)
+	if not detChecked then installDeterminism(state) end
 	if not state:hasEventSubscriptions() then
 		state:subscribeToEvent("lanmpPersist")
 	end

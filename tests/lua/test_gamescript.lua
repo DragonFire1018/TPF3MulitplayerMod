@@ -256,8 +256,10 @@ api.res = strict("api.res", {
   },
 })
 local wanted, built, attempts = "perList", nil, 0
+local lastPlayerInitiated = nil
 api.cmd.makeWorldBuildProposalCmd = function(proposal, ctx, ignoreErrors, playerInitiated)
   attempts = attempts + 1
+  lastPlayerInitiated = playerInitiated
   local sp = proposal.streetProposal
   local nodes = {}
   for i, n in ipairs(sp.nodesToAdd) do
@@ -285,6 +287,7 @@ local res, resErr
 GameApi.applyBuild({ edgesAdd = { street(0, 100), street(100, 200) } }, function(ok, e) res, resErr = ok, e end)
 check(res == true and built and #built.streetProposal.edgesToAdd == 2 and #built.streetProposal.nodesToAdd == 3
   and attempts == 1, "Straße: Vorschlag mit Fahrspuren der Vorlage, Nummerierung je Liste" .. (resErr and (" – " .. resErr) or ""))
+check(lastPlayerInitiated == true, "nachgebaut als vom Spieler ausgelöster Bau (Städte rechnen wie beim Bauenden)")
 wanted, attempts, res = "shared", 0, nil
 GameApi.applyBuild({ edgesAdd = { street(300, 400) } }, function(ok, e) res, resErr = ok, e end)
 check(res == true and attempts == 2, "lehnt das Spiel die Nummerierung ab, klappt es mit der anderen")

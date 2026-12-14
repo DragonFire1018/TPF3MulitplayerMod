@@ -696,5 +696,99 @@ test("Schritt-Lockstep: Abgleich pausiert die Runden, Aktionen alter Epochen ver
   eq(wh.speed, 2)
 end)
 
+print("Gleichlauf-Hilfen der Simulation")
+local Det = require "/lanmp/determinism.lua"
+
+test("Zufall hängt nur von Spielzeit, Stelle und Anzahl ab", function()
+  local t = 1000
+  local site = 1
+  local function getinfo() return { source = "@C:/Spiel/res/town.lua", currentline = site } end
+  local function seq(rnd)
+    local r = {}
+    t, site = 1000, 1
+    r[#r + 1] = rnd(); r[#r + 1] = rnd(); site = 2; r[#r + 1] = rnd(10)
+    t = 1200; site = 1; r[#r + 1] = rnd(5, 7)
+    return r
+  end
+  local a = Det.makeRandom({ gameTime = function() return t end, getinfo = getinfo })
+  local b = Det.makeRandom({ gameTime = function() return t end, getinfo = getinfo })
+  local ra = seq(a)
+  -- anderer PC: vorher wurde an einer anderen Stelle gezogen, das ändert nichts
+  site = 99; b(); b()
+  local rb = seq(b)
+  eq(ra, rb, "gleiche Zahlen auf beiden PCs")
+  truthy(ra[1] ~= ra[2], "zweiter Zug derselben Stelle ist anders")
+  truthy(ra[1] >= 0 and ra[1] < 1)
+  truthy(ra[3] >= 1 and ra[3] <= 10 and ra[3] == math.floor(ra[3]))
+  truthy(ra[4] >= 5 and ra[4] <= 7)
+  -- andere Ordner (anderer PC) ergeben dieselbe Stelle
+  local c = Det.makeRandom({ gameTime = function() return t end,
+    getinfo = function() return { source = "@/home/x/mods/town.lua", currentline = site } end })
+  eq(seq(c), ra, "nur der Dateiname zählt")
+end)
+
+test("randomseed startet eine eigene Folge je Datei", function()
+  local t = 5
+  local function getinfo() return { source = "@con.lua", currentline = 3 } end
+  local r1, s1 = Det.makeRandom({ gameTime = function() return t end, getinfo = getinfo })
+  local r2, s2 = Det.makeRandom({ gameTime = function() return t end, getinfo = getinfo })
+  s1(42); local a = { r1(100), r1(100) }
+  r2(); r2(); s2(42); local b = { r2(100), r2(100) }
+  eq(a, b, "nach demselben Seed dieselbe Folge")
+  s2(43)
+  truthy(r2(1000000) ~= nil)
+end)
+
+test("sortiertes pairs: Text-Schlüssel unabhängig von der Einfügereihenfolge", function()
+  local sp = Det.makeSortedPairs(pairs, next)
+  local a, b = {}, {}
+  local keys = { "zeta", "alpha", "mitte", "beta", 3, 1, true }
+  for i = 1, #keys do a[keys[i]] = i end
+  for i = #keys, 1, -1 do b[keys[i]] = i end
+  local function order(t)
+    local r = {}
+    for k in sp(t) do r[#r + 1] = tostring(k) end
+    return r
+  end
+  eq(order(a), { "1", "3", "alpha", "beta", "mitte", "zeta", "true" })
+  eq(order(a), order(b))
+  -- reine Zahlentabellen: alle Einträge, ohne Sortieren
+  local n, sum = 0, 0
+  for k, v in sp({ 10, 20, 30, [100] = 5 }) do n = n + 1; sum = sum + v end
+  eq({ n, sum }, { 4, 65 })
+  -- unterwegs gelöschte Einträge werden ausgelassen
+  local t = { a = 1, b = 2, c = 3 }
+  local seen = {}
+  for k in sp(t) do seen[#seen + 1] = k; if k == "a" then t.b = nil end end
+  eq(seen, { "a", "c" })
+  -- __pairs und Nicht-Tabellen bleiben beim Original
+  local called = false
+  local mt = setmetatable({}, { __pairs = function(x) called = true; return next, {}, nil end })
+  for _ in sp(mt) do end
+  -- (Lua 5.1 kennt __pairs nicht; entscheidend: sortedPairs gibt an pairs ab)
+  local tabKeys = {}
+  local k1, k2 = {}, {}
+  tabKeys[k1] = 1; tabKeys[k2] = 2; tabKeys.x = 3
+  local cnt = 0
+  for _ in sp(tabKeys) do cnt = cnt + 1 end
+  eq(cnt, 3, "Tabellen als Schlüssel bleiben dabei")
+end)
+
+test("einsetzen: nur einmal je Lua-Zustand, nur was gewünscht ist", function()
+  local env = { math = { random = function() return 0.5 end, randomseed = function() end },
+    pairs = pairs, next = next, debug = debug }
+  local logs = {}
+  local D2 = dofile("mod/lan_multiplayer_1/content/lanmp/determinism.lua")
+  local res = D2.install(env, { random = true, order = false, gameTime = function() return 7 end,
+    log = function(m) logs[#logs + 1] = m end })
+  eq(res, { "Zufall" })
+  truthy(env.math.random ~= nil and env.pairs == pairs)
+  local r = env.math.random(1, 6)
+  truthy(r >= 1 and r <= 6)
+  eq(D2.install(env, { random = true, order = true, gameTime = function() return 7 end }), { "Reihenfolge" })
+  truthy(env.pairs ~= pairs)
+  eq(#logs, 1)
+end)
+
 print(string.format("\n%d bestanden, %d fehlgeschlagen", passed, failed))
 os.exit(failed == 0 and 0 or 1)

@@ -23,7 +23,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.9"
+Session.VERSION = "0.5.10"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -94,6 +94,7 @@ function Session.new(opts)
   self.step = nil                 -- laufende Epoche (siehe onStepStart)
   self.stepOn = false             -- war der Schritt-Lockstep beim letzten tick an?
   self.stepSpeed = 1
+  self.moneyPending = 0        -- gebuchte Kassen-Angleichungen ohne Rückmeldung
   if self.store.stepMode then self.api.setGameSpeed(0) end
   return self
 end
@@ -247,6 +248,8 @@ function Session:handle(msg, now)
         self:log(self.notice)
       end
     end
+  elseif t == "money_fix" then
+    self:onMoneyFix(msg)
   elseif t == "step_speed" then
     self.stepSpeed = msg.speed
     self:log(string.format("%s setzt das Tempo auf %s", tostring(msg.by),
@@ -273,6 +276,10 @@ function Session:onSaveRequest(msg)
     self.notice = "Determinismus-Test: Karte wird verteilt …"
   end
   self.store.stepMode = msg.stepMode and true or nil
+  -- Gleichlauf-Hilfen der Simulation (determinism.lua, eingesetzt beim Laden)
+  local det = type(msg.det) == "table" and msg.det or {}
+  self.store.detRandom = (msg.stepMode and det.random == false) and false or nil
+  self.store.detOrder = (msg.stepMode and det.order == true) and true or nil
   -- Ablauf: kurz warten (laufende Bauaktion abschließen), dann alle noch nicht
   -- gesendeten lokalen Änderungen erfassen und den Mod-Zustand sichern, dann
   -- – sobald der Engine-Zustand ihn übernommen hat – speichern.
@@ -928,7 +935,23 @@ function Session:sendStepCheck(s)
   local ok, fp = pcall(self.api.simFingerprint, { noIds = true })
   if not ok then fp = { err = "?: " .. tostring(fp) } end
   self.ex:send({ t = "step_check", e = s.epoch, n = s.done, fp = fp,
-    infra = self.infra:fingerprint(), fleet = self.fleet:fingerprint() })
+    infra = self.infra:fingerprint(), fleet = self.fleet:fingerprint(),
+    moneyPending = self.moneyPending ~= 0 and self.moneyPending or nil })
+end
+
+-- Der Gastgeber gibt die Kasse vor: die an einer Prüfung gemessene Differenz
+-- wird gebucht (wirkt im nächsten Schritt). Bis zur Rückmeldung zählt sie als
+-- "unterwegs", damit die nächste Prüfung sie nicht noch einmal korrigiert.
+function Session:onMoneyFix(msg)
+  local s = self.step
+  local amount = tonumber(msg.amount)
+  if not s or msg.e ~= s.epoch or not amount or amount == 0 then return end
+  self.moneyPending = (self.moneyPending or 0) + amount
+  self.stats.moneyFixes = (self.stats.moneyFixes or 0) + 1
+  self:log(string.format("Kasse an den Gastgeber angeglichen (Runde %s): %+d", tostring(msg.n), amount))
+  self.api.bookMoney(amount, function()
+    self.moneyPending = (self.moneyPending or 0) - amount
+  end)
 end
 
 -- Eigene Änderungen an dieser Grenze erfassen; ein "step_hold" danach freigeben

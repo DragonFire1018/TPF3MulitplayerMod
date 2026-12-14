@@ -116,6 +116,9 @@ class EndToEndTest(unittest.TestCase):
         self.assertFalse(h.get("ranFree") or c.get("ranFree"), dump())
         self.assertIsNotNone(step["msPerStep"], dump())
         self.assertAlmostEqual(step["msPerStep"], 200.0, delta=1.0)
+        # Kasse: Nachbauen kostet in der Testwelt anders – der Gastgeber gleicht sie an
+        self.assertGreaterEqual(step["stats"].get("moneyFixes", 0), 1, dump())
+        self.assertGreaterEqual(c["stats"].get("moneyFixes", 0), 1, dump())
 
     def test_step_lockstep_detects_divergence(self):
         """Schritt-Lockstep, aber die Simulation des Mitspielers würfelt: die

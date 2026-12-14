@@ -149,7 +149,9 @@ def main(argv=None):
     async def run_host():
         rt = HostRuntime(name, exchange_dir, save_dir, port=args.port, lobby=not args.no_lobby,
                          web_port=web_port, world_sync_minutes=args.world_sync,
-                         step_mode=args.lockstep or settings.get("lockstep", "").strip().lower() in ("1", "ja", "an", "true"))
+                         step_mode=args.lockstep or settings.get("lockstep", "").strip().lower() in ("1", "ja", "an", "true"),
+                         det_random=settings.get("zufall", "").strip().lower() not in ("aus", "nein", "0", "false"),
+                         det_order=settings.get("reihenfolge", "").strip().lower() in ("sortiert", "ja", "an", "1", "true"))
         await rt.start()
         if not rt.web and not rt.core.started:
             rt.out("Ohne Browser-Lobby: Spiel wird sofort gestartet.")

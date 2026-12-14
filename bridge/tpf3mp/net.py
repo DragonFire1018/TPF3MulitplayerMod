@@ -165,12 +165,13 @@ class Printer:
 class HostRuntime:
     def __init__(self, name, exchange_dir, save_dir, port=DEFAULT_PORT, bind="0.0.0.0",
                  discovery_port=None, quiet=False, lobby=False, web_port=None, world_sync_minutes=0,
-                 step_mode=False):
+                 step_mode=False, det_random=True, det_order=False):
         self.out = Printer(quiet)
         self.exchange = Exchange(exchange_dir)
         announce_exchange(self)
         self.core = HostCore(name, players_file=os.path.join(exchange_dir, "players.json"), on_log=self.out,
-                             lobby=lobby, world_sync_minutes=world_sync_minutes, step_mode=step_mode)
+                             lobby=lobby, world_sync_minutes=world_sync_minutes, step_mode=step_mode,
+                             det_random=det_random, det_order=det_order)
         self.web = WebLobby(self, web_port) if web_port else None
         self.transfers = {}         # pid -> {"sent", "total"}
         self.save_dir = save_dir

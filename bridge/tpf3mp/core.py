@@ -190,7 +190,8 @@ class Player:
 
 class HostCore:
     def __init__(self, host_name="Gastgeber", players_file=None, clock=time.time, on_log=None, lobby=False,
-                 world_sync_minutes=0, bridge_version=__version__, step_mode=False):
+                 world_sync_minutes=0, bridge_version=__version__, step_mode=False, det_random=True,
+                 det_order=False):
         self.clock = clock
         self.bridge_version = bridge_version
         self.on_log = on_log
@@ -223,6 +224,10 @@ class HostCore:
         self.dettest_last = None           # Ergebnis des letzten Tests
         # Schritt-Lockstep
         self.step_mode = bool(step_mode)
+        # Gleichlauf-Hilfen der Simulation im Schritt-Lockstep (determinism.lua):
+        # stehen im Spielstand, gelten ab dem Laden auf allen PCs
+        self.det_random = bool(det_random)
+        self.det_order = bool(det_order)
         self.step = None                   # Zustand der laufenden Epoche (siehe _step_begin)
         self.step_phase = None             # None | "sync" | "hostload" | "run"
         self.step_host = None              # Gastgeber lädt mit: {"at", "loaded", "saved"}
@@ -435,6 +440,7 @@ class HostCore:
         if self.step_mode:
             # Wer diesen Spielstand lädt, hält das Spiel sofort an (Runden kommen vom Gastgeber)
             msg["stepMode"] = True
+            msg["det"] = {"random": self.det_random, "order": self.det_order}
         return msg
 
     def waiting_for_save(self):
@@ -1069,7 +1075,7 @@ class HostCore:
         if host is None:
             return []
         self.step_stats["checks"] += 1
-        out, bad = [], []
+        out, bad, fixes = [], [], []
         for pid in parts:
             if pid == HOST_PID:
                 continue
@@ -1081,6 +1087,9 @@ class HostCore:
                                  for k in sorted(STEP_SOFT_KEYS) if hf.get(k) != of.get(k))
                 self.log(f"Schritt-Lockstep: bei {q.name} weicht ab in Runde {n} (ohne Neuabgleich): {vals}")
             self.step_stats["softDiff"] = soft or None
+            fix = self._money_fix(host, entry[pid], n)
+            if fix:
+                fixes.append((pid, fix))
             if not hard:
                 st["mismatch"][pid] = 0
                 out.append((pid, {"t": "sync_status", "ok": True, "turn": n, "exact": True}))
@@ -1092,6 +1101,7 @@ class HostCore:
             if st["mismatch"][pid] >= MISMATCH_LIMIT:
                 bad.append((q, reason))
         all_same = all(m.get("ok") for _pid, m in out)
+        out += fixes
         self.step_stats["lastCheck"] = {"turn": n, "ok": all_same}
         if all_same:
             self.step_stats["checksOk"] += 1
@@ -1105,11 +1115,31 @@ class HostCore:
             out += self._step_sync(f"Desync bei {q.name}")
         return out
 
+    def _money_fix(self, host, other, n):
+        """Der Gastgeber gibt die Kasse vor: Unterschied an derselben Runde,
+        abzüglich dessen, was beim Mitspieler schon gebucht, aber noch nicht
+        angekommen ist."""
+        def num(v):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
+        hm = num((host.get("fp") or {}).get("money"))
+        om = num((other.get("fp") or {}).get("money"))
+        if hm is None or om is None:
+            return None
+        delta = int(round(hm - om - (num(other.get("moneyPending")) or 0)))
+        if delta == 0:
+            return None
+        self.step_stats["moneyFixes"] = self.step_stats.get("moneyFixes", 0) + 1
+        return {"t": "money_fix", "e": self.step["epoch"], "n": n, "amount": delta}
+
     def step_state(self):
         st = self.step or {}
         return {"on": self.step_mode, "phase": self.step_phase, "turn": st.get("turn"),
                 "speed": self.step_speed, "steps": self._step_steps(), "msPerStep": self.step_ms,
-                "waiting": st.get("waiting"), "interval": STEP_INTERVAL, "stats": dict(self.step_stats)}
+                "waiting": st.get("waiting"), "interval": STEP_INTERVAL, "stats": dict(self.step_stats),
+                "det": {"random": self.det_random, "order": self.det_order}}
 
     # Determinismus-Test --------------------------------------------------------
     #
