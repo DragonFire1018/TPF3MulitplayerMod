@@ -39,11 +39,21 @@ def resolve_save_dir(rt):
         return rt.save_dir
     rt.exchange.load_template()           # probe neu lesen (Spielstandnamen)
     names = list((rt.exchange.probe or {}).get("saveGames") or []) + [SAVE_NAME]
-    found = paths.find_save_dir(os.path.dirname(rt.exchange.dir), names)
+    found = paths.find_save_dir(rt.exchange.base, names)
     if found:
         rt.save_dir = found
         rt.out(f"Spielstand-Ordner gefunden: {found}")
     return found
+
+
+def announce_exchange(rt):
+    """Meldet im Konsolenfenster, in welchen Ordner die Mod schreibt."""
+    def on_switch(directory, prefix):
+        rt.out(f"Die Mod schreibt in {directory}" + (f" (Dateien {prefix}…)" if prefix else "") +
+               " – die Bridge tauscht ab jetzt dort aus.")
+    rt.exchange.on_switch = on_switch
+    if rt.exchange.dir != rt.exchange.slots[0][0]:
+        on_switch(rt.exchange.dir, rt.exchange.fprefix)
 
 
 def save_files(save_dir, name=SAVE_NAME):
@@ -157,6 +167,7 @@ class HostRuntime:
                  discovery_port=None, quiet=False, lobby=False, web_port=None, world_sync_minutes=0):
         self.out = Printer(quiet)
         self.exchange = Exchange(exchange_dir)
+        announce_exchange(self)
         self.core = HostCore(name, players_file=os.path.join(exchange_dir, "players.json"), on_log=self.out,
                              lobby=lobby, world_sync_minutes=world_sync_minutes)
         self.web = WebLobby(self, web_port) if web_port else None
@@ -403,6 +414,7 @@ class ClientRuntime:
         self.pending_settings = {}
         self.name = name
         self.exchange = Exchange(exchange_dir)
+        announce_exchange(self)
         self.save_dir = save_dir
         self.host = host
         self.port = port

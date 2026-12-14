@@ -7,7 +7,9 @@ local json = require "/lanmp/json.lua"
 
 local t = 0
 local files, cmds, pushes = {}, {}, {}
-local lanmpDir = false     -- gibt es den Ordner "lanmp" schon? (legt die Bridge an)
+-- Ordner, die app.saveUserdata annimmt. Im Spiel (0.5.5) lehnte es "lanmp"
+-- ab, obwohl der Ordner existierte – angenommen wird hier zunächst keiner.
+local validDirs = {}
 local function strict(name, tbl)
   return setmetatable(tbl, { __index = function(_, k) error("nicht nachgebaut: " .. name .. "." .. tostring(k), 2) end })
 end
@@ -58,8 +60,8 @@ api = strict("api", {
 
 app = strict("app", {
   saveUserdata = function(dir, name, tbl)
-    -- so meldet sich das Spiel, wenn es den Ordner (noch) nicht gibt
-    if dir == "lanmp" and not lanmpDir then error("The directory you trying to access is not available or invalid") end
+    -- so meldet sich das Spiel bei einem Ordner, den es nicht annimmt
+    if not validDirs[dir] then error("The directory you trying to access is not available or invalid") end
     files[dir .. "/" .. name] = json.decode(json.encode(tbl))
   end,
   loadUserdata = function(dir, name) return files[dir .. "/" .. name] end,
@@ -110,14 +112,15 @@ local stateRO = { get = function() return stored end }
 local v = script.guiHandleEvent({}, stateRO, {}, "", "lanmp_ui", "view", nil)
 check(type(v) == "table" and v.bridge == false, "Ansicht vor dem Start")
 
--- Spielstart vor der Bridge: der Ordner "lanmp" fehlt noch
+-- kein Austauschordner wird angenommen
 for _ = 1, 30 do t = t + 0.1; script.guiUpdate({}, stateRO, {}) end
 local function logged(s)
   for _, l in ipairs(logs) do if l:find(s, 1, true) then return true end end
   return false
 end
-check(files["lanmp/probe"] == nil and logged("Kann nicht in den Ordner lanmp schreiben"),
-  "fehlender Ordner lanmp wird gemeldet")
+check(next(files) == nil and logged("Kann in keinen Austauschordner schreiben")
+  and logged("(lanmp: ") and logged(" | mod_presets: ") and logged("not available or invalid"),
+  "abgelehnte Ordner werden alle gemeldet")
 local last = pushes[#pushes]
 check(last and last.name == "lanmpView" and type(last.param) == "table" and last.param.exchangeOk == false,
   "Spielleiste bekommt die Daten per fireReactEvent (mit Hinweis auf den Ordner)")
@@ -125,22 +128,28 @@ local n = #pushes
 for _ = 1, 10 do t = t + 0.1; script.guiUpdate({}, stateRO, {}) end
 check(#pushes - n == 2, "Daten gehen alle 0,5 s an die Spielleiste")
 
--- Bridge legt den Ordner an: die Mod schreibt innerhalb weniger Sekunden
-lanmpDir = true
+-- mod_presets wird angenommen: die Mod schreibt dort (mit Präfix)
+validDirs.mod_presets = true
 for _ = 1, 35 do t = t + 0.1; script.guiUpdate({}, stateRO, {}) end
-local probe = files["lanmp/probe"]
-check(probe ~= nil and logged("Austausch funktioniert jetzt"), "probe wird nachgeholt, sobald der Ordner da ist")
+local probe = files["mod_presets/lanmp_probe"]
+check(probe ~= nil and logged("Austausch funktioniert jetzt – Ordner mod_presets"),
+  "probe landet im ersten Ordner, den das Spiel annimmt")
 local info = probe and json.decode(probe.json) or {}
+check(info.exchangeDir == "mod_presets", "probe nennt den Austauschordner")
+-- später angenommene Ordner ändern nichts mehr
+validDirs.lanmp = true
+for _ = 1, 35 do t = t + 0.1; script.guiUpdate({}, stateRO, {}) end
+check(files["lanmp/probe"] == nil, "die Mod bleibt beim gewählten Ordner")
 check(info.saveGames and info.saveGames[1] == "meine_karte", "probe enthält die Spielstandnamen")
 check(info.userDataFolder == "C:/Steam/userdata/1/3493540/local", "probe enthält den Userdata-Ordner")
 
 -- Bridge meldet sich als Gastgeber
-files["lanmp/status"] = { json = json.encode({ epoch = "e1", ts = 1700000003, role = "host", playerId = "p1",
+files["mod_presets/lanmp_status"] = { json = json.encode({ epoch = "e1", ts = 1700000003, role = "host", playerId = "p1",
   players = { { id = "p1", name = "Anna", connected = true, active = true } }, inSeq = 0, lobbyStarted = true }) }
 for _ = 1, 10 do t = t + 0.1; script.guiUpdate({}, stateRO, {}) end
 local hello = false
 for name, f in pairs(files) do
-  if name:match("^lanmp/out_") then
+  if name:match("^mod_presets/lanmp_out_") then
     for _, m in ipairs(json.decode(f.json)) do if m.t == "hello" then hello = true end end
   end
 end

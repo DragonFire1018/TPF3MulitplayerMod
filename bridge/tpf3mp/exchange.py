@@ -1,7 +1,10 @@
 """Austausch mit der Mod über den Userdata-Ordner (Gegenstück zu lanmp/exchange.lua).
 
 Die Mod schreibt und liest mit app.saveUserdata / app.loadUserdata /
-app.removeUserdata im Unterordner "lanmp" des TF3-Userdata-Ordners:
+app.removeUserdata in einem Unterordner des TF3-Userdata-Ordners – dem ersten
+aus paths.EXCHANGE_SLOTS, den das Spiel annimmt (lanmp, mods/lan_multiplayer_1/
+lanmp oder mod_presets mit Präfix "lanmp_" vor jedem Dateinamen). Die Bridge
+schaut in alle und folgt dem Ordner mit der frischesten probe-Datei:
 
     probe.<ext>               Mod -> Bridge: Kennung; Vorlage für das Dateiformat
     status.<ext>              Bridge -> Mod: Rolle, Spieler, Epoche, Zeitstempel, inSeq
@@ -19,16 +22,33 @@ import re
 import time
 import uuid
 
-from . import luatable
+from . import luatable, paths
 
 OUT_RE = re.compile(r"^out_([a-z0-9]+)_(\d+)(\.[^.]+)?$")
 BAD_FILE_AGE = 5.0   # s: so lange darf eine Mod-Datei unlesbar (halb geschrieben) sein
+FOLLOW_INTERVAL = 1.0  # s: so oft wird geprüft, in welchen Ordner die Mod schreibt
 
 
 class Exchange:
-    def __init__(self, directory: str):
-        self.dir = directory
-        os.makedirs(self.dir, exist_ok=True)
+    def __init__(self, directory: str, slots=None):
+        """directory: eigener Austauschordner (<Userdata>/lanmp, wird angelegt).
+        slots: alle möglichen Ordner [(Ordner, Präfix)]; Standard: heißt
+        directory "lanmp", die aus paths.EXCHANGE_SLOTS, sonst nur directory."""
+        os.makedirs(directory, exist_ok=True)
+        self.base = os.path.dirname(os.path.normpath(directory))   # Userdata-Ordner
+        if slots is None:
+            if os.path.basename(os.path.normpath(directory)) == paths.EXCHANGE_SUBDIR:
+                slots = paths.exchange_slots(self.base)
+                slots[0] = (directory, "")
+            else:
+                slots = [(directory, "")]
+        self.slots = list(slots)
+        self.dir, self.fprefix = self.slots[0]
+        self.on_switch = None      # Rückruf(ordner, präfix), wenn die Bridge der Mod folgt
+        self._last_follow = None
+        best = self._freshest_slot()
+        if best:
+            self.dir, self.fprefix = best
         self.epoch = uuid.uuid4().hex[:12]
         self.in_seq = 0
         self.status = {}
@@ -41,12 +61,63 @@ class Exchange:
         self.inst_order = {}       # Instanz -> erste Sichtung (Reihenfolge)
         self._cleanup()
 
+    # Ordner der Mod ----------------------------------------------------------------
+
+    def _freshest_slot(self):
+        best, best_t = None, None
+        for d, prefix in self.slots:
+            t = paths.probe_mtime(d, prefix)
+            if t is not None and (best_t is None or t > best_t):
+                best, best_t = (d, prefix), t
+        return best
+
+    def follow(self, force=False):
+        """Schreibt die Mod (frischere probe) in einen anderen Ordner, dorthin
+        wechseln. Gibt True zurück, wenn gewechselt wurde."""
+        now = time.monotonic()
+        if not force and self._last_follow is not None and now - self._last_follow < FOLLOW_INTERVAL:
+            return False
+        self._last_follow = now
+        best = self._freshest_slot()
+        if not best or best == (self.dir, self.fprefix):
+            return False
+        if paths.probe_mtime(self.dir, self.fprefix) is not None and \
+                paths.probe_mtime(*best) <= paths.probe_mtime(self.dir, self.fprefix):
+            return False
+        self.clear_status()
+        self.dir, self.fprefix = best
+        # neuer Ordner: neue Epoche, Vorlage aus der dortigen probe
+        self.epoch = uuid.uuid4().hex[:12]
+        self.in_seq = 0
+        self.prefix = self.suffix = None
+        self.probe = None
+        self._cleanup(keep_out=True)     # out_-Dateien sind frische Nachrichten der Mod
+        if self.on_switch:
+            self.on_switch(self.dir, self.fprefix)
+        if self.status:
+            self.write_status()
+        return True
+
     # Dateien -------------------------------------------------------------------
 
-    def _cleanup(self):
-        for name in os.listdir(self.dir):
-            base = name.split(".", 1)[0]
-            if base == "status" or base.startswith("in_") or base.startswith("out_") or name.endswith(".tmp"):
+    def _own(self, name):
+        """Dateiname ohne Präfix, oder None, wenn die Datei nicht zum Austausch gehört."""
+        if not name.startswith(self.fprefix):
+            return None
+        return name[len(self.fprefix):]
+
+    def _cleanup(self, keep_out=False):
+        try:
+            names = os.listdir(self.dir)
+        except OSError:
+            return
+        for name in names:
+            own = self._own(name)
+            if own is None:
+                continue
+            base = own.split(".", 1)[0]
+            if base == "status" or base.startswith("in_") or own.endswith(".tmp") or \
+                    (base.startswith("out_") and not keep_out):
                 try:
                     os.remove(os.path.join(self.dir, name))
                 except OSError:
@@ -57,7 +128,12 @@ class Exchange:
             return f.read()
 
     def _find(self, base):
-        for name in os.listdir(self.dir):
+        base = self.fprefix + base
+        try:
+            names = os.listdir(self.dir)
+        except OSError:
+            return None
+        for name in names:
             if name == base or (name.startswith(base + ".") and not name.endswith(".tmp")):
                 return os.path.join(self.dir, name)
         return None
@@ -87,7 +163,7 @@ class Exchange:
 
     def _write(self, base, table):
         text = self.prefix + luatable.dumps(table) + self.suffix
-        final = os.path.join(self.dir, base + self.ext)
+        final = os.path.join(self.dir, self.fprefix + base + self.ext)
         tmp = final + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
@@ -141,11 +217,17 @@ class Exchange:
 
     def receive(self):
         """Neue out_-Dateien der Mod lesen (in Schreibreihenfolge) und löschen."""
+        self.follow()
         files = {}
-        for name in os.listdir(self.dir):
-            if name.endswith(".tmp"):
+        try:
+            names = os.listdir(self.dir)
+        except OSError:
+            names = []
+        for name in names:
+            own = self._own(name)
+            if own is None or own.endswith(".tmp"):
                 continue
-            m = OUT_RE.match(name)
+            m = OUT_RE.match(own)
             if m:
                 inst, seq = m.group(1), int(m.group(2))
                 files.setdefault(inst, []).append((seq, name))

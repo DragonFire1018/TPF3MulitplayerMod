@@ -43,14 +43,17 @@ local function createSession(stateRO)
 		store = copy(persisted or {}),
 		config = {},
 	})
-	-- Klappt das Schreiben nicht (Ordner "lanmp" fehlt noch), meldet
-	-- writeProbe das und versucht es in Session:tick alle paar Sekunden erneut.
+	-- Klappt das Schreiben in keinen Austauschordner (siehe Exchange.DIRS),
+	-- meldet writeProbe das und versucht es in Session:tick alle paar Sekunden erneut.
 	if session:writeProbe() then
 		local okTest, err = session.ex:selfTest()
 		if not okTest then session:log("Austausch über app.saveUserdata gestört: " .. tostring(err)) end
 	end
 	local folder = tostring(session.userDataFolder or "?"):gsub("[/\\]+$", "")
-	session:log("Mod " .. Session.VERSION .. " geladen, Austauschordner: " .. folder .. "/lanmp")
+	local names = {}
+	for _, d in ipairs(Exchange.DIRS) do names[#names + 1] = d.dir end
+	session:log("Mod " .. Session.VERSION .. " geladen, Austauschordner: " .. folder .. "/"
+		.. (session.ex:dir() or ("(noch keiner: " .. table.concat(names, ", ") .. ")")))
 end
 
 -- Befehle der Oberfläche

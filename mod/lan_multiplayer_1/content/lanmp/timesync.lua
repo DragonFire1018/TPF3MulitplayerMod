@@ -80,7 +80,7 @@ function TimeSync:desiredSpeed(localTime, localSpeed, now)
     want = 0; self.state = string.format("voraus (+%.1fs) – warte", diff)
   elseif self.hostSpeed == 0 then
     -- Gastgeber steht (Pause oder er wartet auf jemanden): bis zu seiner
-    -- Spielzeit aufholen, erst dann anhalten. Bis 0.5.5 hielt der Mitspieler
+    -- Spielzeit aufholen, erst dann anhalten. Bis 0.5.6 hielt der Mitspieler
     -- hier sofort an – wartete der Gastgeber gerade auf IHN, warteten beide
     -- für immer aufeinander (Spiel dauerhaft pausiert, keine Einwohner).
     if diff < -CATCHUP_EPS then

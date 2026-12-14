@@ -379,7 +379,7 @@ end
 
 -- Neue Kante als Proposal.SegmentAndEntity (type 0 = Straße, 1 = Gleis).
 --
--- Ein neues BaseEdge ist leer. Im Spiel (v0.5.5) brach makeWorldBuildProposalCmd
+-- Ein neues BaseEdge ist leer. Im Spiel (bis v0.5.6) brach makeWorldBuildProposalCmd
 -- mit "Unknown exception" ab, solange nur Knoten, Tangenten und roadTemplate
 -- gesetzt waren. Deshalb wird alles gesetzt, was die Referenz an BaseEdge
 -- beschreibt: Kantentyp (NORMAL, typeIndex -1 wie bei normalen Kanten),
@@ -444,7 +444,7 @@ end
 -- Nummerierung neuer Knoten und Kanten. Die Referenz sagt bei jeder Liste
 -- "starting from -1" (nodesToAdd, edgesToAdd über EdgeObject.edgeEntity,
 -- constructionsToAdd), aber nicht eindeutig, ob Knoten und Kanten einen
--- gemeinsamen Zähler haben. Im Spiel (v0.5.5) scheiterte makeWorldBuildProposalCmd
+-- gemeinsamen Zähler haben. Im Spiel (bis v0.5.6) scheiterte makeWorldBuildProposalCmd
 -- mit "Unknown exception" – ob am gemeinsamen Zähler oder an den damals leeren
 -- Fahrspuren (siehe makeSegment), ist offen. Versucht werden beide Varianten; die
 -- angenommene wird für die folgenden Bauten zuerst genommen.

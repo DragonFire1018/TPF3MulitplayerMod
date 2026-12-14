@@ -130,6 +130,7 @@ def main(argv=None):
     print(f"  Spieler:      {name}")
     print(f"  Userdata:     {userdata}")
     print(f"  Austausch:    {exchange_dir}")
+    print("                (oder mods\\lan_multiplayer_1\\lanmp bzw. mod_presets – je nachdem, wo die Mod schreiben kann)")
     print(f"  Spielstände:  {save_dir or 'automatisch (über die Spielstandnamen der Mod)'}")
     print("  Beenden mit Strg+C\n")
 

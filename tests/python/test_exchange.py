@@ -74,6 +74,45 @@ class ExchangeTest(unittest.TestCase):
         self.assertEqual([m["t"] for m in ex.receive()], ["vier"])
         self.assertEqual(ex.errors, 1)
 
+    def test_follows_mod_into_mod_presets(self):
+        # Im Spiel (0.5.5) nahm app.saveUserdata "lanmp" nicht an, obwohl der
+        # Ordner existierte. Die Mod weicht auf mod_presets aus (Präfix lanmp_);
+        # die Bridge folgt ihr dorthin und lässt echte Presets in Ruhe.
+        userdata = tempfile.mkdtemp(prefix="lanmp_ud_")
+        presets = os.path.join(userdata, "mod_presets")
+        os.makedirs(presets)
+        with open(os.path.join(presets, "mein_preset.lua"), "w", encoding="utf-8") as f:
+            f.write("return { mods = {} }\n")
+        with open(os.path.join(presets, "status.lua"), "w", encoding="utf-8") as f:
+            f.write("return { fremd = true }\n")       # gehört nicht der Bridge
+        ex = Exchange(os.path.join(userdata, "lanmp"))
+        switched = []
+        ex.on_switch = lambda d, p: switched.append((d, p))
+        self.assertEqual((ex.dir, ex.fprefix), (os.path.join(userdata, "lanmp"), ""))
+        ex.write_status(role="host", playerId="p1")
+        ex.deliver([{"t": "hallo"}])
+        ex.receive()                                    # noch keine probe: bleibt
+        self.assertEqual(ex.dir, os.path.join(userdata, "lanmp"))
+        with open(os.path.join(presets, "lanmp_probe.lua"), "w", encoding="utf-8") as f:
+            f.write('return {\n  lanmp = "probe",\n  json = "{\\"exchangeDir\\":\\"mod_presets\\"}"\n}\n')
+        with open(os.path.join(presets, "lanmp_out_abc_1.lua"), "w", encoding="utf-8") as f:
+            f.write('return { json = "[{\\"t\\":\\"hello\\"}]" }\n')
+        ex.follow(force=True)
+        self.assertEqual(switched, [(presets, "lanmp_")])
+        self.assertEqual(ex.probe, {"exchangeDir": "mod_presets"})
+        self.assertEqual([m["t"] for m in ex.receive()], ["hello"])
+        names = sorted(os.listdir(presets))
+        self.assertIn("lanmp_status.lua", names)
+        self.assertIn("mein_preset.lua", names)
+        self.assertIn("status.lua", names)
+        self.assertNotIn("lanmp_out_abc_1.lua", names)
+        self.assertFalse(os.path.exists(os.path.join(userdata, "lanmp", "status.lua")),
+                         "Status im alten Ordner aufgeräumt")
+        # Bridge-Neustart: findet den Ordner der Mod gleich über die probe
+        ex2 = Exchange(os.path.join(userdata, "lanmp"))
+        self.assertEqual((ex2.dir, ex2.fprefix), (presets, "lanmp_"))
+        self.assertTrue(os.path.exists(os.path.join(presets, "mein_preset.lua")))
+
     def test_find_save_dir(self):
         save = os.path.join(self.dir, "save")
         os.makedirs(save)

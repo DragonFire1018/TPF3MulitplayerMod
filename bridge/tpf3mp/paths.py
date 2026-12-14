@@ -1,7 +1,9 @@
 """Ordner finden: Userdata-Ordner von TF3, Austauschordner, Spielstand-Ordner.
 
-* Austauschordner: "<Userdata>/lanmp". Die Mod schreibt dort mit
-  app.saveUserdata die Datei "probe" (darin auch app.getUserDataFolder()).
+* Austauschordner: "<Userdata>/lanmp", "<Userdata>/mods/lan_multiplayer_1/lanmp"
+  oder "<Userdata>/mod_presets" (Dateien mit Präfix "lanmp_") – der erste,
+  in den app.saveUserdata schreiben kann (siehe EXCHANGE_SLOTS). Die Mod
+  schreibt dort die Datei "probe" (darin auch app.getUserDataFolder()).
   Gesucht wird unter Steam/userdata/<id>/3493540/local/ (Steam-App 3493540);
   sonst gibt man den Userdata-Ordner mit --userdata an (oder wählt ihn beim
   Start aus) – die Mod zeigt ihn in der Tafel "LAN Multiplayer" an.
@@ -17,6 +19,14 @@ import sys
 
 APP_ID = "3493540"
 EXCHANGE_SUBDIR = "lanmp"
+# Wie Exchange.DIRS in der Mod (lanmp/exchange.lua): (Ordner, Datei-Präfix).
+# Welche Ordner app.saveUserdata annimmt, sagt die Referenz nicht; "lanmp"
+# lehnte das Spiel (0.5.5) ab, obwohl er existierte.
+EXCHANGE_SLOTS = (
+    (EXCHANGE_SUBDIR, ""),
+    (os.path.join("mods", "lan_multiplayer_1", EXCHANGE_SUBDIR), ""),
+    ("mod_presets", "lanmp_"),
+)
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".tpf3mp_bridge.json")
 
 # Einstellungsdatei zum Selbst-Ausfüllen, neben den Startdateien (.bat/.sh)
@@ -80,15 +90,28 @@ def _mtime(path):
         return 0
 
 
-def _probe_mtime(userdata):
+def exchange_slots(userdata):
+    """Alle möglichen Austauschordner: [(Ordner, Datei-Präfix), ...]"""
+    return [(os.path.join(userdata, d), prefix) for d, prefix in EXCHANGE_SLOTS]
+
+
+def probe_mtime(directory, prefix=""):
+    """Zeitpunkt der probe-Datei der Mod in diesem Ordner (oder None)."""
     best = None
-    for p in glob.glob(os.path.join(userdata, EXCHANGE_SUBDIR, "probe*")):
+    for p in glob.glob(os.path.join(glob.escape(directory), glob.escape(prefix) + "probe*")):
+        if p.endswith(".tmp"):
+            continue
         try:
             t = os.path.getmtime(p)
         except OSError:
             continue
         best = t if best is None else max(best, t)
     return best
+
+
+def _probe_mtime(userdata):
+    times = [t for d, prefix in exchange_slots(userdata) if (t := probe_mtime(d, prefix)) is not None]
+    return max(times) if times else None
 
 
 def find_userdata_by_probe(cands=None):

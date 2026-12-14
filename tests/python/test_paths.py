@@ -66,6 +66,15 @@ class FindUserdataTest(unittest.TestCase):
             self.assertEqual(paths.find_userdata_dir(), with_probe)
             self.assertEqual(paths.find_userdata_by_probe(), with_probe)
 
+    def test_probe_in_mod_presets_counts(self):
+        self.account("111", mod=True)
+        other = self.account("222")
+        os.makedirs(os.path.join(other, "mod_presets"))
+        with open(os.path.join(other, "mod_presets", "lanmp_probe.lua"), "w") as f:
+            f.write("return {}")
+        with self.roots():
+            self.assertEqual(paths.find_userdata_by_probe(), other)
+
     def test_without_mod_takes_most_recently_changed(self):
         old = self.account("111")
         new = self.account("222")
