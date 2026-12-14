@@ -39,6 +39,7 @@ Module werden mit `require "/lanmp/x.lua"` geladen (Pfad relativ zum `content`-O
 | `bridge/tpf3mp/net.py` | TCP-Server/-Client, Spielstand-Übertragung, Browser-Lobby (HTTP auf 127.0.0.1:47880). |
 | `bridge/tpf3mp/exchange.py` | Gegenstück zu `exchange.lua`. |
 | `bridge/tpf3mp/luatable.py` | Liest/schreibt die Lua-Tabellen-Dateien von `app.saveUserdata`. |
+| `bridge/tpf3mp/modwatch.py` | Rückmeldung im Konsolenfenster: Spiel verbunden/gefunden, „antwortet nicht mehr“, nach 30 s ohne Verbindung (dann alle 2 min) ein Hinweis mit Ursache aus der `probe`-Datei. |
 | `bridge/tpf3mp/paths.py` | Sucht Userdata-Ordner (über die `probe` in einem der Austauschordner) und Spielstand-Ordner. |
 | `bridge/tpf3mp/discovery.py` | UDP-Suche im LAN. |
 | `bridge/tpf3mp/lobby.html` | Lobby-Oberfläche im Browser. |

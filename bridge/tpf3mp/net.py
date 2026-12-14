@@ -13,6 +13,7 @@ from . import DEFAULT_PORT, PROTOCOL_VERSION, __version__
 from . import discovery, paths, protocol
 from .core import COLORS, HOST_PID, SAVE_NAME, HostCore
 from .exchange import Exchange
+from .modwatch import ModWatch
 
 POLL = 0.05          # s: Outbox der Mod abfragen
 STATUS_EVERY = 1.0   # s: status.json schreiben
@@ -168,6 +169,8 @@ class HostRuntime:
         self.out = Printer(quiet)
         self.exchange = Exchange(exchange_dir)
         announce_exchange(self)
+        # "Mod von <Name> verbunden / antwortet nicht mehr" meldet HostCore
+        self.modwatch = ModWatch(self.exchange, self.out, announce=False)
         self.core = HostCore(name, players_file=os.path.join(exchange_dir, "players.json"), on_log=self.out,
                              lobby=lobby, world_sync_minutes=world_sync_minutes)
         self.web = WebLobby(self, web_port) if web_port else None
@@ -328,9 +331,12 @@ class HostRuntime:
     async def poll_mod(self):
         last_status = 0
         while True:
-            for m in self.exchange.receive():
+            msgs = self.exchange.receive()
+            self.modwatch.seen(msgs)
+            for m in msgs:
                 self.dispatch(self.core.handle(HOST_PID, m))
             self.dispatch(self.core.tick())
+            self.modwatch.check()
             now = time.time()
             if now - last_status >= STATUS_EVERY:
                 last_status = now
@@ -415,6 +421,7 @@ class ClientRuntime:
         self.name = name
         self.exchange = Exchange(exchange_dir)
         announce_exchange(self)
+        self.modwatch = ModWatch(self.exchange, self.out, can_talk=lambda: self.pid is not None)
         self.save_dir = save_dir
         self.host = host
         self.port = port
@@ -676,6 +683,8 @@ class ClientRuntime:
         last_status = 0
         while True:
             msgs = self.exchange.receive()
+            self.modwatch.seen(msgs)
+            self.modwatch.check()
             if self.writer is not None and msgs:
                 for m in msgs:
                     self.writer.write(protocol.encode(m))
