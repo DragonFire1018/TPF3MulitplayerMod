@@ -48,6 +48,47 @@ def free_port():
 @unittest.skipUnless(LUA, "Lua-Interpreter nicht installiert")
 class EndToEndTest(unittest.TestCase):
     def test_two_players(self):
+        h, c, lobby, dump = self.run_session("full", DURATION)
+        self.check_full(h, c, lobby, dump)
+
+    def test_determinism_test(self):
+        """Determinismus-Test: Karte verteilen, Gastgeber lädt sie auch, alle rechnen
+        dieselben Simulationsschritte, Vergleich – danach normal weiterspielen."""
+        h, c, lobby, dump = self.run_session("dettest", 22)
+        self.assertIsNotNone(h["dettestResult"], dump())
+        self.assertTrue(h["dettestResult"]["ok"], dump())
+        self.assertIn("BESTANDEN", h["dettestResult"]["text"])
+        self.assertEqual(c["dettestResult"], h["dettestResult"], dump())
+        rows = h["dettestResult"]["rows"]
+        self.assertEqual([r["steps"] for r in rows], [0, 10, 110, 1110], dump())
+        self.assertTrue(all(r["same"] and r["advanced"] for r in rows), dump())
+        self.assertEqual(lobby["client_state"]["dettest"]["last"]["text"], h["dettestResult"]["text"], dump())
+        # beide haben genau einmal geladen (Mitspieler: Karte, Gastgeber: dieselbe Karte)
+        self.assertEqual((h["reloads"], c["reloads"]), (1, 2), dump())
+        # danach geht das Spiel weiter: Tempo wieder frei, Bau kommt beim Mitspieler an
+        self.assertEqual((h["speed"], c["speed"]), (1, 1), dump())
+        self.assertIn("TRACK:1000,0-1000,800", c["summary"]["edges"], dump())
+        self.assertEqual(h["summary"]["edges"], c["summary"]["edges"], dump())
+        self.assertTrue(c["active"], dump())
+        self.assertEqual(lobby["host_core"]["desyncs"], 0, dump())
+
+    def test_determinism_test_detects_divergence(self):
+        """Simulation des Mitspielers würfelt anders: Test schlägt fehl, danach
+        bekommen alle wieder die Karte des Gastgebers."""
+        h, c, lobby, dump = self.run_session("dettest_noise", 24)
+        res = h["dettestResult"]
+        self.assertIsNotNone(res, dump())
+        self.assertFalse(res["ok"], dump())
+        self.assertIn("NICHT gleich", res["text"])
+        self.assertIn("Einwohner (Sims)", res["text"])
+        self.assertTrue(res["rows"][0]["same"], "Startzustand ist gleich\n" + dump())
+        self.assertTrue(any("Karten-Abgleich für alle (nach dem Determinismus-Test)" in e
+                            for e in lobby["host_core"]["events"]), dump())
+        self.assertEqual(c["reloads"], 3, dump())
+        self.assertTrue(c["active"], dump())
+        self.assertIn("TRACK:1000,0-1000,800", c["summary"]["edges"], dump())
+
+    def run_session(self, mode, duration):
         tmp = tempfile.mkdtemp(prefix="lanmp_e2e_")
         dirs = {k: os.path.join(tmp, k) for k in ("host_ex", "host_save", "client_ex", "client_save")}
         for d in dirs.values():
@@ -86,7 +127,7 @@ class EndToEndTest(unittest.TestCase):
             for role, ex, save, out in (("host", "host_ex", "host_save", out_host),
                                         ("client", "client_ex", "client_save", out_client)):
                 procs.append(await asyncio.create_subprocess_exec(
-                    LUA, "tests/lua/sim_player.lua", role, dirs[ex], dirs[save], out, str(DURATION),
+                    LUA, "tests/lua/sim_player.lua", role, dirs[ex], dirs[save], out, str(duration), mode,
                     cwd=ROOT, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE))
             await asyncio.sleep(3)
             lobby["started"] = await asyncio.to_thread(http, host.web.port, "start", {})
@@ -112,6 +153,9 @@ class EndToEndTest(unittest.TestCase):
             return json.dumps({"host": h, "client": c, "bridge": extra}, indent=1, ensure_ascii=False,
                               default=str)
 
+        return h, c, lobby, dump
+
+    def check_full(self, h, c, lobby, dump):
         # Lobby
         before = lobby["before"]
         self.assertFalse(before["started"])

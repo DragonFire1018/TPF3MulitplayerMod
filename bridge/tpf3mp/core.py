@@ -18,6 +18,9 @@ Der Gastgeber ist die Autorität (wie der Server bei OpenTTD):
     Gastgeber zu allen.
   * Desync-Erkennung: alle Rechner melden regelmäßig Prüfsummen; weichen sie
     zweimal hintereinander ab, wird der Spieler automatisch neu synchronisiert.
+  * Determinismus-Test (experimentell): Rechnen beide Spiele aus demselben
+    Spielstand mit derselben Anzahl Simulationsschritten exakt dasselbe?
+    Nur dann wäre ein echter Lockstep wie bei OpenTTD möglich.
 
 Alle Methoden geben eine Liste von Zustellungen [(spieler_id, nachricht)]
 zurück; die Netzwerkschicht stellt sie zu.
@@ -46,6 +49,14 @@ COLORS = [
 POS_TOLERANCE = 0.5          # m je Objekt (Fließkomma beim Übertragen)
 VEHICLE_DRIFT_LIMIT = 400.0  # m durchschnittliche Abweichung der Fahrzeugpositionen
 MISMATCH_LIMIT = 2           # so oft hintereinander, bevor neu synchronisiert wird
+
+# Determinismus-Test: Simulationsschritte je Runde; nach jeder Runde wird verglichen
+DETTEST_PLAN = [10, 100, 1000]
+DETTEST_TIMEOUTS = {"sync": 900.0, "hostload": 300.0, "run": 600.0}   # s ohne Fortschritt
+DETTEST_LABELS = {
+    "gt": "Spielzeit", "money": "Kasse", "vehicles": "Fahrzeugpositionen",
+    "persons": "Einwohner (Sims)", "buildings": "Stadtgebäude", "industries": "Industrien",
+}
 
 
 def compare_fingerprints(a, b):
@@ -146,6 +157,8 @@ class HostCore:
         self.paused_for_sync = False
         self.failures = 0
         self.desyncs = 0
+        self.dettest = None                # laufender Determinismus-Test
+        self.dettest_last = None           # Ergebnis des letzten Tests
 
     # Dauerhafte Spieler-IDs und Einstellungen ------------------------------------
     def _load_names(self):
@@ -296,6 +309,8 @@ class HostCore:
         self.log(f"{p.name} ({pid}) hat die Sitzung verlassen")
         out = self._broadcast_players()
         out += self._info_all(f"{p.name} hat die Sitzung verlassen.")
+        if self.dettest and pid in self.dettest["players"]:
+            out += self._dettest_finish(error=f"{p.name} hat die Sitzung verlassen")
         out += self._maybe_unpause()
         return out
 
@@ -314,10 +329,18 @@ class HostCore:
             self.paused_for_sync = True
             out.append((HOST_PID, {"t": "pause", "on": True,
                                    "reason": f"Pausiert: {p.name} bekommt die Karte"}))
-        out.append((HOST_PID, {"t": "save_request", "name": SAVE_NAME, "token": p.sync_token}))
+        out.append((HOST_PID, self._save_request(p)))
         out.append((pid, {"t": "info", "text": "Der Gastgeber speichert die Karte – bitte warten …"}))
         out += self._broadcast_players()
         return out
+
+    def _save_request(self, p):
+        msg = {"t": "save_request", "name": SAVE_NAME, "token": p.sync_token}
+        if self.dettest and self.dettest["phase"] == "sync":
+            # Die Mod schreibt das in den Spielstand: wer ihn lädt, hält das
+            # Spiel sofort an, damit beide Rechner vom selben Zeitpunkt starten.
+            msg["dettest"] = {"id": self.dettest["id"], "plan": self.dettest["plan"]}
+        return msg
 
     def waiting_for_save(self):
         """Spieler, die noch auf den Spielstand warten."""
@@ -378,6 +401,7 @@ class HostCore:
         out += [(pid, {"t": "info", "text": f"{p.name} ist jetzt im Spiel."})
                 for pid in self._others(p.pid)]
         out += self._maybe_unpause()
+        out += self._dettest_after_sync()
         return out
 
     # Desync-Erkennung -----------------------------------------------------------
@@ -507,6 +531,12 @@ class HostCore:
                 self.log(f"{p.name} fordert die Karte neu an ({reason})")
             return self.start_sync(sender)
 
+        if t == "dettest_request":
+            return self.request_dettest(msg) if sender == HOST_PID else []
+
+        if t == "dettest_result":
+            return self._dettest_result(p, msg)
+
         if t == "saved":
             if not msg.get("ok"):
                 return [(HOST_PID, {"t": "info", "text": f"Bitte jetzt speichern als '{SAVE_NAME}'."})]
@@ -521,9 +551,12 @@ class HostCore:
         out = []
         if p.pid == HOST_PID:
             p.base_gseq = self.gseq
+            if self.dettest and self.dettest["phase"] == "hostload":
+                # Gastgeber hat den Test-Spielstand geladen: jetzt rechnen alle
+                return self._dettest_run()
             # Offene Speicher-Anfragen erneut schicken (Gastgeber war evtl. im Menü)
             for q in self.waiting_for_save():
-                out.append((HOST_PID, {"t": "save_request", "name": SAVE_NAME, "token": q.sync_token}))
+                out.append((HOST_PID, self._save_request(q)))
                 if self.paused_for_sync:
                     out.append((HOST_PID, {"t": "pause", "on": True, "reason": f"Pausiert: {q.name} tritt bei"}))
             # Gastgeber hat einen Spielstand (neu) geladen: alle Mitspieler neu synchronisieren
@@ -563,6 +596,11 @@ class HostCore:
 
     def tick(self):
         """Regelmäßig von der Netzwerkschicht aufgerufen."""
+        if self.dettest:
+            d = self.dettest
+            if self.clock() - d["at"] > DETTEST_TIMEOUTS.get(d["phase"], 600.0):
+                return self._dettest_finish(error=f"Zeitüberschreitung (Schritt '{d['phase']}')")
+            return []
         if not self.started or not self.world_sync_interval:
             return []
         if self.clock() - self.last_world_sync < self.world_sync_interval:
@@ -571,3 +609,139 @@ class HostCore:
                                        for p in self.players.values()):
             return []   # gerade läuft schon ein Abgleich
         return self.sync_all("regelmäßiger Welt-Abgleich")
+
+    # Determinismus-Test --------------------------------------------------------
+    #
+    # Ablauf:
+    #  1. sync:     alle Mitspieler bekommen die Karte des Gastgebers; der
+    #               Spielstand trägt den Test-Auftrag, so dass jedes Spiel nach
+    #               dem Laden sofort pausiert.
+    #  2. hostload: der Gastgeber lädt denselben Spielstand – damit starten
+    #               alle aus genau derselben Datei.
+    #  3. run:      alle messen den Startzustand, rechnen per Debug-Befehl
+    #               plan[1] Schritte, messen, rechnen plan[2] Schritte, …
+    #               und melden jede Messung. Der Gastgeber vergleicht.
+    #  4. Ergebnis an alle; weichen die Welten ab, wird danach die Karte
+    #     wieder verteilt.
+    def request_dettest(self, msg=None):
+        def refuse(text):
+            return [(HOST_PID, {"t": "info", "text": f"Determinismus-Test nicht möglich: {text}"})]
+        if not self.started:
+            return refuse("erst nach dem Spielstart")
+        if self.dettest:
+            return refuse("es läuft bereits ein Test")
+        if self.paused_for_sync or any(q.connected and q.sync_token and not q.active
+                                       for q in self.players.values()):
+            return refuse("gerade läuft ein Karten-Abgleich – bitte gleich noch einmal")
+        targets = self._others(HOST_PID, active_only=True)
+        if not targets:
+            return refuse("kein Mitspieler im Spiel")
+        plan = (msg or {}).get("plan")
+        if not (isinstance(plan, list) and 0 < len(plan) <= 6
+                and all(isinstance(n, int) and 0 < n <= 10000 for n in plan)):
+            plan = list(DETTEST_PLAN)
+        self.dettest = {"id": uuid.uuid4().hex[:8], "plan": plan, "phase": "sync", "at": self.clock(),
+                        "players": [HOST_PID] + targets, "results": {}, "rows": []}
+        self.log(f"Determinismus-Test gestartet ({', '.join(str(n) for n in plan)} Schritte)")
+        out = self._info_all("Determinismus-Test: die Karte wird verteilt, danach rechnen alle Rechner "
+                             "dieselben Simulationsschritte und vergleichen das Ergebnis.")
+        for pid in targets:
+            out += self.start_sync(pid)
+        return out
+
+    def _dettest_after_sync(self):
+        d = self.dettest
+        if not d or d["phase"] != "sync":
+            return []
+        for pid in d["players"]:
+            q = self.players.get(pid)
+            if pid != HOST_PID and (q is None or not q.active):
+                return []
+        d["phase"], d["at"] = "hostload", self.clock()
+        self.log("Determinismus-Test: alle Mitspieler haben die Karte – Gastgeber lädt sie ebenfalls")
+        return [(HOST_PID, {"t": "dettest_load", "id": d["id"], "name": SAVE_NAME})]
+
+    def _dettest_run(self):
+        d = self.dettest
+        d["phase"], d["at"] = "run", self.clock()
+        self.log("Determinismus-Test: alle Rechner rechnen jetzt")
+        msg = {"t": "dettest_run", "id": d["id"], "plan": d["plan"]}
+        return [(pid, msg) for pid in d["players"] if self.players[pid].connected]
+
+    def _dettest_result(self, p, msg):
+        d = self.dettest
+        if not d or d["phase"] != "run" or msg.get("id") != d["id"] or p.pid not in d["players"]:
+            return []
+        d["at"] = self.clock()
+        if msg.get("err"):
+            return self._dettest_finish(error=f"bei {p.name}: {msg.get('err')}")
+        rnd = msg.get("round")
+        if not isinstance(rnd, int):
+            return []
+        got = d["results"].setdefault(rnd, {})
+        got[p.pid] = msg
+        if any(pid not in got for pid in d["players"]):
+            return []
+        host = got[HOST_PID].get("fp") or {}
+
+        def unreadable(v):
+            return not isinstance(v, str) or v.startswith("?")
+
+        diff, blind = [], []
+        for pid in d["players"]:
+            other = got[pid].get("fp") or {}
+            for key in sorted(set(host) | set(other)):
+                label = DETTEST_LABELS.get(key, key)
+                if unreadable(host.get(key)) or unreadable(other.get(key)):
+                    if label not in blind:
+                        blind.append(label)
+                elif host.get(key) != other.get(key) and label not in diff:
+                    diff.append(label)
+        prev = d["rows"][-1] if d["rows"] else None
+        gt = None if unreadable(host.get("gt")) else host.get("gt")
+        row = {"round": rnd, "steps": sum(d["plan"][:rnd]), "same": not diff, "diff": diff,
+               "unreadable": blind, "gt": gt,
+               "advanced": prev is None or gt is None or gt != prev.get("gt")}
+        d["rows"].append(row)
+        text = "Start" if rnd == 0 else f"nach {row['steps']} Schritten"
+        self.log(f"Determinismus-Test {text}: " + ("gleich" if not diff else "verschieden – " + ", ".join(diff)))
+        if rnd >= len(d["plan"]):
+            return self._dettest_finish()
+        return []
+
+    def _dettest_finish(self, error=None):
+        d = self.dettest
+        if not d:
+            return []
+        self.dettest = None
+        rows = d["rows"]
+        if error:
+            ok, verdict = False, f"Determinismus-Test abgebrochen: {error}"
+        elif rows and not rows[0]["same"]:
+            ok, verdict = False, ("Determinismus-Test nicht aussagekräftig: schon der Startzustand ist "
+                                  f"verschieden ({', '.join(rows[0]['diff'])}). Bitte wiederholen.")
+        elif any(not r["advanced"] for r in rows[1:]):
+            ok, verdict = False, ("Determinismus-Test: der Debug-Befehl hat die Simulation nicht "
+                                  "weitergerechnet (Spielzeit unverändert) – so lässt sich kein Lockstep bauen.")
+        elif rows and rows[-1]["gt"] is None:
+            ok, verdict = False, ("Determinismus-Test nicht aussagekräftig: die Spielzeit ließ sich nicht "
+                                  "lesen (siehe Diagnose).")
+        elif all(r["same"] for r in rows):
+            total = rows[-1]["steps"] if rows else 0
+            ok, verdict = True, (f"Determinismus-Test BESTANDEN: nach {total} Simulationsschritten sind alle "
+                                 "Rechner exakt gleich. Ein echter Lockstep wie bei OpenTTD ist vermutlich möglich.")
+            blind = rows[-1]["unreadable"] if rows else []
+            if blind:
+                verdict += f" (Nicht messbar: {', '.join(blind)} – siehe Diagnose.)"
+        else:
+            first = next(r for r in rows if not r["same"])
+            ok, verdict = False, (f"Determinismus-Test: NICHT gleich – nach {first['steps']} Schritten weichen "
+                                  f"ab: {', '.join(first['diff'])}. Ein exakter Lockstep ist so nicht möglich.")
+        self.log(verdict)
+        self.dettest_last = {"ok": ok, "text": verdict, "rows": rows, "plan": d["plan"]}
+        done = {"t": "dettest_done", "id": d["id"], "ok": ok, "text": verdict, "rows": rows}
+        out = [(pid, done) for pid in d["players"] if pid in self.players and self.players[pid].connected]
+        if not ok:
+            # Die Welten können jetzt verschieden sein: Karte wieder verteilen
+            out += self.sync_all("nach dem Determinismus-Test")
+        return out

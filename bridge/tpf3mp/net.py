@@ -204,7 +204,9 @@ class HostRuntime:
                 "players": self.core.player_list(), "chat": list(self.core.chat),
                 "transfers": self.transfers, "log": list(self.out.lines)[-40:],
                 "desyncs": self.core.desyncs, "colors": COLORS, "version": __version__,
-                "company": self.core.company, "worldSyncMinutes": self.core.world_sync_interval / 60.0}
+                "company": self.core.company, "worldSyncMinutes": self.core.world_sync_interval / 60.0,
+                "dettest": {"running": self.core.dettest["phase"] if self.core.dettest else None,
+                            "last": self.core.dettest_last}}
 
     def web_api(self, method, name, data):
         if name == "state":
@@ -225,6 +227,8 @@ class HostRuntime:
             self.start_game()
         elif name == "resync":
             self.dispatch(self.core.handle(HOST_PID, {"t": "resync_request"}))
+        elif name == "dettest":
+            self.dispatch(self.core.handle(HOST_PID, {"t": "dettest_request"}))
         else:
             return None
         self.write_status()
@@ -407,6 +411,7 @@ class ClientRuntime:
         self.pid = None
         self.players = []
         self.company = None
+        self.dettest_last = None
         self.token = None
         self.incoming = {}
         self.stop_requested = False
@@ -435,7 +440,8 @@ class ClientRuntime:
                 "found": self.found, "players": self.players, "chat": list(self.chat),
                 "transfer": self.transfer, "synced": self.token is not None,
                 "log": list(self.out.lines)[-40:], "error": self.fatal, "colors": COLORS,
-                "version": __version__, "company": self.company}
+                "version": __version__, "company": self.company,
+                "dettest": {"running": None, "last": self.dettest_last}}
 
     def web_api(self, method, name, data):
         if name == "state":
@@ -601,6 +607,9 @@ class ClientRuntime:
                 self.started = bool(msg["started"])
             self.write_status()
             return
+        if t == "dettest_done":
+            self.dettest_last = {"ok": msg.get("ok"), "text": msg.get("text"), "rows": msg.get("rows")}
+            self.out(str(msg.get("text")))
         if t == "chat":
             self.chat.append({"from": msg.get("fromName") or msg.get("from"), "text": msg.get("text"),
                               "ts": time.time()})

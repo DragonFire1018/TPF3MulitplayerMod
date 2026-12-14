@@ -11,6 +11,7 @@
 --              api.engine.util.getWorld / getPlayer, api.engine.util.finance.getPlayersBalance
 --              api.engine.util.vehicle.getPosition, api.engine.system.*
 --   Schreiben  api.cmd.sendCommand(api.cmd.make…Cmd(…), callback)
+--   Test       api.cmd.debug.makeGamePerformSimulationStepsCmd (Determinismus-Test)
 --   GUI        api.gui.camera.*, api.gui.mouse.*, api.gui.mission.setZoneCircle/removeZone
 --   Zeit       api.util.getApplicationTime / getLocalTime
 --   Spielstand app.saveGame / app.loadGame / app.findAllSavegames
@@ -34,6 +35,7 @@
 --   setMarker(id, pos, r, color, filled) / clearMarker(id)
 --   persist(tbl) / saveGame(name, cb(ok)) / loadGame(name) / saveGameNames()
 --   userDataFolder() / log(msg) / diagnose()
+--   performSimulationSteps(n, cb(ok, err)) / simFingerprint()   (Determinismus-Test)
 
 local A = {}
 
@@ -939,6 +941,100 @@ end
 
 function A.userDataFolder()
   return try("getUserDataFolder", function() return app.getUserDataFolder() end)
+end
+
+-- Determinismus-Test ----------------------------------------------------------------
+
+-- api.cmd.debug.makeGamePerformSimulationStepsCmd(amount): "Advances the
+-- simulation by a given number of steps" (Befehl der DEBUG-Gruppe).
+-- OFFEN: ob Debug-Befehle im normalen Spiel ausgeführt werden und ob sie bei
+-- angehaltenem Spiel rechnen – genau das prüft der Test mit (die Spielzeit
+-- muss danach weiter sein).
+function A.performSimulationSteps(n, cb)
+  local ok = try("performSimulationSteps", function()
+    api.cmd.sendCommand(api.cmd.debug.makeGamePerformSimulationStepsCmd(math.floor(n)), function(_, success)
+      cb(success and true or false, (not success) and "Befehl vom Spiel abgelehnt" or nil)
+    end)
+    return true
+  end)
+  if not ok then
+    local d = diag["performSimulationSteps"]
+    cb(false, d and d.info or "Befehl nicht verfügbar")
+  end
+end
+
+local function hashText(parts)
+  local s = table.concat(parts)
+  local h = 5381
+  for i = 1, #s do h = (h * 33 + s:byte(i)) % 2147483629 end
+  return string.format("%d/%d", #parts, h)
+end
+
+local function allEntities(typ)
+  local ids = list(api.engine.getEntitiesWithComponent(CT(typ)))
+  table.sort(ids)
+  return ids
+end
+
+local MAX_PERSONS = 20000   -- mehr Personen würden die Messung zu lange anhalten
+
+-- Messwerte der Simulation, für den Vergleich zwischen den Rechnern. Alle
+-- Rechner haben denselben Spielstand geladen, also dieselben Entity-IDs.
+-- Jeder Wert ist ein Text; was sich nicht lesen lässt, beginnt mit "?" (der
+-- Fehler steht in der Diagnose) und wird beim Vergleich nicht gewertet.
+function A.simFingerprint()
+  local fp = {}
+  local function part(key, fn)
+    local ok, v = pcall(fn)
+    note("simFingerprint." .. key, ok, (not ok) and tostring(v) or nil)
+    fp[key] = ok and tostring(v) or ("?: " .. tostring(v))
+  end
+  -- GameTime.gameTime
+  part("gt", function()
+    return api.engine.getComponent(api.engine.util.getWorld(), CT("GAME_TIME")).gameTime
+  end)
+  part("money", function() return api.engine.util.finance.getPlayersBalance(player()) end)
+  -- alle Fahrzeuge: Position (api.engine.util.vehicle.getPosition)
+  part("vehicles", function()
+    local parts = {}
+    for _, id in ipairs(allEntities("TRANSPORT_VEHICLE")) do
+      local p = api.engine.util.vehicle.getPosition(id)
+      parts[#parts + 1] = string.format("%d:%.2f,%.2f,%.2f;", id, p.x, p.y, p.z or 0)
+    end
+    return hashText(parts)
+  end)
+  -- Einwohner: Engine.Component.SimPerson (Ziel, Zufriedenheit)
+  part("persons", function()
+    local ids = allEntities("SIM_PERSON")
+    local parts = {}
+    for i = 1, math.min(#ids, MAX_PERSONS) do
+      local sp = api.engine.getComponent(ids[i], CT("SIM_PERSON"))
+      parts[#parts + 1] = string.format("%d:%s,%.4f;", ids[i], tostring(sp.targetOrAtEntity),
+        sp.happiness or 0)
+    end
+    return #ids .. "#" .. hashText(parts)
+  end)
+  -- Stadtwachstum: Engine.Component.TownBuilding (Stufe, Baujahr)
+  part("buildings", function()
+    local parts = {}
+    for _, id in ipairs(allEntities("TOWN_BUILDING")) do
+      local b = api.engine.getComponent(id, CT("TOWN_BUILDING"))
+      parts[#parts + 1] = string.format("%d:%d,%s;", id, b.level or 0, tostring(b.timeBuilt))
+    end
+    return hashText(parts)
+  end)
+  -- Industrien: Engine.Component.Industry + StockList.thrownAwayCargo
+  part("industries", function()
+    local parts = {}
+    for _, id in ipairs(allEntities("INDUSTRY")) do
+      local ind = api.engine.getComponent(id, CT("INDUSTRY"))
+      local sl = ind.stockList and api.engine.getComponent(ind.stockList, CT("STOCK_LIST"))
+      parts[#parts + 1] = string.format("%d:%d,%.5f,%s,%s;", id, ind.level or 0, ind.upgradeProgress or 0,
+        tostring(ind.closureTimeStamp), tostring(sl and sl.thrownAwayCargo))
+    end
+    return hashText(parts)
+  end)
+  return fp
 end
 
 function A.log(msg)

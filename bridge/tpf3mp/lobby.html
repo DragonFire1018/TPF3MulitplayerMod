@@ -88,7 +88,10 @@
         <button id="readyBtn" class="big" onclick="toggleReady()">Bereit</button>
         <button id="startBtn" class="primary big hidden" onclick="startGame()">Spiel starten</button>
         <button id="resyncBtn" class="hidden" onclick="post('resync',{})">Neu synchronisieren</button>
+        <button id="dettestBtn" class="hidden" onclick="post('dettest',{})"
+          title="Experimentell: Rechnen beide Spiele aus demselben Spielstand exakt dasselbe?">Determinismus-Test</button>
       </div>
+      <div class="muted hidden" id="dettest" style="margin-top:8px"></div>
     </section>
 
     <section id="transferBox" class="hidden">
@@ -206,6 +209,12 @@ function render() {
     $('startBtn').classList.toggle('hidden', !isHost || S.started);
     $('startBtn').textContent = S.allReady ? 'Spiel starten' : 'Spiel starten (nicht alle bereit)';
     $('resyncBtn').classList.toggle('hidden', !S.started);
+    const dt = S.dettest || {};
+    $('dettestBtn').classList.toggle('hidden', !isHost || !S.started || !!dt.running);
+    const dtText = dt.running ? `Determinismus-Test läuft (${({sync: 'Karte wird verteilt', hostload: 'Gastgeber lädt die Karte', run: 'Rechner rechnen'})[dt.running] || dt.running}) …`
+      : (dt.last ? dt.last.text + ' ' + (dt.last.rows || []).map(r => (r.round ? `nach ${r.steps} Schritten` : 'Start') + ': ' + (r.same ? 'gleich' : 'verschieden (' + r.diff.join(', ') + ')')).join(' · ') : '');
+    $('dettest').textContent = dtText;
+    $('dettest').classList.toggle('hidden', !dtText);
   }
 
   // Übertragung

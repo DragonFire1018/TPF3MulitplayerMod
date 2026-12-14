@@ -11,6 +11,7 @@ Gemeinsam auf **einer Karte** spielen – zwei (oder mehr) PCs im selben Netzwer
 - **Desync-Erkennung** (wie OpenTTD): Alle Rechner vergleichen regelmäßig Prüfsummen der Welt (Infrastruktur, Signale, Fahrzeuge, Linien, Fahrzeugpositionen). Weichen sie ab, wird **automatisch neu synchronisiert**.
 - **Man sieht, wo der andere ist und baut**: farbige Markierung in seiner Spielerfarbe auf der Karte, im Fenster „LAN Multiplayer“ Werkzeug, „Hinspringen“ und „Folgen“.
 - Chat (Lobby und im Spiel), Resync-Knopf und Diagnose im Spiel.
+- **Determinismus-Test (experimentell)**: prüft, ob TF3 auf beiden PCs exakt gleich rechnet – die Voraussetzung für einen echten Lockstep wie bei OpenTTD (siehe [unten](#determinismus-test-experimentell)).
 
 > **Wichtig – bitte lesen:** Transport Fever 3 hat keinen eingebauten Mehrspielermodus und seine Lua-Umgebung keine Netzwerkfunktionen. Diese Mod baut Multiplayer deshalb *um* das Spiel herum (siehe [Wie es funktioniert](#wie-es-funktioniert)). Die Mod benutzt **ausschließlich Funktionen aus der offiziellen TF3-Scripting-Referenz** (<https://tf3-docs.transportfever.net/en/reference/index.html>) – kein `io`, keine erfundenen Aufrufe. Die Logik ist mit einer simulierten Spielwelt vollständig getestet; im echten Spiel erprobt ist sie noch nicht. Wo die Referenz eine Einzelheit offenlässt, steht im Code `OFFEN:` – siehe [Stand & Grenzen](#stand--grenzen).
 
@@ -84,7 +85,7 @@ python -m tpf3mp host --name Anna --userdata "C:\Program Files (x86)\Steam\userd
 
 Wer später dazukommt, durchläuft dieselben Schritte (Drop-in); alle anderen pausieren währenddessen kurz.
 
-Im Spiel steht unten in der **Spielleiste** der Kurzstatus („LAN-MP: 2 Spieler“). Ein Klick darauf öffnet das Fenster **„LAN Multiplayer“** mit Unternehmen, Kasse und Fahrzeugzahl, Mitspielern (Status, Werkzeug), Takt und Tempo, Prüfsummen-Status, Chat, *Hinspringen*, *Folgen*, *Bereit*, *Spiel starten*, *Karte neu abgleichen* und *Diagnose*.
+Im Spiel steht unten in der **Spielleiste** der Kurzstatus („LAN-MP: 2 Spieler“). Ein Klick darauf öffnet das Fenster **„LAN Multiplayer“** mit Unternehmen, Kasse und Fahrzeugzahl, Mitspielern (Status, Werkzeug), Takt und Tempo, Prüfsummen-Status, Chat, *Hinspringen*, *Folgen*, *Bereit*, *Spiel starten*, *Karte neu abgleichen*, *Determinismus-Test* (nur Gastgeber) und *Diagnose*.
 
 **Tempo/Pause:** Jeder stellt im Spiel wie gewohnt Pause oder 1×/2×/4× ein – der Wunsch geht an den Gastgeber und gilt für alle. Hängt ein Rechner hinterher, wartet das Spiel auf ihn („Gastgeber wartet auf …“).
 
@@ -96,6 +97,21 @@ Im Spiel steht unten in der **Spielleiste** der Kurzstatus („LAN-MP: 2 Spieler
 - Gelände, das beim Bauen entsteht (Dämme, Einschnitte unter Gleisen und Straßen, Fläche unter Bahnhöfen), ist kein Problem: Es entsteht beim Mitspieler durch denselben Bau von selbst.
 
 **Welt-Abgleich (Einwohner, Städte, Fracht):** Transport Fever hat keinen Mehrspielermodus; jeder PC simuliert Einwohner, Stadtwachstum, Industrie und Fracht selbst. Weil beide dieselben Bauten und Fahrzeuge zur selben Spielzeit haben, laufen sie ähnlich – exakt gleich ist aber nicht garantiert. Deshalb verteilt der Gastgeber regelmäßig seine Karte (`--world-sync 30` = alle 30 Minuten, Standard; `--world-sync 0` = aus). Das kostet jedes Mal eine kurze Pause, während der Mitspieler die Karte lädt.
+
+### Determinismus-Test (experimentell)
+
+OpenTTD und Age of Empires übertragen nur die Befehle der Spieler – jeder PC rechnet die ganze Welt selbst und kommt bitgenau zum selben Ergebnis. Das geht nur, wenn die Simulation **deterministisch** ist. Ob TF3 das ist, sagt die Referenz nicht. Der Test findet es heraus:
+
+1. Gastgeber klickt im Fenster „LAN Multiplayer“ (oder in der Browser-Lobby) auf **Determinismus-Test** – mindestens ein Mitspieler muss im Spiel sein.
+2. Die Karte wird wie beim Abgleich verteilt; der Spielstand trägt den Test-Auftrag, deshalb hält jedes Spiel nach dem Laden sofort an. Dann lädt **auch der Gastgeber** genau diesen Spielstand – alle starten aus derselben Datei.
+3. Alle PCs messen den Startzustand, rechnen mit dem Debug-Befehl `api.cmd.debug.makeGamePerformSimulationStepsCmd` 10, dann 100, dann 1000 Simulationsschritte und messen nach jeder Runde: Spielzeit, Kasse, Position jedes Fahrzeugs (auf 1 cm), Einwohner (Ziel, Zufriedenheit), Stadtgebäude (Stufe), Industrien (Stufe, Fortschritt, Lager).
+4. Der Gastgeber vergleicht und zeigt das Ergebnis bei allen an (Fenster, Lobby, Konsole):
+   - **BESTANDEN** – alles gleich: ein echter Lockstep ist vermutlich machbar (dann könnte z.B. jeder Gelände formen, ohne Karten-Abgleich).
+   - **NICHT gleich** – nennt, was ab welcher Runde abweicht: mit dieser Spielversion ist kein exakter Lockstep möglich.
+   - **Debug-Befehl hat nicht gerechnet / abgebrochen** – der Befehl ist im normalen Spiel nicht nutzbar.
+5. Danach geht das Spiel normal weiter; waren die Welten verschieden, wird die Karte automatisch neu verteilt.
+
+Der Test dauert je nach Kartengröße ein paar Minuten (zweimal Laden). Man kann ihn jederzeit in einer normalen Sitzung machen und mehrmals wiederholen.
 
 Ohne Lobby (Beitritt jederzeit, Spiel läuft sofort): `python -m tpf3mp host --no-lobby`. Ohne Browser: `--no-browser` (Adresse steht im Konsolenfenster).
 
@@ -137,6 +153,7 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 | Gleichzeitiges Bauen am selben Fleck | kann kollidieren → Fehlermeldung bzw. Desync → automatischer Resync |
 | Kasse | eine gemeinsame; Einnahmen können zwischen zwei Abgleichen leicht abweichen |
 | Mehr als 2 Spieler | vorgesehen (bis 8 Farben), getestet ist der Ablauf mit 2 |
+| Determinismus-Test | fertig, mit simulierter Welt getestet (gleich und absichtlich ungleich); ob der Debug-Befehl im echten Spiel rechnet, zeigt der Test selbst |
 
 **Was die Referenz offenlässt (im Spiel zu prüfen, im Code mit `OFFEN:` markiert):**
 
@@ -149,6 +166,7 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 - Ob `::ModEntryPointExtension` für Mods gedacht ist (offizielles Beispiel fehlt); falls nicht, bleibt der Status in der Spielleiste und die Browser-Lobby.
 - Ob `guiHandleEvent` die `builder.proposalApply`-Ereignisse bekommt (die Missions-Beispiele sprechen dafür).
 - Wo genau das Spiel Spielstände ablegt (die Bridge sucht sie über die Namen aus `probe`).
+- Ob Debug-Befehle (`api.cmd.debug.*`) im normalen Spiel ausgeführt werden und bei Pause rechnen, und ob ein geladener Spielstand pausiert startet (der Determinismus-Test prüft die Spielzeit und meldet, wenn der Startzustand schon verschieden ist).
 
 ## Fehlerbehebung
 
@@ -164,13 +182,13 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 ./run_tests.sh
 ```
 
-- `tests/lua/test_units.lua` – Mod-Logik mit simulierter Welt (JSON, Bau-Abgleich, Abriss, Bahnhofsausbau, Signale/Wegpunkte, Oberleitung, Assets, Fuhrpark des gemeinsamen Unternehmens, Netzwerk-IDs, gleichzeitiges Bauen, Gelände → Abgleich, Lockstep, Tempo, Austausch über Userdata).
-- `tests/lua/test_gamescript.lua` – lädt das echte Game-Script (`.gs.lua` / `.script.lua`) gegen strenge Stubs der dokumentierten API: Ereignis-Abo, Zustand im Spielstand, `probe`, Bau-Ereignis, Fensterdaten, Erkennung reiner Geländeformung.
-- `tests/lua/test_ui.lua` – rendert Spielleiste und Fenster (React-Rezepte) gegen Attrappen: Öffnen/Schließen, Knöpfe, Chat, Diagnose.
-- `tests/python/test_core.py` – Gastgeber-Logik (Lobby, gemeinsames Unternehmen, Bereit/Start, Drop-in, Reihenfolge, Rückstand inkl. eigener Aktionen nach dem Speichern, Welt-Abgleich, Neuladen, Desync-Erkennung).
+- `tests/lua/test_units.lua` – Mod-Logik mit simulierter Welt (JSON, Bau-Abgleich, Abriss, Bahnhofsausbau, Signale/Wegpunkte, Oberleitung, Assets, Fuhrpark des gemeinsamen Unternehmens, Netzwerk-IDs, gleichzeitiges Bauen, Gelände → Abgleich, Lockstep, Tempo, Austausch über Userdata, Determinismus-Test: Auftrag im Spielstand, sofortige Pause, Runden, fehlender Debug-Befehl).
+- `tests/lua/test_gamescript.lua` – lädt das echte Game-Script (`.gs.lua` / `.script.lua`) gegen strenge Stubs der dokumentierten API: Ereignis-Abo, Zustand im Spielstand, `probe`, Bau-Ereignis, Fensterdaten, Erkennung reiner Geländeformung, Debug-Befehl und Messwerte des Determinismus-Tests.
+- `tests/lua/test_ui.lua` – rendert Spielleiste und Fenster (React-Rezepte) gegen Attrappen: Öffnen/Schließen, Knöpfe, Chat, Diagnose, Determinismus-Test.
+- `tests/python/test_core.py` – Gastgeber-Logik (Lobby, gemeinsames Unternehmen, Bereit/Start, Drop-in, Reihenfolge, Rückstand inkl. eigener Aktionen nach dem Speichern, Welt-Abgleich, Neuladen, Desync-Erkennung, Determinismus-Test: bestanden, Abweichung, Befehl ohne Wirkung, Fehler, Zeitüberschreitung).
 - `tests/python/test_exchange.py` – Lesen/Schreiben der Userdata-Tabellen (Lua-Tabellen-Parser, Format aus `probe`, halb geschriebene Dateien, Spielstand-Suche).
 - `tests/python/test_mod_rules.py` – Mod-Regeln: Längen in `modinfo.json`, Dateinamen klein, UTF-8 ohne BOM, keine Skripte im Mod-Ordner, Lua-Syntax, keine globalen Variablen.
-- `tests/python/test_e2e.py` – **komplette Sitzung**: zwei echte Bridges über TCP + zwei simulierte Spieler mit der echten Mod-Logik: Lobby mit Unternehmensname, Start, Spielstand-Übertragung, gemeinsames Bauen, gemeinsames Unternehmen (Gastgeber stellt den Bus des Mitspielers um), Anwesenheit, Lockstep, Tempo-Wunsch, Gelände → automatischer Karten-Abgleich, künstlicher Desync → automatische Neusynchronisation.
+- `tests/python/test_e2e.py` – **komplette Sitzung**: zwei echte Bridges über TCP + zwei simulierte Spieler mit der echten Mod-Logik: Lobby mit Unternehmensname, Start, Spielstand-Übertragung, gemeinsames Bauen, gemeinsames Unternehmen (Gastgeber stellt den Bus des Mitspielers um), Anwesenheit, Lockstep, Tempo-Wunsch, Gelände → automatischer Karten-Abgleich, künstlicher Desync → automatische Neusynchronisation. Dazu zwei Sitzungen mit Determinismus-Test (gleiche Simulation → bestanden; absichtlich würfelnde Simulation beim Mitspieler → erkannt, Karte neu verteilt, Spiel geht weiter).
 
 Benötigt: Python 3.8+, Lua 5.1 (oder LuaJIT).
 

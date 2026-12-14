@@ -8,7 +8,8 @@
 -- Die Daten kommen vom Game-Script (lan_multiplayer.script), abgefragt mit
 -- api.gui.fireGuiScriptEvent("lanmp_ui", "view") – laut Referenz kann ein
 -- guiHandleEvent darauf einen Wert zurückgeben. Knöpfe schicken ebenso
--- "lanmp_ui"-Ereignisse (ready, start, resync, chat, jump, follow, diagnose).
+-- "lanmp_ui"-Ereignisse (ready, start, resync, chat, jump, follow, diagnose,
+-- dettest).
 
 local react = ug_require "::/gui/main/react.lua"
 local builtin = ug_require "::/gui/main/builtin.lua"
@@ -135,8 +136,21 @@ local function windowContent(v, diag, onDiag)
 			end
 		end
 		actions[#actions + 1] = button("Karte neu abgleichen", function() ask("resync") end, "resync")
+		if v.role == "host" and v.lobbyStarted then
+			actions[#actions + 1] = button("Determinismus-Test", function() ask("dettest") end, "dettest",
+				v.dettest == nil)
+		end
 		actions[#actions + 1] = button("Diagnose", onDiag, "diagnose")
 		children[#children + 1] = row(actions, "actions")
+		if v.dettest then
+			children[#children + 1] = text("Determinismus-Test läuft: " .. tostring(v.dettest), "dettestRun")
+		elseif type(v.dettestResult) == "table" then
+			children[#children + 1] = text(tostring(v.dettestResult.text), "dettestResult")
+			for i, r in ipairs(type(v.dettestResult.rows) == "table" and v.dettestResult.rows or {}) do
+				children[#children + 1] = text("  " .. (r.round == 0 and "Start" or ("nach " .. tostring(r.steps) .. " Schritten"))
+					.. ": " .. (r.same and "gleich" or ("verschieden – " .. table.concat(r.diff or {}, ", "))), "dt" .. i)
+			end
+		end
 		local chat = v.chat or {}
 		for i = math.max(1, #chat - 5), #chat do
 			local c = chat[i]

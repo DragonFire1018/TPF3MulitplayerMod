@@ -54,6 +54,7 @@ Module werden mit `require "/lanmp/x.lua"` geladen (Pfad relativ zum `content`-O
 | Fuhrpark, Linien | `makeVehicleBuy/Replace/Sell/SetLineCmd`, `lineSystem.getLinesForPlayer`, `makeLineCreate/Update/DestroyCmd`, `makeEntitySetNameCmd`, `api.engine.util.vehicle.getPosition` |
 | Markierungen | `api.gui.mission.setZoneCircle`, `removeZone` |
 | Spielstand | `app.saveGame`, `app.loadGame` (`SavegameId`), `app.findAllSavegames`, `app.SaveGameNamespace.getSavegame` |
+| Determinismus-Test | `api.cmd.debug.makeGamePerformSimulationStepsCmd`, `api.engine.getEntitiesWithComponent` (ohne Filter), Komponenten `TRANSPORT_VEHICLE`, `SIM_PERSON` (`targetOrAtEntity`, `happiness`), `TOWN_BUILDING` (`level`, `timeBuilt`), `INDUSTRY` (`level`, `upgradeProgress`, `closureTimeStamp`, `stockList`), `STOCK_LIST` (`thrownAwayCargo`) |
 | Austausch | `app.saveUserdata`, `app.loadUserdata`, `app.removeUserdata`, `app.getUserDataFolder` |
 | Zustand im Spielstand | `state:subscribeToEvent`, `state:set/get`, `api.cmd.makeScriptingSendEventCmd` |
 | Oberfläche | `ug_require "::/gui/main/react.lua"`, `builtin.lua`, `game_bar_widgets.tl`, `mod_entry_point.tl`, `react.RegisterPluginRecipe/useState/onStepTimer/onEvent`, `api.gui.fireReactEvent`, `api.gui.fireGuiScriptEvent` |
@@ -103,7 +104,7 @@ auf einer Datei. Die Mod liest den Status 4×/s und schreibt höchstens 10×/s.
 
 ## Netzwerkprotokoll (TCP, eine JSON-Nachricht pro Zeile)
 
-Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":4}`; Gastgeber → `welcome` oder `error`.
+Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":5}`; Gastgeber → `welcome` oder `error`.
 
 | Nachricht | Richtung | Inhalt |
 |---|---|---|
@@ -123,10 +124,16 @@ Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":4}`; Gastgeber →
 | `pause` / `save_request` / `saved` | Gastgeber-Bridge ↔ Gastgeber-Mod | Beitritts-Ablauf |
 | `file_begin` / `file_chunk` / `file_end` / `sync_ready` | Gastgeber → Mitspieler | Spielstand-Übertragung (Base64, SHA-256 geprüft) |
 | `players`, `info`, `ping` | Gastgeber → Mitspieler | Spielerliste, Hinweise, Lebenszeichen |
+| `dettest_request` | Gastgeber-Mod oder Browser → Gastgeber-Bridge | Determinismus-Test starten |
+| `save_request.dettest` | Gastgeber-Bridge → Gastgeber-Mod | `{id, plan}` – kommt in den Spielstand |
+| `dettest_load` | Gastgeber-Bridge → Gastgeber-Mod | Gastgeber lädt `lanmp_sync` selbst |
+| `dettest_run` | Gastgeber-Bridge → alle Teilnehmer | messen, `plan[i]` Schritte rechnen, messen … |
+| `dettest_result` | jede Mod → Gastgeber-Bridge | `round`, `steps`, `fp` (Messwerte als Text) oder `err` |
+| `dettest_done` | Gastgeber-Bridge → alle Teilnehmer | `ok`, `text`, `rows` (je Runde: gleich/verschieden, was weicht ab) |
 
 ## Lobby
 
-Der Gastgeber startet im Lobby-Modus (`started = false`). Mitspieler verbinden sich, wählen ihre Farbe (dauerhaft in `<Userdata>/lanmp/players.json`) und melden sich bereit; den Namen des gemeinsamen Unternehmens legt der Gastgeber fest (`welcome`/`players` tragen `company`). `start_game` startet für alle Verbundenen den Ablauf unten. Wer danach beitritt, durchläuft ihn sofort (Drop-in). Die Browser-Lobby ist ein kleiner HTTP-Server der Bridge (`GET /`, `GET /api/state`, `POST /api/settings|chat|start|resync|connect`), nur an 127.0.0.1 gebunden.
+Der Gastgeber startet im Lobby-Modus (`started = false`). Mitspieler verbinden sich, wählen ihre Farbe (dauerhaft in `<Userdata>/lanmp/players.json`) und melden sich bereit; den Namen des gemeinsamen Unternehmens legt der Gastgeber fest (`welcome`/`players` tragen `company`). `start_game` startet für alle Verbundenen den Ablauf unten. Wer danach beitritt, durchläuft ihn sofort (Drop-in). Die Browser-Lobby ist ein kleiner HTTP-Server der Bridge (`GET /`, `GET /api/state`, `POST /api/settings|chat|start|resync|dettest|connect`), nur an 127.0.0.1 gebunden.
 
 ## Beitreten / Resync
 
@@ -158,3 +165,16 @@ Strikt nacheinander (Warteschlange, je Aktion auf die Rückmeldung des Spiels wa
 ## Desync-Erkennung
 
 Alle `syncPeriod` Spielsekunden (Standard 20) schickt jede Mod ein `sync_check`, sobald keine Fremd-Aktion mehr aussteht. Der Gastgeber merkt sich, welche gseq zum Zeitpunkt der Prüfung vergeben war, und vergleicht Gastgeber und Mitspieler nur, wenn beide Stände genau dieselben Aktionen enthalten (eigene Aktionen bis zur Prüfung, fremde bis `applied`). Verglichen werden Anzahl, Typ-Hashes und Positionssummen (Toleranz 0,5 m je Objekt) von Kanten, Konstruktionen und Signalen, Fahrzeug- und Linien-Hashes sowie die mittlere Abweichung der Fahrzeugpositionen (Grenze 400 m). Zwei Abweichungen hintereinander → `sync_status{desync}` und automatische Neusynchronisation dieses Spielers.
+
+## Determinismus-Test
+
+Prüft die Voraussetzung für einen echten Lockstep (nur Befehle übertragen, jeder rechnet selbst): Rechnen alle Rechner aus demselben Spielstand mit derselben Anzahl Simulationsschritte exakt dasselbe?
+
+1. `dettest_request` (nur Gastgeber, Spiel gestartet, kein Abgleich im Gange, mindestens ein Mitspieler aktiv) → Phase `sync`: Karten-Abgleich für alle aktiven Mitspieler; `save_request` trägt `dettest = {id, plan}`. Die Gastgeber-Mod schreibt das in ihren Zustand und damit in den Spielstand.
+2. Jede Mod, die einen Spielstand mit `dettest` lädt, hält sofort an (schon beim ersten `guiUpdate`, vor dem Sitzungsstart) und arbeitet bis zum Ergebnis nichts anderes ab (keine Erfassung, kein Lockstep, keine Prüfsummen).
+3. Sind alle Mitspieler aktiv → Phase `hostload`: `dettest_load` an den Gastgeber, er lädt `lanmp_sync` ebenfalls. Sein `hello` nach dem Neustart führt hier nicht zum Neuabgleich, sondern zu Phase `run`: `dettest_run{plan}` an alle Teilnehmer.
+4. Jede Mod: Messung (Runde 0) → `dettest_result`; dann `performSimulationSteps(plan[1])`, 0,5 s warten, Messung (Runde 1) … bis `#plan`. Standardplan 10, 100, 1000 Schritte.
+5. Gastgeber-Bridge vergleicht je Runde Gastgeber mit jedem Mitspieler. Werte, die mit `?` beginnen, waren nicht lesbar und zählen nicht (werden als „nicht messbar“ genannt). Urteil: Startzustand verschieden → nicht aussagekräftig; Spielzeit unverändert → Debug-Befehl rechnet nicht; alles gleich → bestanden; sonst erste abweichende Runde mit Bereichen.
+6. `dettest_done` an alle; die Mods verwerfen den Auftrag (auch aus dem Spielstand) und geben das Tempo frei. War das Ergebnis nicht „bestanden“, folgt ein Karten-Abgleich für alle.
+
+Zeitlimits ohne Fortschritt: `sync` 15 min, `hostload` 5 min, `run` 10 min; verlässt ein Teilnehmer die Sitzung, wird abgebrochen. Eine Mod, die einen Auftrag ohne Startsignal geladen hat, verwirft ihn nach 30 min.

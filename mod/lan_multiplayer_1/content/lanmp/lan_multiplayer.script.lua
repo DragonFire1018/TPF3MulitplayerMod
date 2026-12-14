@@ -51,6 +51,7 @@ local uiActions = {
 	jump = function(param) session:jumpTo(param and param.pid) end,
 	follow = function(param) session:toggleFollow(param and param.pid) end,
 	diagnose = function() return GameApi.diagnose() end,
+	dettest = function() session:requestDettest() end,
 }
 
 local script = {}
@@ -71,6 +72,16 @@ function script.guiUpdate(userParams, stateRO, guiState)
 	if disabled then return end
 	local now = GameApi.clock()
 	if session == nil then
+		if firstGuiUpdate == nil then
+			-- Determinismus-Test im Spielstand: sofort anhalten, nicht erst nach
+			-- dem Start der Sitzung (siehe Session.new)
+			pcall(function()
+				local st = stateRO:get()
+				if type(st) == "table" and type(st.lanmp) == "table" and st.lanmp.dettest then
+					GameApi.setGameSpeed(0)
+				end
+			end)
+		end
 		-- kurz warten, bis das Spiel nach dem Laden bereit ist
 		firstGuiUpdate = firstGuiUpdate or now
 		if now - firstGuiUpdate < 2 then return end

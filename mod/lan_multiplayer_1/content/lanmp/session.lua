@@ -20,7 +20,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.4.0"
+Session.VERSION = "0.5.0"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -28,6 +28,9 @@ local APPLY_TIMEOUT = 8           -- s für eine Fremd-Operation
 local HOLD_MAX = 3                -- s: so lange wird höchstens auf die Ausführungszeit gewartet
 local MARKER_TTL = 8              -- s: Baubereich eines Mitspielers bleibt markiert
 local TERRAIN_SYNC_DELAY = 10     -- s nach der letzten Geländeformung bis zum Karten-Abgleich
+local DETTEST_SETTLE = 0.5        -- s nach den Simulationsschritten, bis gemessen wird
+local DETTEST_STEP_TIMEOUT = 300  -- s für einen Debug-Befehl "Simulationsschritte"
+local DETTEST_WAIT_TIMEOUT = 1800 -- s ohne Startsignal: Test vergessen, normal weiterspielen
 
 -- opts: api (Adapter), backend (Userdata-Zugriff für den Austausch, siehe
 --       exchange.lua), store (persistente Tabelle aus dem Spielstand), config
@@ -70,6 +73,14 @@ function Session.new(opts)
   self.lastSyncSlot = nil
   self.pendingCheck = nil
   self.syncInfo = nil
+  -- Determinismus-Test: steht der Auftrag im geladenen Spielstand, sofort
+  -- anhalten, damit alle Rechner vom selben Zeitpunkt aus rechnen.
+  self.dettest = nil
+  self.dettestResult = nil
+  if type(self.store.dettest) == "table" and self.store.dettest.id then
+    self.dettest = { id = self.store.dettest.id, plan = self.store.dettest.plan, phase = "wait" }
+    self.api.setGameSpeed(0)
+  end
   return self
 end
 
@@ -196,12 +207,24 @@ function Session:handle(msg, now)
   elseif t == "info" then
     self.notice = msg.text
     self:log(tostring(msg.text))
+  elseif t == "dettest_load" then
+    self:onDettestLoad(msg)
+  elseif t == "dettest_run" then
+    self:onDettestRun(msg)
+  elseif t == "dettest_done" then
+    self:onDettestDone(msg)
   end
 end
 
 function Session:onSaveRequest(msg)
   if not self:isHost() then return end
   self.store.sessionToken = msg.token
+  if type(msg.dettest) == "table" and msg.dettest.id then
+    -- Test-Auftrag in den Spielstand schreiben (siehe Session.new)
+    self.store.dettest = { id = msg.dettest.id, plan = msg.dettest.plan }
+    self.dettest = { id = msg.dettest.id, plan = msg.dettest.plan, phase = "wait" }
+    self.notice = "Determinismus-Test: Karte wird verteilt …"
+  end
   -- Ablauf: kurz warten (laufende Bauaktion abschließen), dann alle noch nicht
   -- gesendeten lokalen Änderungen erfassen und den Mod-Zustand sichern, dann
   -- – sobald der Engine-Zustand ihn übernommen hat – speichern.
@@ -487,10 +510,15 @@ function Session:tick(now, wallClock)
   end
 
   if self.started then
-    if self:isActive() then self:processApplyQueue(now) end
-    self:captureLocal(now)
-    self:lockstep(now)
-    self:syncCheck(now)
+    if self.dettest then
+      -- Determinismus-Test: kein normaler Betrieb, das Spiel steht still
+      self:dettestTick(now)
+    else
+      if self:isActive() then self:processApplyQueue(now) end
+      self:captureLocal(now)
+      self:lockstep(now)
+      self:syncCheck(now)
+    end
 
     -- Anwesenheit
     if self:every("presence", 0.2, now) then
@@ -504,7 +532,7 @@ function Session:tick(now, wallClock)
       if p and p.cam then self.api.setCamera(p.cam) end
     end
 
-    self:checkTerrainSync(now)
+    if not self.dettest then self:checkTerrainSync(now) end
 
     if self:every("persist", 10.0, now) or (self.persistDirty and self:every("persistDirty", 0.5, now)) then
       self.persistDirty = false
@@ -570,6 +598,127 @@ function Session:toggleFollow(pid)
   if self.followPid == pid then self.followPid = nil else self.followPid = pid end
 end
 
+
+-- Determinismus-Test (experimentell) ---------------------------------------------
+--
+-- Frage: Rechnet die Simulation von TF3 auf allen Rechnern exakt gleich, wenn
+-- alle aus demselben Spielstand dieselbe Anzahl Simulationsschritte rechnen?
+-- Nur dann wäre ein echter Lockstep wie bei OpenTTD / Age of Empires möglich.
+-- Die Schritte rechnet der dokumentierte Debug-Befehl
+-- api.cmd.debug.makeGamePerformSimulationStepsCmd (siehe game_api.lua).
+-- Ablauf und Auswertung steuert der Gastgeber (bridge/tpf3mp/core.py).
+
+function Session:requestDettest()
+  if not self:isHost() then return end
+  if self.dettest then
+    self.notice = "Determinismus-Test läuft bereits."
+    return
+  end
+  self.ex:send({ t = "dettest_request" })
+  self.notice = "Determinismus-Test angefordert …"
+end
+
+-- Gastgeber: denselben Spielstand laden wie die Mitspieler
+function Session:onDettestLoad(msg)
+  if not self:isHost() then return end
+  self.notice = "Determinismus-Test: lade die Karte '" .. tostring(msg.name) .. "' neu …"
+  self:log(self.notice)
+  if not self.api.loadGame(msg.name) then
+    self.notice = "Determinismus-Test: bitte jetzt '" .. tostring(msg.name) .. "' von Hand laden (Hauptmenü > Spiel laden)."
+    self:log(self.notice)
+  end
+end
+
+function Session:onDettestRun(msg)
+  local d = self.dettest
+  if not d or d.id ~= msg.id then
+    -- Auftrag stand nicht im Spielstand (z.B. von Hand geladen): trotzdem mitmachen
+    d = { id = msg.id }
+    self.dettest = d
+  end
+  d.plan = type(msg.plan) == "table" and msg.plan or d.plan or {}
+  d.phase, d.round, d.stage, d.at = "run", 0, "measure", nil
+  self.api.setGameSpeed(0)
+  self.notice = "Determinismus-Test: alle Rechner rechnen …"
+  self:log(self.notice)
+end
+
+function Session:onDettestDone(msg)
+  self.dettest = nil
+  self.store.dettest = nil
+  self.persistDirty = true
+  self.dettestResult = { ok = msg.ok, text = msg.text, rows = msg.rows }
+  self.notice = tostring(msg.text)
+  self:log(self.notice)
+  for _, r in ipairs(type(msg.rows) == "table" and msg.rows or {}) do
+    self:log(string.format("  %s: %s", r.round == 0 and "Start" or ("nach " .. tostring(r.steps) .. " Schritten"),
+      r.same and "gleich" or ("verschieden – " .. table.concat(r.diff or {}, ", "))))
+  end
+  -- Takt wieder freigeben: das Anhalten für den Test ist kein Tempo-Wunsch
+  self.pacer.userSpeed, self.pacer.lastSet = nil, nil
+  self.timesync.lastSet = nil
+end
+
+function Session:dettestReport(fields)
+  local d = self.dettest
+  local msg = { t = "dettest_result", id = d.id, round = d.round }
+  for k, v in pairs(fields) do msg[k] = v end
+  self.ex:send(msg)
+end
+
+function Session:dettestTick(now)
+  local d = self.dettest
+  if self.api.getGameSpeed() ~= 0 then self.api.setGameSpeed(0) end
+  if d.phase ~= "run" then
+    -- warten auf das Startsignal des Gastgebers
+    d.since = d.since or now
+    if now - d.since > DETTEST_WAIT_TIMEOUT then
+      self:log("Determinismus-Test: kein Startsignal – Test verworfen, normal weiter.")
+      self.dettest, self.store.dettest, self.persistDirty = nil, nil, true
+    end
+    return
+  end
+  if d.stage == "measure" then
+    local plan = d.plan or {}
+    local steps = 0
+    for i = 1, d.round do steps = steps + (tonumber(plan[i]) or 0) end
+    local ok, fp = pcall(self.api.simFingerprint)
+    if not ok then
+      self:dettestReport({ err = "Messung fehlgeschlagen: " .. tostring(fp) })
+      d.stage = "reported"
+      return
+    end
+    self:dettestReport({ steps = steps, fp = fp })
+    if d.round >= #plan then
+      d.stage = "reported"
+      self.notice = "Determinismus-Test: fertig gerechnet, Gastgeber vergleicht …"
+      return
+    end
+    d.stage, d.at = "stepping", now
+    local n = tonumber(plan[d.round + 1]) or 0
+    local round = d.round
+    self.api.performSimulationSteps(n, function(success, err)
+      if self.dettest ~= d or d.round ~= round or d.stage ~= "stepping" then return end
+      if success then
+        d.stage, d.at = "settle", self.api.clock()
+      else
+        self:dettestReport({ err = "Simulationsschritte: " .. tostring(err or "Befehl fehlgeschlagen") })
+        d.stage = "reported"
+      end
+    end)
+  elseif d.stage == "stepping" then
+    if now - d.at > DETTEST_STEP_TIMEOUT then
+      self:dettestReport({ err = "keine Rückmeldung vom Befehl 'Simulationsschritte'" })
+      d.stage = "reported"
+    end
+  elseif d.stage == "settle" then
+    if now - d.at >= DETTEST_SETTLE then
+      d.round = d.round + 1
+      d.stage = "measure"
+    end
+  end
+end
+
 -- Daten für die Oberfläche ----------------------------------------------------
 
 function Session:viewModel(now)
@@ -607,6 +756,10 @@ function Session:viewModel(now)
     queue = #self.applyQueue, stats = self.stats, notice = self.notice,
     chat = self.chat, log = self.logLines,
     syncInfo = self.syncInfo, lobbyStarted = st.lobbyStarted ~= false,
+    dettest = self.dettest and (self.dettest.phase == "run"
+      and string.format("Runde %d von %d", (self.dettest.round or 0) + 1, #(self.dettest.plan or {}) + 1)
+      or "wartet") or nil,
+    dettestResult = self.dettestResult,
   }
 end
 

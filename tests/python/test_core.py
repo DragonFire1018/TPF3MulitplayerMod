@@ -7,7 +7,8 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "bridge"))
 
-from tpf3mp.core import HOST_PID, MISMATCH_LIMIT, SAVE_NAME, HostCore, compare_fingerprints  # noqa: E402
+from tpf3mp.core import (DETTEST_PLAN, HOST_PID, MISMATCH_LIMIT, SAVE_NAME, HostCore,  # noqa: E402
+                         compare_fingerprints)
 
 
 class Clock:
@@ -188,6 +189,112 @@ class HostCoreTest(unittest.TestCase):
         out = self.core.handle(HOST_PID, {"t": "chat", "text": "Hallo"})
         self.assertEqual(to(out, pid)[0]["fromName"], "Anna")
 
+    # Determinismus-Test ----------------------------------------------------------
+    def start_dettest(self):
+        """Bis zum Startsignal: Karte verteilen, Gastgeber lädt sie ebenfalls."""
+        pid, _ = self.join_and_sync()
+        out = self.core.handle(HOST_PID, {"t": "dettest_request"})
+        req = [m for m in to(out, HOST_PID) if m["t"] == "save_request"][-1]
+        self.assertEqual(req["dettest"]["plan"], DETTEST_PLAN, "Auftrag kommt in den Spielstand")
+        self.assertFalse(self.core.players[pid].active)
+        self.clock.t += 5
+        self.core.on_save_ready(self.clock.t)
+        self.core.sync_files_sent(pid)
+        out = self.core.handle(pid, {"t": "hello", "active": True, "token": req["token"]})
+        load = [m for m in to(out, HOST_PID) if m["t"] == "dettest_load"]
+        self.assertEqual(len(load), 1, "Gastgeber lädt denselben Spielstand")
+        self.assertEqual(load[0]["name"], SAVE_NAME)
+        # Mod des Gastgebers startet nach dem Laden neu: kein Karten-Abgleich, sondern Start
+        out = self.core.handle(HOST_PID, {"t": "hello", "active": True})
+        self.assertNotIn("save_request", types(out, HOST_PID))
+        self.assertEqual(sorted(p for p, m in out if m["t"] == "dettest_run"), [HOST_PID, pid])
+        return pid, [m for p, m in out if m["t"] == "dettest_run"][0]["id"]
+
+    def report(self, test_id, pid, rnd, fp):
+        return self.core.handle(pid, {"t": "dettest_result", "id": test_id, "round": rnd,
+                                      "steps": sum(DETTEST_PLAN[:rnd]), "fp": fp})
+
+    def test_dettest_passes_without_resync(self):
+        pid, tid = self.start_dettest()
+        out = []
+        for rnd in range(len(DETTEST_PLAN) + 1):
+            fp = {"gt": str(1000 + rnd), "persons": f"p{rnd}", "buildings": "?: nicht lesbar"}
+            self.assertEqual(self.report(tid, HOST_PID, rnd, fp), [])
+            out = self.report(tid, pid, rnd, dict(fp))
+        done = [m for p, m in out if m["t"] == "dettest_done"]
+        self.assertEqual(len(done), 2, "Ergebnis an alle")
+        self.assertTrue(done[0]["ok"], done[0]["text"])
+        self.assertIn("BESTANDEN", done[0]["text"])
+        self.assertIn("Nicht messbar: Stadtgebäude", done[0]["text"])
+        self.assertEqual([r["steps"] for r in done[0]["rows"]], [0, 10, 110, 1110])
+        self.assertNotIn("save_request", types(out, HOST_PID), "gleiche Welten: kein neuer Abgleich")
+        self.assertIsNone(self.core.dettest)
+        self.assertTrue(self.core.dettest_last["ok"])
+
+    def test_dettest_detects_divergence_and_resyncs(self):
+        pid, tid = self.start_dettest()
+        out = []
+        for rnd in range(len(DETTEST_PLAN) + 1):
+            self.report(tid, HOST_PID, rnd, {"gt": str(rnd), "persons": "a", "vehicles": "v"})
+            out = self.report(tid, pid, rnd, {"gt": str(rnd), "persons": "a" if rnd < 2 else "b", "vehicles": "v"})
+        done = [m for p, m in out if m["t"] == "dettest_done"][0]
+        self.assertFalse(done["ok"])
+        self.assertIn("nach 110 Schritten", done["text"])
+        self.assertIn("Einwohner (Sims)", done["text"])
+        self.assertIn("save_request", types(out, HOST_PID), "verschiedene Welten: Karte neu verteilen")
+        self.assertTrue(any("nach dem Determinismus-Test" in e for e in self.core.events))
+
+    def test_dettest_command_without_effect(self):
+        pid, tid = self.start_dettest()
+        out = []
+        for rnd in range(len(DETTEST_PLAN) + 1):
+            self.report(tid, HOST_PID, rnd, {"gt": "5"})
+            out = self.report(tid, pid, rnd, {"gt": "5"})
+        done = [m for p, m in out if m["t"] == "dettest_done"][0]
+        self.assertFalse(done["ok"])
+        self.assertIn("nicht weitergerechnet", done["text"])
+
+    def test_dettest_error_and_timeout(self):
+        pid, tid = self.start_dettest()
+        out = self.core.handle(pid, {"t": "dettest_result", "id": tid, "round": 1,
+                                     "err": "Simulationsschritte: Befehl nicht verfügbar"})
+        done = [m for p, m in out if m["t"] == "dettest_done"][0]
+        self.assertIn("abgebrochen", done["text"])
+        self.assertIn("nicht verfügbar", done["text"])
+        # danach wird die Karte neu verteilt; ist der Mitspieler wieder da: Zeitüberschreitung beim Laden
+        req = [m for m in to(out, HOST_PID) if m["t"] == "save_request"][-1]
+        self.assertNotIn("dettest", req)
+        self.clock.t += 5
+        self.core.on_save_ready(self.clock.t)
+        self.core.sync_files_sent(pid)
+        self.core.handle(pid, {"t": "hello", "active": True, "token": req["token"]})
+        out = self.core.handle(HOST_PID, {"t": "dettest_request"})
+        req = [m for m in to(out, HOST_PID) if m["t"] == "save_request"][-1]
+        self.clock.t += 5
+        self.core.on_save_ready(self.clock.t)
+        self.core.sync_files_sent(pid)
+        self.core.handle(pid, {"t": "hello", "active": True, "token": req["token"]})
+        self.assertEqual(self.core.dettest["phase"], "hostload")
+        self.assertEqual(self.core.tick(), [])
+        self.clock.t += 10 * 60
+        out = self.core.tick()
+        done = [m for p, m in out if m["t"] == "dettest_done"][0]
+        self.assertIn("Zeitüberschreitung", done["text"])
+
+    def test_dettest_refused(self):
+        out = self.core.handle(HOST_PID, {"t": "dettest_request"})
+        self.assertIn("kein Mitspieler", to(out, HOST_PID)[0]["text"])
+        pid, _ = self.join_and_sync()
+        self.assertEqual(self.core.handle(pid, {"t": "dettest_request"}), [], "nur der Gastgeber startet den Test")
+        self.core.handle(HOST_PID, {"t": "dettest_request"})
+        out = self.core.handle(HOST_PID, {"t": "dettest_request"})
+        self.assertIn("läuft bereits", to(out, HOST_PID)[0]["text"])
+        # Mitspieler geht: Test wird abgebrochen
+        self.core.leave(pid)
+        self.assertIsNone(self.core.dettest)
+        self.assertIn("verlassen", self.core.dettest_last["text"])
+
+
 
 
 def fingerprint(slot, edges=10, vpos=None, oh=5):
@@ -196,6 +303,7 @@ def fingerprint(slot, edges=10, vpos=None, oh=5):
                       "ch": 2, "objs": 3, "oh": oh},
             "fleet": {"vehicles": 4, "vh": 9, "lines": 1, "lh": 7},
             "vpos": vpos or {"p1:v1": [0, 0]}}
+
 
 
 class LobbyTest(unittest.TestCase):

@@ -94,6 +94,26 @@ ok(t:find("FEHL loadGame: nope", 1, true), "fehlgeschlagener Aufruf wird genannt
 buttons(win, "Karte neu abgleichen")[1].onClick()
 ok(asked[#asked] == "resync", "Abgleich-Knopf schickt resync")
 
+-- Determinismus-Test: Knopf nur beim Gastgeber, Fortschritt und Ergebnis
+buttons(win, "Determinismus-Test")[1].onClick()
+ok(asked[#asked] == "dettest", "Testknopf schickt dettest")
+view.dettest = "Runde 2 von 4"
+for _, fn in pairs(timers) do fn() end
+win = render(ui.LanmpWindowPlugin)
+ok(buttons(win, "Determinismus-Test")[1].meta.enabled == false and
+  texts(win):find("Determinismus-Test läuft: Runde 2 von 4", 1, true), "Test läuft: Knopf gesperrt")
+view.dettest = nil
+view.dettestResult = { ok = false, text = "Determinismus-Test: NICHT gleich",
+  rows = { { round = 0, steps = 0, same = true }, { round = 1, steps = 10, same = false, diff = { "Einwohner (Sims)" } } } }
+for _, fn in pairs(timers) do fn() end
+win = render(ui.LanmpWindowPlugin)
+t = texts(win)
+ok(t:find("NICHT gleich", 1, true) and t:find("nach 10 Schritten: verschieden – Einwohner (Sims)", 1, true),
+  "Ergebnis mit Runden")
+view.role = "client"
+for _, fn in pairs(timers) do fn() end
+ok(#buttons(render(ui.LanmpWindowPlugin), "Determinismus-Test") == 0, "kein Testknopf beim Mitspieler")
+
 view = { bridge = false, userDataFolder = "C:/ud" }
 for _, fn in pairs(timers) do fn() end -- Zeitgeber holt die neue Ansicht
 win = render(ui.LanmpWindowPlugin)

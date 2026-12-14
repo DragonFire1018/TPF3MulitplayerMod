@@ -12,7 +12,12 @@
 -- Der Austauschordner entspricht "<Userdata>/lanmp"; userdata_fs.lua ersetzt
 -- app.saveUserdata/loadUserdata/removeUserdata.
 --
---   lua5.1 tests/lua/sim_player.lua <host|client> <austauschordner> <spielstandordner> <ausgabe.json> <dauer_s>
+-- Szenario "dettest": nach dem Start fordert der Gastgeber den
+-- Determinismus-Test an; danach wird normal weitergebaut. "dettest_noise":
+-- ebenso, aber die Simulation des Mitspielers würfelt anders (nicht
+-- deterministisch) – der Test muss das erkennen.
+--
+--   lua5.1 tests/lua/sim_player.lua <host|client> <austauschordner> <spielstandordner> <ausgabe.json> <dauer_s> [full|dettest]
 dofile("tests/lua/setup.lua")
 
 local json = require "/lanmp/json.lua"
@@ -21,6 +26,8 @@ local W = require "fake_world"
 local UD = require "userdata_fs"
 
 local role, exDir, saveDir, outFile, duration = arg[1], arg[2], arg[3], arg[4], tonumber(arg[5] or "25")
+local scenario = arg[6] or "full"
+local noise = scenario == "dettest_noise" and role == "client"
 local DT = 0.05
 
 local world, session
@@ -82,7 +89,8 @@ while world.clockValue < duration do
     local name = world.reloadRequested
     resyncs = resyncs + session.stats.resyncs
     local clockValue = world.clockValue
-    world = W.load(saveDir .. "/" .. name .. ".sav", { saveDir = saveDir, idShift = 1000 * (reloads + 1) })
+    world = W.load(saveDir .. "/" .. name .. ".sav", { saveDir = saveDir, idShift = 1000 * (reloads + 1),
+      noise = noise })
     world.clockValue = clockValue
     reloads = reloads + 1
     newSession(world.persisted)
@@ -104,7 +112,22 @@ while world.clockValue < duration do
     if p.id ~= session:playerId() and p.active then others = others + 1 end
   end
 
-  if role == "host" then
+  if scenario == "dettest" or scenario == "dettest_noise" then
+    if role == "host" then
+      once("clientIn", others > 0, function() done.clientInAt = t end)
+      if done.clientInAt then
+        once("dettest", t > done.clientInAt + 1.0, function() session:requestDettest() end)
+      end
+      once("result", session.dettestResult ~= nil, function() done.resultAt = t end)
+      if done.resultAt then
+        -- danach geht das gemeinsame Spiel normal weiter
+        once("trackAfter", t > done.resultAt + 1.0 and session:isActive(), function()
+          local _, param = world:buildTrack({ x = 1000, y = 0 }, { x = 1000, y = 800 }, 20000)
+          localEvent("trackBuilder", param)
+        end)
+      end
+    end
+  elseif role == "host" then
     once("track", t > 1.0, function()
       local _, param = world:buildTrack({ x = 1000, y = 0 }, { x = 1000, y = 800 }, 20000)
       localEvent("trackBuilder", param)
@@ -189,5 +212,6 @@ f:write(json.encode({
   syncRatio = activeFrames > 0 and syncFrames / activeFrames or 0,
   userSpeed = session:isHost() and session.pacer.userSpeed or session.timesync.hostSpeed,
   terrainEvents = session.stats.terrain or 0,
+  dettestResult = session.dettestResult, speed = world.speed,
 }))
 f:close()

@@ -144,6 +144,62 @@ check(GameApi.isTerrainChange(stationWithTerrain) == false, "Gelände unter eine
 check(GameApi.isTerrainChange(noTerrain) == false, "ohne Höhenänderung keine Geländeformung")
 check(GameApi.isTerrainChange({}) == false, "unvollständiges Ereignis führt nicht zum Absturz")
 
+-- Determinismus-Test im echten Adapter: Debug-Befehl und Messwerte
+api.cmd.debug = strict("api.cmd.debug", {
+  makeGamePerformSimulationStepsCmd = function(n) return { kind = "steps", n = n } end,
+})
+local stepped
+GameApi.performSimulationSteps(25, function(ok) stepped = ok end)
+check(stepped == true and cmds[#cmds].kind == "steps" and cmds[#cmds].n == 25,
+  "Simulationsschritte über api.cmd.debug.makeGamePerformSimulationStepsCmd")
+local ents = { TRANSPORT_VEHICLE = { 31, 30 }, SIM_PERSON = { 52, 50, 51 }, TOWN_BUILDING = { 70 }, INDUSTRY = { 80 } }
+local comps = {
+  [50] = { SIM_PERSON = { targetOrAtEntity = 70, happiness = 0.5 } },
+  [51] = { SIM_PERSON = { targetOrAtEntity = 80, happiness = 0.25 } },
+  [52] = { SIM_PERSON = { targetOrAtEntity = 70, happiness = 1 } },
+  [70] = { TOWN_BUILDING = { level = 2, timeBuilt = 1234 } },
+  [80] = { INDUSTRY = { level = 1, upgradeProgress = 0.3, closureTimeStamp = -1, stockList = 81 } },
+  [81] = { STOCK_LIST = { thrownAwayCargo = 4 } },
+}
+local origGet, origEnts = api.engine.getComponent, api.engine.getEntitiesWithComponent
+api.engine.getComponent = function(id, typ)
+  if comps[id] and comps[id][typ] then return comps[id][typ] end
+  return origGet(id, typ)
+end
+api.engine.getEntitiesWithComponent = function(typ, filter)
+  if filter then return origEnts(typ, filter) end
+  local r = {}
+  for i, id in ipairs(ents[typ] or {}) do r[i] = id end
+  return r
+end
+api.engine.util.vehicle = { getPosition = function(id) return { x = id * 10, y = 5, z = 1 } end }
+local fp1 = GameApi.simFingerprint()
+local readable = true
+for _, k in ipairs({ "gt", "money", "vehicles", "persons", "buildings", "industries" }) do
+  if type(fp1[k]) ~= "string" or fp1[k]:sub(1, 1) == "?" then readable = false; print("    " .. k .. " = " .. tostring(fp1[k])) end
+end
+check(readable, "alle Messwerte lesbar")
+check(fp1.persons:match("^3#") ~= nil, "Einwohner werden gezählt")
+ents.SIM_PERSON = { 51, 52, 50 }
+check(GameApi.simFingerprint().persons == fp1.persons, "Reihenfolge der Entities spielt keine Rolle")
+comps[51].SIM_PERSON.happiness = 0.26
+check(GameApi.simFingerprint().persons ~= fp1.persons, "Änderung eines Einwohners wird erkannt")
+api.engine.util.vehicle.getPosition = function(id) return { x = id * 10 + 0.01, y = 5, z = 1 } end
+check(GameApi.simFingerprint().vehicles ~= fp1.vehicles, "1 cm Fahrzeugbewegung wird erkannt")
+api.engine.getComponent, api.engine.getEntitiesWithComponent = origGet, origEnts
+api.cmd.debug = nil
+local errText
+GameApi.performSimulationSteps(5, function(ok, err) stepped, errText = ok, err end)
+check(stepped == false and errText ~= nil, "fehlender Debug-Befehl wird als Fehler gemeldet")
+
+-- Spielstand mit Test-Auftrag: das Game-Script hält sofort beim ersten Bild an
+local script2 = dofile("mod/lan_multiplayer_1/content/lanmp/lan_multiplayer.script.lua")
+local before = #cmds
+script2.guiUpdate({}, { get = function() return { lanmp = { dettest = { id = "x" } } } end }, {})
+local paused = false
+for i = before + 1, #cmds do if cmds[i].kind == "speed" and cmds[i].s == 0 then paused = true end end
+check(paused, "Spielstand mit Test-Auftrag: Pause schon beim ersten guiUpdate")
+
 local errs = {}
 for _, l in ipairs(logs) do
   if l:find("Fehler") or l:find("fehlgeschlagen") or l:find("gestört") then errs[#errs + 1] = l end

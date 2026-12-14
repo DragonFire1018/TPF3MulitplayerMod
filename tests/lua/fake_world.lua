@@ -29,7 +29,24 @@ function W.new(opts)
   self.reloadRequested = nil
   self.terrain = {}          -- "x,y" (10-m-Raster) -> Höhe
   self.markers = {}
+  self.sims = 1              -- Zustand der "Einwohner"-Simulation (Determinismus-Test)
+  self.noise = opts.noise    -- true: nicht deterministische Simulation (Zufall je Rechner)
+  self.stepCmd = opts.stepCmd ~= false
   return self
+end
+
+-- Ein Simulationsschritt (wie api.cmd.debug.makeGamePerformSimulationStepsCmd)
+W.STEP = 0.2
+function W:simulate(n)
+  for _ = 1, n do
+    self.gt = self.gt + W.STEP
+    self.money = self.money + 3
+    self.sims = (self.sims * 31 + 7) % 1000003
+    if self.noise then self.sims = (self.sims + math.random(1, 5)) % 1000003 end
+    for _, v in pairs(self.vehicles) do
+      if v.pos then v.pos = { x = v.pos.x + 1, y = v.pos.y, z = v.pos.z or 0 } end
+    end
+  end
 end
 
 function W:id()
@@ -217,7 +234,7 @@ end
 function W:serialize()
   return json.encode({ nextId = self.nextId, nodes = self.nodes, edges = self.edges, cons = self.cons,
     vehicles = self.vehicles, lines = self.lines, money = self.money, gt = self.gt,
-    persisted = self.persisted, terrain = self.terrain })
+    persisted = self.persisted, terrain = self.terrain, sims = self.sims })
 end
 
 -- JSON-Objektschlüssel sind Strings -> wieder in Zahlen umwandeln
@@ -238,6 +255,7 @@ function W.load(path, opts)
   w.money, w.gt = data.money, data.gt
   w.persisted = data.persisted
   w.terrain = data.terrain or {}
+  w.sims = data.sims or 1
   return w
 end
 
@@ -515,6 +533,24 @@ function W:api()
 
   function A.log(msg) w.logs[#w.logs + 1] = msg end
   function A.diagnose() return {} end
+
+  function A.performSimulationSteps(n, cb)
+    if not w.stepCmd then return cb(false, "attempt to index field 'debug' (a nil value)") end
+    w:defer(function() w:simulate(n); cb(true) end)
+  end
+
+  function A.simFingerprint()
+    local ids = {}
+    for id in pairs(w.vehicles) do ids[#ids + 1] = id end
+    table.sort(ids)
+    local parts = {}
+    for _, id in ipairs(ids) do
+      local p = w.vehicles[id].pos or { x = 0, y = 0 }
+      parts[#parts + 1] = string.format("%d:%.2f,%.2f;", id, p.x, p.y)
+    end
+    return { gt = string.format("%.3f", w.gt), money = tostring(w.money), vehicles = table.concat(parts),
+      persons = tostring(w.sims), buildings = "?: nicht verfügbar" }
+  end
 
   return A
 end

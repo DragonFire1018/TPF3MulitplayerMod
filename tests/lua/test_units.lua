@@ -440,5 +440,91 @@ test("Geländeformung löst gebündelt einen Karten-Abgleich aus (Gastgeber und 
   end
 end)
 
+print("Determinismus-Test")
+-- Sitzung mit Status (Rolle) über den Speicher-Austausch; ex.send wird mitgeschrieben
+local function dettestSession(w, role, store)
+  local Session = require "/lanmp/session.lua"
+  local backend = memBackend()
+  backend.files.status = { json = json.encode({ epoch = "e1", role = role,
+    playerId = role == "host" and "p1" or "p2", inSeq = 0, players = {}, sessionToken = "tok" }) }
+  local s = Session.new({ api = w:api(), backend = backend, store = store, config = {} })
+  local sent = {}
+  local origSend = s.ex.send
+  s.ex.send = function(ex, msg) sent[#sent + 1] = msg; return origSend(ex, msg) end
+  local function run(untilT)
+    while w.clockValue < untilT do w:step(0.05); s:tick(w.clockValue, 0) end
+  end
+  local function of(t)
+    local r = {}
+    for _, m in ipairs(sent) do if m.t == t then r[#r + 1] = m end end
+    return r
+  end
+  return s, run, of
+end
+
+test("Auftrag steht im Spielstand, wer ihn lädt hält sofort an; Runden werden gemessen", function()
+  local dir = os.tmpname(); os.remove(dir); os.execute("mkdir -p " .. dir)
+  local w = W.new({ saveDir = dir })
+  local depot = w:buildConstruction("depot/bus_depot.con", { x = 0, y = 0 })
+  w:buyVehicleLocal(depot, { { model = "bus.mdl" } }, 1000)
+  local s, run = dettestSession(w, "host", { sessionToken = "tok" })
+  run(1.0)
+  eq(w.speed, 1)
+  s:handle({ t = "save_request", name = "lanmp_sync", token = "tok", dettest = { id = "d1", plan = { 2, 3 } } },
+    w.clockValue)
+  run(4.0)
+  eq(w.speed, 0, "Gastgeber hält an, sobald der Test angekündigt ist")
+  -- "Laden" des gespeicherten Spielstands: neue Welt, neue Sitzung
+  local w2 = W.load(dir .. "/lanmp_sync.sav", { saveDir = dir })
+  w2.speed = 1
+  local s2, run2, of2 = dettestSession(w2, "host", w2.persisted)
+  eq(w2.speed, 0, "nach dem Laden sofort angehalten")
+  eq(w2.persisted.dettest.id, "d1")
+  local gt0 = w2.gt
+  run2(2.0)
+  eq(w2.gt, gt0, "keine Spielzeit vergeht vor dem Startsignal")
+  eq(#of2("dettest_result"), 0)
+  s2:handle({ t = "dettest_run", id = "d1", plan = { 2, 3 } }, w2.clockValue)
+  run2(5.0)
+  local res = of2("dettest_result")
+  eq(#res, 3, "Start + 2 Runden")
+  eq({ res[1].round, res[2].round, res[3].round }, { 0, 1, 2 })
+  eq({ res[1].steps, res[2].steps, res[3].steps }, { 0, 2, 5 })
+  eq(tonumber(res[3].fp.gt) - tonumber(res[1].fp.gt), 5 * W.STEP, "genau 5 Schritte gerechnet")
+  eq(res[3].fp.vehicles:match(":(%d+)"), "5", "Fahrzeug ist 5 Schritte gefahren")
+  eq(w2.speed, 0, "zwischen den Runden bleibt das Spiel angehalten")
+  truthy(s2:viewModel(w2.clockValue).dettest, "Oberfläche zeigt den laufenden Test")
+  -- Ergebnis: normal weiterspielen, Auftrag verschwindet aus dem Spielstand
+  s2:handle({ t = "dettest_done", id = "d1", ok = true, text = "BESTANDEN", rows = {} }, w2.clockValue)
+  run2(7.0)
+  eq(w2.speed, 1, "Spiel läuft wieder")
+  eq(w2.persisted.dettest, nil, "Auftrag aus dem Spielstand entfernt")
+  eq(s2:viewModel(w2.clockValue).dettestResult.text, "BESTANDEN")
+  eq(#of2("speed_request"), 0, "Anhalten für den Test ist kein Tempo-Wunsch")
+  os.execute("rm -rf " .. dir)
+end)
+
+test("Mitspieler: Debug-Befehl nicht verfügbar -> Fehler wird gemeldet, ohne Startsignal kein Stillstand", function()
+  local w = W.new({ stepCmd = false })
+  local s, run, of = dettestSession(w, "client", { sessionToken = "tok", dettest = { id = "d2", plan = { 10 } } })
+  eq(w.speed, 0)
+  run(1.0)
+  s:handle({ t = "dettest_run", id = "d2", plan = { 10 } }, w.clockValue)
+  run(2.0)
+  local res = of("dettest_result")
+  eq(#res, 2)
+  eq(res[1].round, 0)
+  truthy(res[2].err and res[2].err:find("Simulationsschritte", 1, true), tostring(res[2].err))
+  eq(w.speed, 0, "bis zum Ergebnis des Gastgebers angehalten")
+  -- verwaister Auftrag (z.B. Spielstand später von Hand geladen): nach Ablauf normal weiter
+  local w3 = W.new()
+  local s3, run3 = dettestSession(w3, "client", { sessionToken = "tok", dettest = { id = "alt" } })
+  run3(1.0)
+  eq(w3.speed, 0)
+  s3.dettest.since = -1e9
+  run3(2.0)
+  eq(s3.dettest, nil, "verwaister Auftrag wird verworfen")
+end)
+
 print(string.format("\n%d bestanden, %d fehlgeschlagen", passed, failed))
 os.exit(failed == 0 and 0 or 1)
