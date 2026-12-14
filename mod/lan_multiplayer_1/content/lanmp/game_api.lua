@@ -35,7 +35,8 @@
 --   setMarker(id, pos, r, color, filled) / clearMarker(id)
 --   persist(tbl) / saveGame(name, cb(ok)) / loadGame(name) / saveGameNames()
 --   userDataFolder() / log(msg) / diagnose() / pushUi(name, param)
---   performSimulationSteps(n, cb(ok, err)) / simFingerprint()   (Determinismus-Test)
+--   performSimulationSteps(n, cb(ok, err)) / simFingerprint(opts)   (Determinismus-Test,
+--   Schritt-Lockstep)
 
 local A = {}
 
@@ -1054,7 +1055,17 @@ local MAX_PERSONS = 20000   -- mehr Personen würden die Messung zu lange anhalt
 -- Rechner haben denselben Spielstand geladen, also dieselben Entity-IDs.
 -- Jeder Wert ist ein Text; was sich nicht lesen lässt, beginnt mit "?" (der
 -- Fehler steht in der Diagnose) und wird beim Vergleich nicht gewertet.
-function A.simFingerprint()
+--
+-- opts.noIds (Schritt-Lockstep): ohne Entity-IDs. Nachgebaute Aktionen
+-- (Straßen, Fahrzeuge) bekommen bei den anderen Rechnern andere IDs als beim
+-- Bauenden; verglichen wird dann, was die Simulation daraus macht
+-- (sortierte Positionen, Ziele als Anzahl, Stufen).
+function A.simFingerprint(opts)
+  local noIds = type(opts) == "table" and opts.noIds
+  local function finish(parts)
+    if noIds then table.sort(parts) end
+    return hashText(parts)
+  end
   local fp = {}
   local function part(key, fn)
     local ok, v = pcall(fn)
@@ -1071,9 +1082,10 @@ function A.simFingerprint()
     local parts = {}
     for _, id in ipairs(allEntities("TRANSPORT_VEHICLE")) do
       local p = api.engine.util.vehicle.getPosition(id)
-      parts[#parts + 1] = string.format("%d:%.2f,%.2f,%.2f;", id, p.x, p.y, p.z or 0)
+      parts[#parts + 1] = noIds and string.format("%.2f,%.2f,%.2f;", p.x, p.y, p.z or 0)
+        or string.format("%d:%.2f,%.2f,%.2f;", id, p.x, p.y, p.z or 0)
     end
-    return hashText(parts)
+    return finish(parts)
   end)
   -- Einwohner: Engine.Component.SimPerson (Ziel, Zufriedenheit)
   part("persons", function()
@@ -1081,19 +1093,29 @@ function A.simFingerprint()
     local parts = {}
     for i = 1, math.min(#ids, MAX_PERSONS) do
       local sp = api.engine.getComponent(ids[i], CT("SIM_PERSON"))
-      parts[#parts + 1] = string.format("%d:%s,%.4f;", ids[i], tostring(sp.targetOrAtEntity),
-        sp.happiness or 0)
+      if noIds then
+        -- SimPerson: moveModes (je Ziel) und travelTimes – ohne Entity-IDs
+        local modes, tt = {}, 0
+        for k, m in pairs(sp.moveModes or {}) do modes[#modes + 1] = tostring(k) .. "=" .. tostring(m) end
+        table.sort(modes)
+        for _, v in pairs(sp.travelTimes or {}) do tt = tt + (tonumber(v) or 0) end
+        parts[#parts + 1] = string.format("%s,%.1f;", table.concat(modes, "/"), tt)
+      else
+        parts[#parts + 1] = string.format("%d:%s,%.4f;", ids[i], tostring(sp.targetOrAtEntity),
+          sp.happiness or 0)
+      end
     end
-    return #ids .. "#" .. hashText(parts)
+    return #ids .. "#" .. finish(parts)
   end)
   -- Stadtwachstum: Engine.Component.TownBuilding (Stufe, Baujahr)
   part("buildings", function()
     local parts = {}
     for _, id in ipairs(allEntities("TOWN_BUILDING")) do
       local b = api.engine.getComponent(id, CT("TOWN_BUILDING"))
-      parts[#parts + 1] = string.format("%d:%d,%s;", id, b.level or 0, tostring(b.timeBuilt))
+      parts[#parts + 1] = noIds and string.format("%d,%s;", b.level or 0, tostring(b.timeBuilt))
+        or string.format("%d:%d,%s;", id, b.level or 0, tostring(b.timeBuilt))
     end
-    return hashText(parts)
+    return finish(parts)
   end)
   -- Industrien: Engine.Component.Industry + StockList.thrownAwayCargo
   part("industries", function()
@@ -1101,10 +1123,11 @@ function A.simFingerprint()
     for _, id in ipairs(allEntities("INDUSTRY")) do
       local ind = api.engine.getComponent(id, CT("INDUSTRY"))
       local sl = ind.stockList and api.engine.getComponent(ind.stockList, CT("STOCK_LIST"))
-      parts[#parts + 1] = string.format("%d:%d,%.5f,%s,%s;", id, ind.level or 0, ind.upgradeProgress or 0,
+      local rec = string.format("%d,%.5f,%s,%s;", ind.level or 0, ind.upgradeProgress or 0,
         tostring(ind.closureTimeStamp), tostring(sl and sl.thrownAwayCargo))
+      parts[#parts + 1] = noIds and rec or (string.format("%d:", id) .. rec)
     end
-    return hashText(parts)
+    return finish(parts)
   end)
   return fp
 end

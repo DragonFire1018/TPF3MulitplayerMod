@@ -550,5 +550,132 @@ test("Mitspieler: Debug-Befehl nicht verfügbar -> Fehler wird gemeldet, ohne St
   eq(s3.dettest, nil, "verwaister Auftrag wird verworfen")
 end)
 
+-- Schritt-Lockstep ------------------------------------------------------------------
+print("Schritt-Lockstep")
+
+local function stepSession(w, role)
+  local Session = require "/lanmp/session.lua"
+  local backend = memBackend()
+  backend.files.status = { json = json.encode({ epoch = "e1", role = role, stepMode = true,
+    playerId = role == "host" and "p1" or "p2", inSeq = 0, players = {}, sessionToken = "tok" }) }
+  local s = Session.new({ api = w:api(), backend = backend, store = { sessionToken = "tok" }, config = {} })
+  local sent = {}
+  local origSend = s.ex.send
+  s.ex.send = function(ex, msg) sent[#sent + 1] = msg; return origSend(ex, msg) end
+  local function run(untilT)
+    while w.clockValue < untilT do w:step(0.05); s:tick(w.clockValue, 0) end
+  end
+  local function of(t)
+    local r = {}
+    for _, m in ipairs(sent) do if m.t == t then r[#r + 1] = m end end
+    return r
+  end
+  return s, run, of
+end
+
+test("Schritt-Lockstep: Spiel steht, Runden rechnen genau die vorgegebenen Schritte", function()
+  local w = W.new()
+  local s, run, of = stepSession(w, "client")
+  run(0.5)
+  eq(w.speed, 0, "im Schritt-Lockstep steht das Spiel")
+  truthy(s.stepOn)
+  eq(s.ex.statusInterval, 0.05)
+  local gt0 = w.gt
+  s:handle({ t = "step_start", e = "E", speed = 1, steps = 2, checkEvery = 2 }, w.clockValue)
+  run(1.0)
+  eq(of("turn_done")[1].n, 0)
+  eq(#of("step_check"), 1, "Prüfung an Grenze 0 (Startzustand)")
+  s:handle({ t = "turn", e = "E", n = 1, steps = 3, speed = 1 }, w.clockValue)
+  s:handle({ t = "turn", e = "alt", n = 2, steps = 9 }, w.clockValue)     -- andere Epoche: ignoriert
+  run(1.5)
+  eq(s.step.done, 1)
+  truthy(math.abs(w.gt - gt0 - 3 * W.STEP) < 1e-9, "genau 3 Schritte: " .. tostring(w.gt - gt0))
+  local d = of("turn_done")
+  eq(d[#d].n, 1)
+  eq(d[#d].total, 3)
+  s:handle({ t = "turn", e = "E", n = 2, steps = 1 }, w.clockValue)
+  run(2.0)
+  eq(s.step.done, 2)
+  eq(#of("step_check"), 2, "Prüfung an Grenze 2")
+  truthy(of("step_check")[2].fp.persons ~= nil)
+  eq(w.speed, 0)
+end)
+
+test("Schritt-Lockstep: Tempo-Taste wird zum Wunsch, Spiel bleibt angehalten", function()
+  local w = W.new()
+  local s, run, of = stepSession(w, "client")
+  s:handle({ t = "step_start", e = "E", speed = 1, steps = 1 }, 0)
+  run(0.5)
+  w.speed = 4
+  s:tick(w.clockValue, 0)
+  eq(w.speed, 0)
+  eq(of("speed_request")[1].speed, 4)
+  w.speed = 4
+  s:tick(w.clockValue, 0)
+  eq(#of("speed_request"), 1, "nicht bei jedem Bild erneut")
+  -- lief die Spielzeit trotzdem weiter, wird das bemerkt
+  w.gt = w.gt + 0.1
+  run(1.0)
+  eq(s.stats.oob, 1)
+end)
+
+test("Schritt-Lockstep: fremde Aktion an ihrer Grenze, eigene mit Grenze und Halt-Signal", function()
+  local w = W.new()
+  local s, run, of = stepSession(w, "client")
+  s:handle({ t = "step_start", e = "E", speed = 1, steps = 1 }, 0)
+  run(0.3)
+  -- fremde Aktion für Grenze 1: erst nach Runde 1 anwenden
+  local other = W.new({ nextId = 5000 })
+  local ex = Infra.new(other:api(), function() end)
+  ex:fullScan()
+  other:buildTrack({ x = 0, y = 0 }, { x = 500, y = 0 }, 1000)
+  local op = ex:scanArea({ x = 250, y = 0, r = 400 }, false)
+  s:handle({ t = "op", gseq = 1, from = "p1", kind = "build", data = op, at = 1, e = "E" }, w.clockValue)
+  run(0.8)
+  eq(next(w.edges), nil, "Grenze 1 noch nicht erreicht")
+  s:handle({ t = "turn", e = "E", n = 1, steps = 1 }, w.clockValue)
+  run(1.3)
+  truthy(next(w.edges) ~= nil, "nach Runde 1 angewendet")
+  eq(of("applyResult")[1].ok, true)
+  -- eigener Bau an Grenze 1: sofort Halt, dann Aktion mit bnd = 1, dann Freigabe
+  local _, param = w:buildTrack({ x = 500, y = 0 }, { x = 900, y = 0 }, 1000)
+  s:onGuiEvent("trackBuilder", "builder.proposalApply", param, w.clockValue)
+  eq(of("step_hold")[1].bnd, 1)
+  s:handle({ t = "turn", e = "E", n = 2, steps = 1 }, w.clockValue)
+  s:tick(w.clockValue, 0)
+  eq(s.step.done, 1, "nicht weiterrechnen, solange der eigene Bau nicht erfasst ist")
+  run(2.0)
+  local mine = of("op")
+  eq(#mine, 1)
+  eq(mine[1].bnd, 1)
+  eq(mine[1].e, "E")
+  eq(#of("step_release"), 1)
+  eq(s.step.done, 2)
+end)
+
+test("Schritt-Lockstep: Abgleich pausiert die Runden, Aktionen alter Epochen verfallen", function()
+  local w = W.new()
+  local s, run = stepSession(w, "client")
+  s:handle({ t = "step_start", e = "E1", speed = 1, steps = 1 }, 0)
+  s:handle({ t = "step_pause", reason = "Desync" }, 0)
+  eq(s.step, nil)
+  s.applyQueue = { { t = "op", e = "E1", kind = "build", data = {} }, { t = "op", e = "E2", at = 0, kind = "fleet", data = {} } }
+  s:handle({ t = "step_start", e = "E2", speed = 2, steps = 1 }, 0)
+  eq(#s.applyQueue, 1)
+  eq(s.applyQueue[1].e, "E2")
+  eq(s.stepSpeed, 2)
+  -- Schritt-Lockstep aus: Gastgeber-Tempo wieder frei
+  local wh = W.new()
+  local h, runh = stepSession(wh, "host")
+  runh(0.3)
+  eq(wh.speed, 0)
+  h.stepSpeed = 2
+  h.ex.backend.files.status = { json = json.encode({ epoch = "e1", role = "host", stepMode = false,
+    playerId = "p1", inSeq = 0, players = {} }) }
+  runh(1.0)
+  eq(h.stepOn, false)
+  eq(wh.speed, 2)
+end)
+
 print(string.format("\n%d bestanden, %d fehlgeschlagen", passed, failed))
 os.exit(failed == 0 and 0 or 1)

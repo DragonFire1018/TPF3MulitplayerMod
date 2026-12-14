@@ -81,10 +81,10 @@ Dafür braucht es keinen Mitspieler: Spiel mit Mod laden, `LAN-MP Gastgeber.bat`
    - „kein Austauschordner beschreibbar“: das Spiel hat keinen der drei Ordner angenommen. Die Tafel nennt unter „Schreiben dort“ die Fehlermeldung je Ordner – bitte die Zeile `[LAN-MP] Kann in keinen Austauschordner schreiben …` aus dem Spiel-Log melden.
    - „Bridge nicht verbunden“: die Mod kann schreiben, aber keine Bridge antwortet.
    - „keine Daten vom Game-Script“: das Game-Script der Mod läuft nicht. Steht im Spiel-Log eine Zeile mit `[LAN-MP]`?
-2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.7“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
-3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.7) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
+2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.8“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
+3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.8) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
 4. **Austauschordner** (siehe Tafel, z.B. `…\local\mod_presets`): dort liegen `probe.lua`, `status.lua` und kurzlebige `in_…`/`out_…`-Dateien (in `mod_presets` jeweils mit `lanmp_` davor). Die Bridge meldet im Konsolenfenster „Die Mod schreibt in …“, wenn sie dorthin wechselt.
-5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.7 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
+5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.8 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
 
 Was sich allein **nicht** prüfen lässt: das Übertragen von Bauten an andere PCs, den Karten-Abgleich und den Determinismus-Test. Dafür braucht es mindestens einen Mitspieler.
 
@@ -139,6 +139,32 @@ OpenTTD und Age of Empires übertragen nur die Befehle der Spieler – jeder PC 
 
 Der Test dauert je nach Kartengröße ein paar Minuten (zweimal Laden). Man kann ihn jederzeit in einer normalen Sitzung machen und mehrmals wiederholen.
 
+### Schritt-Lockstep (experimentell, wie OpenTTD)
+
+Der Determinismus-Test hat im Spiel bestanden: Aus demselben Spielstand rechnen alle PCs mit derselben Anzahl Simulationsschritte exakt dasselbe (1110 Schritte, alle Messwerte gleich). Darauf baut dieser Modus. Er nutzt nur die offizielle API, kein Reverse Engineering.
+
+**Einschalten:** in der Browser-Lobby des Gastgebers das Häkchen **„Schritt-Lockstep“** setzen (geht vor dem Start und mitten im Spiel). Alternativ `lockstep = ja` in `LAN-MP Einstellungen.txt` oder `python -m tpf3mp host --lockstep`.
+
+**So läuft er:**
+
+1. **Gemeinsamer Start:** Alle Mitspieler laden die Karte des Gastgebers, danach lädt **auch der Gastgeber** genau diesen Spielstand. So starten alle aus derselben Datei, nicht aus dem Zustand im Speicher des Gastgebers. Das gilt für jeden Abgleich: beim Start, beim Beitreten, nach einem Desync, nach Geländeformung und beim regelmäßigen Welt-Abgleich.
+2. **Das Spiel steht still (Tempo 0).** Der Gastgeber gibt etwa 5-mal pro Sekunde eine Runde vor: „rechne k Simulationsschritte“. Jeder PC rechnet sie mit dem Befehl `api.cmd.debug.makeGamePerformSimulationStepsCmd` und meldet sich zurück. Die nächste Runde gibt es erst, wenn alle die letzte gerechnet haben. Wie viel Spielzeit ein Schritt ist, misst die Bridge selbst und rechnet daraus k für das gewählte Tempo.
+3. **Aktionen gelten an Rundengrenzen:** Baut jemand, meldet seine Mod das sofort („Halt“), und der Gastgeber vergibt keine neue Runde, bis die Aktion bei ihm ist. Alle anderen wenden sie dann an derselben Rundengrenze an, an der sie beim Bauenden passiert ist.
+4. **Exakte Prüfung:** Alle 25 Runden (etwa alle 5 s) messen alle PCs direkt nach den Schritten Spielzeit, Fahrzeugpositionen, Einwohner, Stadtgebäude und Industrien, dazu Infrastruktur und Fuhrpark. Der Gastgeber vergleicht exakt. Die Messung ist ohne Entity-IDs, weil nachgebaute Straßen und Fahrzeuge auf den anderen PCs andere IDs bekommen. Weicht etwas zweimal hintereinander ab, laden alle die Karte neu. Eine abweichende **Kasse** allein löst keinen Abgleich aus (Baukosten können beim Nachbauen leicht anders ausfallen); sie steht als Hinweis in der Lobby.
+
+**Tempo und Pause** gelten für alle und gehen über die Knöpfe **Pause / 1x / 2x / 4x** in der Browser-Lobby (jeder Spieler) oder in der Tafel „LAN Multiplayer“. Die Tempo-Tasten des Spiels selbst werden ebenfalls als Wunsch weitergegeben, das Spiel hält aber sofort wieder an. Läuft dabei doch ein Stück Spielzeit außerhalb der Runden, meldet die Mod das, und die nächste Prüfung zeigt, ob das Spiel abweicht. Besser also die LAN-MP-Knöpfe nehmen. Die Pause-Taste des Spiels wirkt im Schritt-Lockstep nicht, weil das Spiel ohnehin auf Tempo 0 steht.
+
+**Anzeige:** Die Lobby zeigt Runde, Schritte je Runde, gemessene Schrittlänge, auf wen gewartet wird, wie viele exakte Prüfungen gleich waren und wie viele Aktionen verspätet ankamen. Die Spielleiste zeigt „LAN-MP: 2 Spieler · Runde 1234“.
+
+**Grenzen (ehrlich):**
+
+- **Eine Aktion kann eine Runde zu spät ankommen.** Die Mod kann einen Bau im Spiel nicht aufhalten; er passiert beim Bauenden sofort. Fällt er genau in die Zeit, in der die nächste Runde schon unterwegs ist, wenden die anderen ihn eine Runde später an. Der Gastgeber zählt das, schreibt es ins Protokoll („Aktion von … kam 1 Runde zu spät“) und lässt die Prüfungen dazwischen aus. Bei Straßen und Gleisen ist ein Schritt Unterschied vermutlich folgenlos. Bei Linienzuweisungen fährt das Fahrzeug dann einen Schritt früher los, das erkennt die Prüfung, und alle laden die Karte neu.
+- **Nachgebaute Aktionen sind nicht bitgleich:** Der Bauende baut über das Werkzeug des Spiels, die anderen über einen nachgebauten Bauvorschlag. Ob die Simulation danach exakt gleich weiterläuft, zeigt die Prüfung; wenn nicht, gibt es einen Abgleich.
+- **Bewegung ist stufiger** als im normalen Takt, weil das Spiel zwischen den Runden steht. Wie flüssig es im echten Spiel aussieht, ist offen.
+- Der Determinismus-Test ist im Schritt-Lockstep abgeschaltet, er läuft dort ohnehin laufend.
+
+Ausschalten (Häkchen weg) lässt die Spiele wieder selbst laufen (normaler Takt über die Spielzeit).
+
 Ohne Lobby (Beitritt jederzeit, Spiel läuft sofort): `python -m tpf3mp host --no-lobby`. Ohne Browser: `--no-browser` (Adresse steht im Konsolenfenster).
 
 ## Wie es funktioniert
@@ -179,7 +205,8 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 | Gleichzeitiges Bauen am selben Fleck | kann kollidieren → Fehlermeldung bzw. Desync → automatischer Resync |
 | Kasse | eine gemeinsame; Einnahmen können zwischen zwei Abgleichen leicht abweichen |
 | Mehr als 2 Spieler | vorgesehen (bis 8 Farben), getestet ist der Ablauf mit 2 |
-| Determinismus-Test | fertig, mit simulierter Welt getestet (gleich und absichtlich ungleich); ob der Debug-Befehl im echten Spiel rechnet, zeigt der Test selbst |
+| Determinismus-Test | fertig, mit simulierter Welt getestet (gleich und absichtlich ungleich); im echten Spiel bestanden (1110 Schritte) |
+| Schritt-Lockstep | fertig, mit simulierter Welt getestet (gleich, absichtlich ungleich, Bauen, Tempo); **im echten Spiel noch nicht erprobt**, umschaltbar |
 
 **Was die Referenz offenlässt (im Spiel zu prüfen, im Code mit `OFFEN:` markiert):**
 
@@ -195,7 +222,9 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 - `mod.json`: Das Spiel-Log meldet beim Durchsuchen der Mods „Failed to parse mod.json (mod will be skipped) … Value is not an object“, lädt die Mod danach aber trotzdem („Active mods: lan_multiplayer_1 (rev. 5)“). Die Meldung kam bisher mit drei Varianten der Datei: mit `""` in den Skript-Feldern (bis 0.5.0), ganz ohne diese Felder (0.5.1/0.5.2) und im Aufbau der mitgelieferten `urbangames_no_costs`-Mod (seit 0.5.3). Ihre Ursache ist offen. Möglich ist eine zweite, veraltete Kopie der Mod.
 - Ob `guiHandleEvent` die `builder.proposalApply`-Ereignisse bekommt (die Missions-Beispiele sprechen dafür).
 - Wo genau das Spiel Spielstände ablegt (die Bridge sucht sie über die Namen aus `probe`).
-- Ob Debug-Befehle (`api.cmd.debug.*`) im normalen Spiel ausgeführt werden und bei Pause rechnen, und ob ein geladener Spielstand pausiert startet (der Determinismus-Test prüft die Spielzeit und meldet, wenn der Startzustand schon verschieden ist).
+- Ob Debug-Befehle (`api.cmd.debug.*`) im normalen Spiel ausgeführt werden und bei Pause rechnen, und ob ein geladener Spielstand pausiert startet (der Determinismus-Test prüft die Spielzeit und meldet, wenn der Startzustand schon verschieden ist). Bestätigt (0.5.6): Der Befehl rechnet im Spiel bei Pause, 1110 Schritte gaben auf zwei PCs dasselbe Ergebnis.
+- Schritt-Lockstep: wie lang ein Simulationsschritt in Spielzeit ist (die Bridge misst es; die simulierte Welt nimmt 200 ms an), wie schnell der Befehl im Spiel kleine Schrittzahlen 5-mal pro Sekunde rechnet, ob eine Tempo-Taste des Spiels vor dem Zurücksetzen schon einen Schritt rechnet, und ob Bauvorschläge bei Tempo 0 sofort ausgeführt werden. Die Tafel und die Lobby zeigen die Messwerte; bitte das Protokoll schicken.
+- Ob ein Spielstand, der gespeichert und wieder geladen wird, exakt dem Zustand im Speicher entspricht. Der Schritt-Lockstep verlässt sich nicht darauf: Bei jedem Abgleich lädt auch der Gastgeber.
 
 ## Fehlerbehebung
 

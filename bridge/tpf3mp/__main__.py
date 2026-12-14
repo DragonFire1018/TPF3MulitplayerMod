@@ -108,6 +108,9 @@ def main(argv=None):
             p.add_argument("--world-sync", type=float, default=30, metavar="MINUTEN",
                            help="Alle MINUTEN bekommen die Mitspieler die Karte neu, damit Gelände, Einwohner, "
                                 "Städte und Fracht wieder exakt gleich sind (Standard 30, 0 = aus)")
+            p.add_argument("--lockstep", action="store_true",
+                           help="Schritt-Lockstep (experimentell): alle Spiele rechnen dieselben "
+                                "Simulationsschritte im Takt des Gastgebers (auch in der Lobby umschaltbar)")
     args = ap.parse_args(argv)
 
     cfg = paths.load_config()
@@ -145,7 +148,8 @@ def main(argv=None):
 
     async def run_host():
         rt = HostRuntime(name, exchange_dir, save_dir, port=args.port, lobby=not args.no_lobby,
-                         web_port=web_port, world_sync_minutes=args.world_sync)
+                         web_port=web_port, world_sync_minutes=args.world_sync,
+                         step_mode=args.lockstep or settings.get("lockstep", "").strip().lower() in ("1", "ja", "an", "true"))
         await rt.start()
         if not rt.web and not rt.core.started:
             rt.out("Ohne Browser-Lobby: Spiel wird sofort gestartet.")

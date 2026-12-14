@@ -21,6 +21,13 @@ Der Gastgeber ist die Autorität (wie der Server bei OpenTTD):
   * Determinismus-Test (experimentell): Rechnen beide Spiele aus demselben
     Spielstand mit derselben Anzahl Simulationsschritten exakt dasselbe?
     Nur dann wäre ein echter Lockstep wie bei OpenTTD möglich.
+  * Schritt-Lockstep (experimentell, umschaltbar): alle Spiele stehen still
+    (Tempo 0); der Gastgeber gibt Runden vor ("rechne k Simulationsschritte"),
+    jeder Rechner rechnet sie mit dem offiziellen Befehl
+    api.cmd.debug.makeGamePerformSimulationStepsCmd. Aktionen gelten an einer
+    festen Rundengrenze, alle paar Runden wird exakt verglichen. Jeder
+    Abgleich lädt bei ALLEN Rechnern (auch beim Gastgeber) denselben
+    Spielstand – so starten alle aus genau derselben Datei.
 
 Alle Methoden geben eine Liste von Zustellungen [(spieler_id, nachricht)]
 zurück; die Netzwerkschicht stellt sie zu.
@@ -42,7 +49,8 @@ SAVE_NAME = "lanmp_sync"
 HOST_ONLY = {"time"}
 # Nachrichten, die nur die Mod im Spiel schickt (nicht die Lobby im Browser):
 # daran sieht die Bridge, dass die Mod eines Spielers läuft.
-MOD_MESSAGES = {"hello", "presence", "sync_check", "op", "ack", "applyResult", "dettest_result", "saved"}
+MOD_MESSAGES = {"hello", "presence", "sync_check", "op", "ack", "applyResult", "dettest_result", "saved",
+                "turn_done", "step_check", "step_hold", "step_release"}
 MOD_TIMEOUT = 10.0           # so lange ohne Nachricht der Mod gilt sie als getrennt
 KNOWN_OPS = {"build", "fleet"}
 
@@ -59,6 +67,20 @@ MISMATCH_LIMIT = 2           # so oft hintereinander, bevor neu synchronisiert w
 # Determinismus-Test: Simulationsschritte je Runde; nach jeder Runde wird verglichen
 DETTEST_PLAN = [10, 100, 1000]
 DETTEST_TIMEOUTS = {"sync": 900.0, "hostload": 300.0, "run": 600.0}   # s ohne Fortschritt
+# Schritt-Lockstep
+STEP_INTERVAL = 0.2          # s Echtzeit je Runde
+STEP_WINDOW = 1              # so viele Runden darf der Takt dem langsamsten Rechner voraus sein
+                             # (1: eine Aktion kommt höchstens eine Runde verspätet an)
+STEP_HOLD_MAX = 2.0          # s: so lange hält ein "step_hold" (Spieler baut gerade) den Takt an
+STEP_CHECK_EVERY = 25        # alle n Runden exakter Vergleich (bei 0,2 s: alle 5 s)
+STEP_DEFAULT_MS = 200.0      # angenommene Spielzeit (ms) je Simulationsschritt, bis gemessen
+STEP_MAX_STEPS = 60          # höchstens so viele Schritte je Runde
+STEP_MIN_MEASURE = 5         # so viele Runden des Gastgebers, bevor die Schrittlänge gilt
+STEP_SPEEDS = (0, 1, 2, 3, 4)
+STEP_LOAD_RESEND = 60.0      # s: Lade-Auftrag an den Gastgeber erneut schicken
+# Werte des exakten Vergleichs, die keine Neusynchronisation auslösen
+STEP_SOFT_KEYS = {"money"}
+
 DETTEST_LABELS = {
     "gt": "Spielzeit", "money": "Kasse", "vehicles": "Fahrzeugpositionen",
     "persons": "Einwohner (Sims)", "buildings": "Stadtgebäude", "industries": "Industrien",
@@ -94,6 +116,28 @@ def compare_fingerprints(a, b):
         if drift > VEHICLE_DRIFT_LIMIT:
             return False, f"Fahrzeuge im Schnitt {drift:.0f} m auseinander", drift
     return True, None, drift
+
+
+STEP_LABELS = {"gt": "Spielzeit", "money": "Kasse", "vehicles": "Fahrzeugpositionen",
+               "persons": "Einwohner (Sims)", "buildings": "Stadtgebäude", "industries": "Industrien"}
+
+
+def compare_step(a, b):
+    """Exakter Vergleich im Schritt-Lockstep. Gibt (harte, weiche) Abweichungen
+    als Listen von Bezeichnungen zurück. Nicht lesbare Werte ("?…") zählen nicht."""
+    hard, soft = [], []
+    fa, fb = a.get("fp") or {}, b.get("fp") or {}
+    for key in sorted(set(fa) | set(fb)):
+        va, vb = fa.get(key), fb.get(key)
+        if not isinstance(va, str) or not isinstance(vb, str) or va.startswith("?") or vb.startswith("?"):
+            continue
+        if va != vb:
+            (soft if key in STEP_SOFT_KEYS else hard).append(STEP_LABELS.get(key, key))
+    same, reason, _drift = compare_fingerprints({"infra": a.get("infra"), "fleet": a.get("fleet")},
+                                                {"infra": b.get("infra"), "fleet": b.get("fleet")})
+    if not same:
+        hard.append(reason)
+    return hard, soft
 
 
 class Player:
@@ -146,7 +190,7 @@ class Player:
 
 class HostCore:
     def __init__(self, host_name="Gastgeber", players_file=None, clock=time.time, on_log=None, lobby=False,
-                 world_sync_minutes=0, bridge_version=__version__):
+                 world_sync_minutes=0, bridge_version=__version__, step_mode=False):
         self.clock = clock
         self.bridge_version = bridge_version
         self.on_log = on_log
@@ -177,6 +221,17 @@ class HostCore:
         self.desyncs = 0
         self.dettest = None                # laufender Determinismus-Test
         self.dettest_last = None           # Ergebnis des letzten Tests
+        # Schritt-Lockstep
+        self.step_mode = bool(step_mode)
+        self.step = None                   # Zustand der laufenden Epoche (siehe _step_begin)
+        self.step_phase = None             # None | "sync" | "hostload" | "run"
+        self.step_phase_at = 0.0
+        self.step_speed = 1
+        self.step_ms = None                # gemessene Spielzeit (ms) je Schritt
+        self.step_token = None             # Spielstand-Token des laufenden Abgleichs
+        self.step_targets = []             # Mitspieler, die diesen Abgleich laden
+        self.step_stats = {"turns": 0, "checks": 0, "checksOk": 0, "late": 0, "epochs": 0,
+                           "lastCheck": None, "softDiff": None}
 
     # Dauerhafte Spieler-IDs und Einstellungen ------------------------------------
     def _load_names(self):
@@ -239,7 +294,8 @@ class HostCore:
         return res
 
     def _broadcast_players(self):
-        msg = {"t": "players", "players": self.player_list(), "started": self.started, "company": self.company}
+        msg = {"t": "players", "players": self.player_list(), "started": self.started, "company": self.company,
+               "stepMode": self.step_mode}
         return [(pid, msg) for pid, p in self.players.items() if pid != HOST_PID and p.connected]
 
     def _others(self, sender, active_only=False):
@@ -288,8 +344,11 @@ class HostCore:
         self.started = True
         self.log("Spiel gestartet")
         out = self._info_all("Das Spiel startet – die Karte wird verteilt …")
-        for pid in self._others(HOST_PID):
-            out += self.start_sync(pid)
+        if self.step_mode:
+            out += self._step_sync("Spielstart")
+        else:
+            for pid in self._others(HOST_PID):
+                out += self.start_sync(pid)
         out += self._broadcast_players()
         return out
 
@@ -313,7 +372,7 @@ class HostCore:
         self.log(f"{name} ({pid}) ist beigetreten")
         out = [(pid, {"t": "welcome", "playerId": pid, "players": self.player_list(),
                       "hostName": self.players[HOST_PID].name, "started": self.started,
-                      "company": self.company})]
+                      "company": self.company, "stepMode": self.step_mode})]
         out += self._broadcast_players()
         out += self._info_all(f"{name} ist beigetreten.", exclude=pid)
         if self.started:
@@ -332,21 +391,32 @@ class HostCore:
         out += self._info_all(f"{p.name} hat die Sitzung verlassen.")
         if self.dettest and pid in self.dettest["players"]:
             out += self._dettest_finish(error=f"{p.name} hat die Sitzung verlassen")
+        if self.step_mode:
+            if self.step:
+                self.step["done"].pop(pid, None)
+            out += self._step_after_sync()
+            return out
         out += self._maybe_unpause()
         return out
 
     # Synchronisation über Spielstand -----------------------------------------
     def start_sync(self, pid):
+        if self.step_mode and self.started:
+            # Im Schritt-Lockstep laden immer alle denselben Spielstand
+            return self._step_sync(f"{self.players[pid].name} bekommt die Karte")
+        return self._start_sync_one(pid)
+
+    def _start_sync_one(self, pid, token=None):
         p = self.players[pid]
         p.active = False
-        p.sync_token = uuid.uuid4().hex[:16]
+        p.sync_token = token or uuid.uuid4().hex[:16]
         p.sync_requested_at = self.clock()
         p.save_mtime = None
         p.files_sent = False
         p.mismatches = 0
         self.log(f"Synchronisation für {p.name} gestartet – Gastgeber speichert '{SAVE_NAME}'")
         out = []
-        if not self.paused_for_sync:
+        if not self.paused_for_sync and not self.step_mode:
             self.paused_for_sync = True
             out.append((HOST_PID, {"t": "pause", "on": True,
                                    "reason": f"Pausiert: {p.name} bekommt die Karte"}))
@@ -361,6 +431,9 @@ class HostCore:
             # Die Mod schreibt das in den Spielstand: wer ihn lädt, hält das
             # Spiel sofort an, damit beide Rechner vom selben Zeitpunkt starten.
             msg["dettest"] = {"id": self.dettest["id"], "plan": self.dettest["plan"]}
+        if self.step_mode:
+            # Wer diesen Spielstand lädt, hält das Spiel sofort an (Runden kommen vom Gastgeber)
+            msg["stepMode"] = True
         return msg
 
     def waiting_for_save(self):
@@ -406,6 +479,9 @@ class HostCore:
         p.active = True
         p.base_gseq = self.gseq
         self.log(f"{p.name} ist synchron")
+        if self.step_mode:
+            # Rückstand und Weiterspielen erst, wenn auch der Gastgeber dieselbe Karte geladen hat
+            return self._broadcast_players() + self._step_after_sync()
         out = []
         # Rückstand: alles, was nicht im Spielstand steckt – auch eigene Aktionen
         # des Spielers, die der Gastgeber erst nach dem Speichern ausgeführt hat
@@ -534,6 +610,8 @@ class HostCore:
             self.gseq += 1
             out_msg = {"t": "op", "gseq": self.gseq, "from": sender, "kind": msg.get("kind"),
                        "data": msg.get("data"), "gt": msg.get("gt")}
+            if self.step_mode and self.step:
+                out_msg.update(self._step_schedule(p, msg))
             self.oplog.append((self.gseq, self.clock(), sender, out_msg, msg.get("inst"), msg.get("lseq")))
             return [(pid, out_msg) for pid in self._others(sender, active_only=True)]
 
@@ -541,6 +619,10 @@ class HostCore:
             if sender != HOST_PID:
                 return []
             return [(pid, msg) for pid in self._others(sender)]
+
+        if self.step_mode and t in ("speed_request", "turn_done", "step_check", "ack", "sync_check",
+                                    "step_hold", "step_release"):
+            return self._step_handle(p, msg, t)
 
         if t in ("ack", "speed_request"):
             if sender == HOST_PID or not p.active:
@@ -588,6 +670,9 @@ class HostCore:
         if t == "dettest_request":
             return self.request_dettest(msg) if sender == HOST_PID else []
 
+        if t == "step_mode":
+            return self.set_step_mode(msg.get("on")) if sender == HOST_PID else []
+
         if t == "dettest_result":
             return self._dettest_result(p, msg)
 
@@ -608,6 +693,16 @@ class HostCore:
             if self.dettest and self.dettest["phase"] == "hostload":
                 # Gastgeber hat den Test-Spielstand geladen: jetzt rechnen alle
                 return self._dettest_run()
+            if self.step_mode and self.started:
+                if self.step_phase == "hostload" and msg.get("token") == self.step_token:
+                    # Gastgeber hat dieselbe Karte geladen wie alle: Runden beginnen
+                    return self._step_begin(msg.get("saved"))
+                if self.step_phase == "run" and restarted:
+                    return self._step_sync("Gastgeber hat neu geladen")
+                if self.step_phase is None and not self._others(HOST_PID):
+                    return self._step_begin(None)
+                # Sonst läuft gerade ein Abgleich: offene Speicher-Anfragen erneut schicken
+                return [(HOST_PID, self._save_request(q)) for q in self.waiting_for_save()]
             # Offene Speicher-Anfragen erneut schicken (Gastgeber war evtl. im Menü)
             for q in self.waiting_for_save():
                 out.append((HOST_PID, self._save_request(q)))
@@ -619,6 +714,9 @@ class HostCore:
                     self.log("Gastgeber hat neu geladen – Mitspieler werden neu synchronisiert")
                     out += self.start_sync(pid)
             return out
+        if (p.active and self.step_mode and self.step_phase in ("sync", "hostload")
+                and msg.get("token") == p.sync_token and msg.get("active")):
+            return []      # hat die Karte dieses Abgleichs schon geladen
         if p.active:
             # Mitspieler hat neu geladen -> sein Stand ist veraltet
             self.log(f"{p.name} hat neu geladen – neue Synchronisation")
@@ -630,6 +728,9 @@ class HostCore:
     def _validate(self, p, msg):
         if not p.active:
             return "Spieler ist (noch) nicht synchron"
+        if self.step_mode and self.started and self.step_phase != "run" and p.pid != HOST_PID:
+            # Der Spielstand dieses Abgleichs ist schon verteilt: die Aktion käme nicht mehr hinein
+            return "Karten-Abgleich läuft – bitte warten, bis die Runden weitergehen"
         kind = msg.get("kind")
         if kind not in KNOWN_OPS:
             return f"unbekannte Operation {kind}"
@@ -644,6 +745,8 @@ class HostCore:
             return []
         self.log(f"Karten-Abgleich für alle ({reason})")
         out = self._info_all(f"Karten-Abgleich ({reason}) – die Karte des Gastgebers wird verteilt …")
+        if self.step_mode:
+            return out + self._step_sync(reason)
         for pid in targets:
             out += self.start_sync(pid)
         return out
@@ -654,11 +757,19 @@ class HostCore:
         return self._tick()
 
     def _tick(self):
+        if self.step_mode and self.started:
+            out = self._step_tick()
+            if self.step_phase != "run":
+                return out
+            return out + self._world_sync_tick()
         if self.dettest:
             d = self.dettest
             if self.clock() - d["at"] > DETTEST_TIMEOUTS.get(d["phase"], 600.0):
                 return self._dettest_finish(error=f"Zeitüberschreitung (Schritt '{d['phase']}')")
             return []
+        return self._world_sync_tick()
+
+    def _world_sync_tick(self):
         if not self.started or not self.world_sync_interval:
             return []
         if self.clock() - self.last_world_sync < self.world_sync_interval:
@@ -667,6 +778,300 @@ class HostCore:
                                        for p in self.players.values()):
             return []   # gerade läuft schon ein Abgleich
         return self.sync_all("regelmäßiger Welt-Abgleich")
+
+    # Schritt-Lockstep ------------------------------------------------------------
+    #
+    # Ablauf einer Epoche:
+    #  1. sync:     alle Mitspieler bekommen die Karte des Gastgebers (ein
+    #               gemeinsames Token). Wer sie lädt, hält sofort an.
+    #  2. hostload: der Gastgeber lädt denselben Spielstand – sein Zustand im
+    #               Speicher könnte sich vom gespeicherten unterscheiden.
+    #  3. run:      Aktionen, die nicht im Spielstand stecken, gehen an ALLE
+    #               (Grenze 0), dann gibt der Gastgeber Runden vor:
+    #               {"t": "turn", "e", "n", "steps"}. Jeder Rechner wendet an
+    #               jeder Grenze die fälligen Aktionen an, rechnet die
+    #               Schritte und meldet "turn_done". Höchstens STEP_WINDOW
+    #               Runden Vorsprung vor dem Langsamsten.
+    #  Aktionen: der Bauende hat sie an Grenze "bnd" (in seinem Spiel schon
+    #  passiert); alle anderen wenden sie an Grenze "at" an – der letzten
+    #  vergebenen Runde, also bevor sie die nächste rechnen. Ist at > bnd,
+    #  war die Aktion "verspätet": die Prüfungen dazwischen zählen nicht.
+    #  Prüfung: alle STEP_CHECK_EVERY Runden melden alle ihre Messwerte direkt
+    #  nach den Schritten (vor den Aktionen dieser Grenze); der Gastgeber
+    #  vergleicht exakt. Zweimal hintereinander verschieden -> neuer Abgleich.
+    def set_step_mode(self, on):
+        on = bool(on)
+        if on == self.step_mode:
+            return []
+        self.step_mode = on
+        out = []
+        if on:
+            self.log("Schritt-Lockstep eingeschaltet (experimentell)")
+            self.paused_for_sync = False
+            if self.started:
+                out += self._info_all("Schritt-Lockstep eingeschaltet – alle laden dieselbe Karte, "
+                                      "danach rechnen alle Rechner dieselben Simulationsschritte.")
+                out += self._step_sync("Schritt-Lockstep eingeschaltet")
+        else:
+            self.log("Schritt-Lockstep ausgeschaltet – Spiele laufen wieder selbst (Takt über die Spielzeit)")
+            self.step, self.step_phase, self.step_token, self.step_targets = None, None, None, []
+            if self.started:
+                out += self._info_all("Schritt-Lockstep ausgeschaltet – die Spiele laufen wieder selbst.")
+                # Wer gerade lud, bekommt die Karte auf dem normalen Weg
+                for p in self.players.values():
+                    if p.connected and p.sync_token and not p.active and p.pid != HOST_PID:
+                        out += self._start_sync_one(p.pid)
+        out += [(HOST_PID, {"t": "step_mode", "on": on, "speed": self.step_speed})]
+        out += [(pid, {"t": "step_mode", "on": on, "speed": self.step_speed}) for pid in self._others(HOST_PID)]
+        out += self._broadcast_players()
+        return out
+
+    def _step_sync(self, reason):
+        """Alle Mitspieler laden die Karte des Gastgebers, danach der Gastgeber selbst."""
+        targets = self._others(HOST_PID)
+        self.step = None
+        self.last_world_sync = self.clock()
+        if not targets:
+            self.step_phase = None
+            self.step_targets = []
+            return self._step_begin(None)
+        self.step_phase, self.step_phase_at = "sync", self.clock()
+        self.step_token = uuid.uuid4().hex[:16]
+        self.step_targets = targets
+        self.log(f"Schritt-Lockstep: Abgleich für alle ({reason}) – danach lädt auch der Gastgeber die Karte")
+        out = [(HOST_PID, {"t": "step_pause", "reason": reason})]
+        out += [(pid, {"t": "step_pause", "reason": reason}) for pid in targets]
+        for pid in targets:
+            out += self._start_sync_one(pid, token=self.step_token)
+        return out
+
+    def _step_after_sync(self):
+        """Haben alle Mitspieler die Karte dieses Abgleichs? Dann lädt der Gastgeber sie auch."""
+        if self.step_phase != "sync":
+            return []
+        targets = [pid for pid in self.step_targets
+                   if pid in self.players and self.players[pid].connected]
+        self.step_targets = targets
+        if any(not self.players[pid].active for pid in targets):
+            return []
+        if not targets:
+            return self._step_begin(None)
+        self.step_phase, self.step_phase_at = "hostload", self.clock()
+        self.log("Schritt-Lockstep: alle Mitspieler haben die Karte – Gastgeber lädt sie ebenfalls")
+        return [(HOST_PID, {"t": "step_load", "name": SAVE_NAME, "token": self.step_token})]
+
+    def _step_begin(self, saved):
+        """Alle Rechner stehen auf demselben Spielstand: neue Epoche, Runden beginnen bei 1."""
+        participants = [HOST_PID] + self._others(HOST_PID, active_only=True)
+        epoch = uuid.uuid4().hex[:8]
+        self.step = {"epoch": epoch, "turn": 0, "at": self.clock(), "done": {pid: 0 for pid in participants},
+                     "checks": {}, "late": [], "mismatch": {}, "host_gt": [], "waiting": None,
+                     "holds": {}, "period": STEP_INTERVAL, "issued_at": None}
+        self.step_phase, self.step_phase_at = "run", self.clock()
+        self.step_stats["epochs"] += 1
+        for pid in participants:
+            self.players[pid].base_gseq = self.gseq
+        out = []
+        # Was nicht im Spielstand steckt, wenden ALLE an der Grenze 0 an – auch der
+        # Absender, denn auch er hat den Spielstand neu geladen.
+        backlog = []
+        if isinstance(saved, dict) and saved.get("inst"):
+            for gseq, _ts, sender, msg, inst, lseq in self.oplog:
+                if not self._in_save(saved, sender, inst, lseq, gseq):
+                    backlog.append(dict(msg, at=0, e=epoch, all=True))
+        if backlog:
+            self.log(f"Schritt-Lockstep: {len(backlog)} Aktion(en) aus der Zeit des Abgleichs werden nachgeholt")
+        start = {"t": "step_start", "e": epoch, "speed": self.step_speed, "steps": self._step_steps(),
+                 "checkEvery": STEP_CHECK_EVERY}
+        for pid in participants:
+            out += [(pid, m) for m in backlog]
+            out.append((pid, start))
+        self.log(f"Schritt-Lockstep läuft (Epoche {epoch}, {len(participants)} Rechner)")
+        out += self._broadcast_players()
+        return out
+
+    def _step_participants(self):
+        return [pid for pid in (self.step or {}).get("done", {})
+                if pid in self.players and self.players[pid].connected]
+
+    def _step_steps(self):
+        """Schritte je Runde, so dass die Spielzeit im gewählten Tempo mit der
+        Echtzeit läuft. Grundlage ist der tatsächliche Abstand der Runden (der
+        Takt wartet auf den Langsamsten)."""
+        ms = self.step_ms or STEP_DEFAULT_MS
+        period = max(STEP_INTERVAL, (self.step or {}).get("period") or STEP_INTERVAL)
+        return max(1, min(STEP_MAX_STEPS, int(round(max(1, self.step_speed) * period * 1000.0 / ms))))
+
+    def _step_tick(self):
+        now = self.clock()
+        if self.step_phase == "hostload" and now - self.step_phase_at > STEP_LOAD_RESEND:
+            self.step_phase_at = now
+            self.log("Schritt-Lockstep: Gastgeber hat die Karte noch nicht geladen – Auftrag erneut")
+            return [(HOST_PID, {"t": "step_load", "name": SAVE_NAME, "token": self.step_token})]
+        st = self.step
+        if self.step_phase != "run" or not st or self.step_speed <= 0:
+            return []
+        parts = self._step_participants()
+        if not parts:
+            return []
+        # Baut gerade jemand? Dann erst seine Aktion abwarten (sie gilt an seiner Grenze)
+        for pid, (_bnd, since) in list(st["holds"].items()):
+            if now - since > STEP_HOLD_MAX or pid not in parts:
+                del st["holds"][pid]
+        if st["holds"]:
+            st["waiting"] = ", ".join(self.players[pid].name for pid in st["holds"]) + " (baut)"
+            return []
+        slowest = min(parts, key=lambda pid: st["done"].get(pid, 0))
+        if st["turn"] - st["done"].get(slowest, 0) >= STEP_WINDOW:
+            st["waiting"] = self.players[slowest].name
+            return []
+        st["waiting"] = None
+        if now - st["at"] < STEP_INTERVAL:
+            return []
+        if st["issued_at"] is not None:
+            # tatsächlicher Rundenabstand (gleitend), für die Schritte je Runde
+            gap = min(2.0, now - st["issued_at"])
+            st["period"] = 0.8 * st["period"] + 0.2 * gap
+        st["issued_at"] = now
+        # gleichmäßiger Takt, aber kein Nachholen nach einer Wartezeit
+        st["at"] = max(st["at"] + STEP_INTERVAL, now - STEP_INTERVAL)
+        st["turn"] += 1
+        self.step_stats["turns"] += 1
+        msg = {"t": "turn", "e": st["epoch"], "n": st["turn"], "steps": self._step_steps(),
+               "speed": self.step_speed}
+        return [(pid, msg) for pid in parts]
+
+    def _step_schedule(self, p, msg):
+        """Grenze, an der alle anderen diese Aktion anwenden."""
+        st = self.step
+        at = st["turn"]
+        bnd = msg.get("bnd") if msg.get("e") == st["epoch"] else None
+        hold = st["holds"].get(p.pid)
+        if hold and isinstance(bnd, int) and bnd >= hold[0]:
+            del st["holds"][p.pid]
+        if isinstance(bnd, int) and bnd < at:
+            self.log(f"Schritt-Lockstep: Aktion von {p.name} kam {at - bnd} Runde(n) zu spät "
+                     f"(gebaut an Grenze {bnd}, bei den anderen an {at})")
+            st["late"].append((bnd, at))
+            st["late"] = st["late"][-200:]
+            self.step_stats["late"] += 1
+        return {"at": at, "e": st["epoch"]}
+
+    def _step_handle(self, p, msg, t):
+        st = self.step
+        if t == "speed_request":
+            if not p.active:
+                return []
+            try:
+                speed = int(msg.get("speed"))
+            except (TypeError, ValueError):
+                return []
+            speed = max(min(STEP_SPEEDS), min(max(STEP_SPEEDS), speed))
+            if speed == self.step_speed:
+                return []
+            self.step_speed = speed
+            self.log(f"{p.name} setzt das Tempo auf {'Pause' if speed == 0 else f'{speed}x'}")
+            note = {"t": "step_speed", "speed": speed, "by": p.name}
+            return [(pid, note) for pid in self._step_participants() or [HOST_PID]]
+        if not st or msg.get("e") != st["epoch"] or p.pid not in st["done"]:
+            return []
+        if t == "step_hold":
+            if isinstance(msg.get("bnd"), int):
+                st["holds"][p.pid] = (msg["bnd"], self.clock())
+            return []
+        if t == "step_release":
+            st["holds"].pop(p.pid, None)
+            return []
+        if t == "turn_done":
+            n = msg.get("n")
+            if not isinstance(n, int):
+                return []
+            if msg.get("err"):
+                self.log(f"Schritt-Lockstep: {p.name} konnte Runde {n} nicht rechnen ({msg.get('err')})")
+                return self._step_sync(f"Runde {n} bei {p.name} fehlgeschlagen")
+            st["done"][p.pid] = max(st["done"].get(p.pid, 0), n)
+            if p.pid == HOST_PID:
+                self._step_measure(n, msg)
+            return []
+        if t == "step_check":
+            return self._step_check(p, msg)
+        return []
+
+    def _step_measure(self, n, msg):
+        """Spielzeit je Schritt aus den Meldungen des Gastgebers."""
+        gt, steps = msg.get("gt"), msg.get("total")
+        if not isinstance(gt, (int, float)) or not isinstance(steps, int):
+            return
+        hist = self.step["host_gt"]
+        hist.append((steps, float(gt)))
+        del hist[:-50]
+        if len(hist) < STEP_MIN_MEASURE:
+            return
+        (s0, g0), (s1, g1) = hist[0], hist[-1]
+        if s1 > s0 and g1 > g0:
+            ms = (g1 - g0) * 1000.0 / (s1 - s0)
+            if self.step_ms is None or abs(ms - self.step_ms) > 0.05 * self.step_ms:
+                self.log(f"Schritt-Lockstep: ein Simulationsschritt = {ms:.0f} ms Spielzeit "
+                         f"-> {max(1, int(round(STEP_INTERVAL * 1000.0 / ms)))} Schritte je Runde bei 1x")
+            self.step_ms = ms
+
+    def _step_check(self, p, msg):
+        st = self.step
+        n = msg.get("n")
+        if not isinstance(n, int):
+            return []
+        entry = st["checks"].setdefault(n, {})
+        entry[p.pid] = msg
+        for old in [k for k in st["checks"] if k < n - 10 * STEP_CHECK_EVERY]:
+            del st["checks"][old]
+        parts = self._step_participants()
+        if any(pid not in entry for pid in parts):
+            return []
+        del st["checks"][n]
+        if any(bnd < n <= at for bnd, at in st["late"]):
+            return []          # eine verspätete Aktion steckt nur beim Absender schon drin
+        host = entry.get(HOST_PID)
+        if host is None:
+            return []
+        self.step_stats["checks"] += 1
+        out, bad = [], []
+        for pid in parts:
+            if pid == HOST_PID:
+                continue
+            q = self.players[pid]
+            hard, soft = compare_step(host, entry[pid])
+            if soft and self.step_stats.get("softDiff") != soft:
+                self.log(f"Schritt-Lockstep: bei {q.name} weicht ab (ohne Neuabgleich): {', '.join(soft)}")
+            self.step_stats["softDiff"] = soft or None
+            if not hard:
+                st["mismatch"][pid] = 0
+                out.append((pid, {"t": "sync_status", "ok": True, "turn": n, "exact": True}))
+                continue
+            st["mismatch"][pid] = st["mismatch"].get(pid, 0) + 1
+            reason = ", ".join(hard)
+            self.log(f"Schritt-Lockstep: Runde {n} bei {q.name} anders als beim Gastgeber: {reason}")
+            out.append((pid, {"t": "sync_status", "ok": False, "turn": n, "reason": reason}))
+            if st["mismatch"][pid] >= MISMATCH_LIMIT:
+                bad.append((q, reason))
+        all_same = all(m.get("ok") for _pid, m in out)
+        self.step_stats["lastCheck"] = {"turn": n, "ok": all_same}
+        if all_same:
+            self.step_stats["checksOk"] += 1
+        if bad:
+            self.desyncs += 1
+            q, reason = bad[0]
+            self.log(f"Desync bei {q.name}: {reason} – alle laden die Karte neu")
+            out += [(pid, {"t": "sync_status", "ok": False, "desync": True, "reason": reason})
+                    for pid, _r in [(x.pid, r) for x, r in bad]]
+            out += self._info_all(f"Desync bei {q.name} ({reason}) – Karte wird neu verteilt.")
+            out += self._step_sync(f"Desync bei {q.name}")
+        return out
+
+    def step_state(self):
+        st = self.step or {}
+        return {"on": self.step_mode, "phase": self.step_phase, "turn": st.get("turn"),
+                "speed": self.step_speed, "steps": self._step_steps(), "msPerStep": self.step_ms,
+                "waiting": st.get("waiting"), "interval": STEP_INTERVAL, "stats": dict(self.step_stats)}
 
     # Determinismus-Test --------------------------------------------------------
     #
@@ -688,6 +1093,8 @@ class HostCore:
             return refuse("erst nach dem Spielstart")
         if self.dettest:
             return refuse("es läuft bereits ein Test")
+        if self.step_mode:
+            return refuse("im Schritt-Lockstep wird ohnehin laufend exakt verglichen")
         if self.paused_for_sync or any(q.connected and q.sync_token and not q.active
                                        for q in self.players.values()):
             return refuse("gerade läuft ein Karten-Abgleich – bitte gleich noch einmal")

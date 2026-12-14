@@ -8,6 +8,9 @@
 --   * Lockstep-Takt: niemand läuft dem anderen davon.
 --   * Regelmäßige Prüfsummen erkennen Abweichungen (Desync) -> automatische
 --     Neusynchronisation.
+--   * Schritt-Lockstep (umschaltbar, experimentell): das Spiel steht still,
+--     der Gastgeber gibt Runden vor, jede Runde rechnet hier eine feste Anzahl
+--     Simulationsschritte (stepTick). Aktionen wirken an Rundengrenzen.
 
 local json = require "/lanmp/json.lua"
 local util = require "/lanmp/util.lua"
@@ -20,7 +23,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.7"
+Session.VERSION = "0.5.8"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -31,6 +34,9 @@ local TERRAIN_SYNC_DELAY = 10     -- s nach der letzten Geländeformung bis zum 
 local DETTEST_SETTLE = 0.5        -- s nach den Simulationsschritten, bis gemessen wird
 local DETTEST_STEP_TIMEOUT = 300  -- s für einen Debug-Befehl "Simulationsschritte"
 local DETTEST_WAIT_TIMEOUT = 1800 -- s ohne Startsignal: Test vergessen, normal weiterspielen
+local STEP_TIMEOUT = 60           -- s für die Schritte einer Runde
+local STEP_SPEED_REPEAT = 1.0     -- s: Tempo-Wunsch höchstens so oft wiederholen
+local STEP_EXCHANGE = 0.05        -- s: Austausch im Schritt-Lockstep (sonst 0,25 / 0,1)
 
 -- opts: api (Adapter), backend (Userdata-Zugriff für den Austausch, siehe
 --       exchange.lua), store (persistente Tabelle aus dem Spielstand), config
@@ -81,6 +87,12 @@ function Session.new(opts)
     self.dettest = { id = self.store.dettest.id, plan = self.store.dettest.plan, phase = "wait" }
     self.api.setGameSpeed(0)
   end
+  -- Schritt-Lockstep: Spielstand aus einem Abgleich -> sofort anhalten, die
+  -- Runden kommen vom Gastgeber
+  self.step = nil                 -- laufende Epoche (siehe onStepStart)
+  self.stepOn = false             -- war der Schritt-Lockstep beim letzten tick an?
+  self.stepSpeed = 1
+  if self.store.stepMode then self.api.setGameSpeed(0) end
   return self
 end
 
@@ -128,8 +140,9 @@ end
 
 function Session:sendOp(kind, data)
   self.lseq = self.lseq + 1
+  local s = self.step
   self.ex:send({ t = "op", lseq = self.lseq, inst = self.instance, kind = kind, data = data,
-    gt = self.api.getGameTime() })
+    gt = self.api.getGameTime(), bnd = s and s.done or nil, e = s and s.epoch or nil })
   self.store.sync.inst, self.store.sync.lseq = self.instance, self.lseq
   self.persistDirty = true
   self.stats.sent = self.stats.sent + 1
@@ -207,6 +220,35 @@ function Session:handle(msg, now)
   elseif t == "info" then
     self.notice = msg.text
     self:log(tostring(msg.text))
+  elseif t == "turn" then
+    local s = self.step
+    if s and msg.e == s.epoch and type(msg.n) == "number" and msg.n > s.done then
+      s.turns[msg.n] = tonumber(msg.steps) or 1
+      s.issued = math.max(s.issued, msg.n)
+      if msg.speed ~= nil then self.stepSpeed = msg.speed end
+    end
+  elseif t == "step_start" then
+    self:onStepStart(msg, now)
+  elseif t == "step_pause" then
+    if self.step then self:log("Schritt-Lockstep: Abgleich (" .. tostring(msg.reason) .. ") – Runden ruhen") end
+    self.step = nil
+    self.notice = "Karten-Abgleich (" .. tostring(msg.reason) .. ") – bitte nicht bauen, gleich geht es weiter."
+  elseif t == "step_load" then
+    if self:isHost() then
+      self.notice = "Schritt-Lockstep: lade dieselbe Karte wie die Mitspieler ('" .. tostring(msg.name) .. "') …"
+      self:log(self.notice)
+      if not self.api.loadGame(msg.name) then
+        self.notice = "Bitte jetzt '" .. tostring(msg.name) .. "' laden (Hauptmenü > Spiel laden) – alle warten darauf."
+        self:log(self.notice)
+      end
+    end
+  elseif t == "step_speed" then
+    self.stepSpeed = msg.speed
+    self:log(string.format("%s setzt das Tempo auf %s", tostring(msg.by),
+      msg.speed == 0 and "Pause" or (tostring(msg.speed) .. "x")))
+  elseif t == "step_mode" then
+    self.notice = msg.on and "Schritt-Lockstep eingeschaltet." or "Schritt-Lockstep ausgeschaltet."
+    if msg.speed ~= nil then self.stepSpeed = msg.speed end
   elseif t == "dettest_load" then
     self:onDettestLoad(msg)
   elseif t == "dettest_run" then
@@ -225,6 +267,7 @@ function Session:onSaveRequest(msg)
     self.dettest = { id = msg.dettest.id, plan = msg.dettest.plan, phase = "wait" }
     self.notice = "Determinismus-Test: Karte wird verteilt …"
   end
+  self.store.stepMode = msg.stepMode and true or nil
   -- Ablauf: kurz warten (laufende Bauaktion abschließen), dann alle noch nicht
   -- gesendeten lokalen Änderungen erfassen und den Mod-Zustand sichern, dann
   -- – sobald der Engine-Zustand ihn übernommen hat – speichern.
@@ -275,6 +318,11 @@ function Session:processApplyQueue(now)
   -- Anwenden wird der Bereich still eingelesen und würde sie sonst schlucken.
   if msg.kind == "build" and #self.dirtyAreas > 0 then return end
   table.remove(self.applyQueue, 1)
+  self:applyNow(msg, now)
+end
+
+-- Eine Fremd-Operation sofort anwenden (Rückmeldung über finishApply)
+function Session:applyNow(msg, now)
   local cur = { msg = msg, startedAt = now }
   self.current = cur
   local done = function(ok, err)
@@ -292,7 +340,7 @@ function Session:processApplyQueue(now)
       self.fleet:apply(msg.data, done)
     end
   end)
-  if not ok then self:finishApply(false, tostring(err)) end
+  if not ok and self.current == cur then self:finishApply(false, tostring(err)) end
 end
 
 function Session:finishApply(ok, err)
@@ -334,6 +382,13 @@ function Session:onGuiEvent(id, name, param, now)
     end
     if area then
       self.dirtyAreas[#self.dirtyAreas + 1] = { area = area, at = now }
+      -- Schritt-Lockstep: der Gastgeber soll keine neue Runde vergeben, bevor
+      -- diese Aktion bei ihm ist – dann wenden alle sie an derselben Grenze an
+      local s = self.step
+      if s and self.stepOn then
+        self.ex:send({ t = "step_hold", e = s.epoch, bnd = s.done })
+        self.stepHold = true
+      end
     end
     -- Gelände lässt sich nur über den Karten-Abgleich übertragen (die
     -- TF3-Referenz hat keinen Befehl, der einzelne Geländehöhen setzt).
@@ -382,7 +437,7 @@ function Session:captureLocal(now, force)
   self.dirtyAreas = keep
 
   -- 2) Fahrzeuge/Linien (1x pro Sekunde, nicht während Fremd-Operationen)
-  if (force or not self:busy()) and (force or self:every("fleet", 1.0, now)) then
+  if (force or not self:busy()) and (force or self:every("fleet", self.stepOn and 0.25 or 1.0, now)) then
     for _, op in ipairs(self.fleet:scan()) do self:sendOp("fleet", op) end
   end
 
@@ -533,9 +588,13 @@ function Session:tick(now, wallClock)
   end
 
   if self.started then
+    local stepOn = self:stepMode()
+    if stepOn ~= self.stepOn then self:onStepModeChange(stepOn, now) end
     if self.dettest then
       -- Determinismus-Test: kein normaler Betrieb, das Spiel steht still
       self:dettestTick(now)
+    elseif stepOn then
+      self:stepTick(now)
     else
       if self:isActive() then self:processApplyQueue(now) end
       self:captureLocal(now)
@@ -555,7 +614,7 @@ function Session:tick(now, wallClock)
       if p and p.cam then self.api.setCamera(p.cam) end
     end
 
-    if not self.dettest then self:checkTerrainSync(now) end
+    if not self.dettest and not (self.stepOn and not self.step) then self:checkTerrainSync(now) end
 
     if self:every("persist", 10.0, now) or (self.persistDirty and self:every("persistDirty", 0.5, now)) then
       self.persistDirty = false
@@ -742,6 +801,183 @@ function Session:dettestTick(now)
   end
 end
 
+-- Schritt-Lockstep (experimentell) ------------------------------------------------
+--
+-- Der Determinismus-Test hat gezeigt: aus demselben Spielstand rechnen alle
+-- Rechner mit derselben Anzahl Simulationsschritten exakt dasselbe. Darauf
+-- baut dieser Modus: das Spiel steht still (Tempo 0), der Gastgeber
+-- (bridge/tpf3mp/core.py) gibt Runden vor ("turn": rechne k Schritte), und
+-- jede Runde rechnet hier der Befehl api.cmd.debug.makeGamePerformSimulationStepsCmd.
+-- An jeder Rundengrenze werden erst die eigenen Änderungen erfasst (mit der
+-- Grenze "bnd"), dann die fälligen Fremd-Aktionen (Grenze "at") angewendet,
+-- dann die nächste Runde gerechnet. Alle checkEvery Runden gehen exakte
+-- Messwerte an den Gastgeber.
+
+function Session:stepMode()
+  local st = self.ex.status
+  return st ~= nil and st.stepMode == true and st.lobbyStarted ~= false
+end
+
+function Session:onStepModeChange(on, now)
+  self.stepOn = on
+  -- Runden brauchen kurze Wege: Status und Ausgang öfter lesen/schreiben
+  self.ex.statusInterval = on and STEP_EXCHANGE or 0.25
+  self.ex.flushInterval = on and STEP_EXCHANGE or 0.1
+  if on then
+    self.api.setGameSpeed(0)
+    self:log("Schritt-Lockstep an: das Spiel steht still und rechnet nur die Runden des Gastgebers")
+    return
+  end
+  self.step = nil
+  if self.store.stepMode then self.store.stepMode = nil; self.persistDirty = true end
+  -- Die Spiele laufen wieder selbst (Takt über die Spielzeit)
+  self.pacer.userSpeed, self.pacer.lastSet = nil, nil
+  self.timesync.lastSet = nil
+  if self:isHost() then
+    local speed = tonumber(self.stepSpeed) or 1
+    self.pacer:setUserSpeed(speed)
+    self.api.setGameSpeed(speed)
+  end
+  self:log("Schritt-Lockstep aus: die Spiele laufen wieder selbst")
+end
+
+function Session:onStepStart(msg, now)
+  self.step = { epoch = msg.e, done = 0, issued = 0, turns = {}, total = 0, stepping = false,
+    measure = true, gt = nil, oob = 0, checkEvery = math.max(1, tonumber(msg.checkEvery) or 25),
+    stepsPerTurn = tonumber(msg.steps) }
+  if msg.speed ~= nil then self.stepSpeed = msg.speed end
+  -- Fremd-Aktionen einer früheren Epoche stecken im geladenen Spielstand oder
+  -- kommen als Rückstand dieser Epoche neu
+  local keep = {}
+  for _, m in ipairs(self.applyQueue) do
+    if m.e == msg.e then keep[#keep + 1] = m end
+  end
+  if #keep < #self.applyQueue then
+    self:log(string.format("Schritt-Lockstep: %d Aktion(en) aus der Zeit vor dem Abgleich verworfen",
+      #self.applyQueue - #keep))
+  end
+  self.applyQueue = keep
+  self.api.setGameSpeed(0)
+  self.notice = "Schritt-Lockstep läuft – alle Rechner rechnen dieselben Simulationsschritte."
+  self:log("Schritt-Lockstep: Runden beginnen (Epoche " .. tostring(msg.e) .. ")")
+end
+
+-- Tempo im Schritt-Lockstep: nur der Gastgeber setzt es (für alle)
+function Session:requestSpeed(speed, now)
+  speed = tonumber(speed)
+  if not speed then return end
+  now = now or self.api.clock()
+  if self.lastSpeedReq == speed and now - (self.lastSpeedReqAt or -math.huge) < STEP_SPEED_REPEAT then return end
+  self.lastSpeedReq, self.lastSpeedReqAt = speed, now
+  self.ex:send({ t = "speed_request", speed = speed })
+  self:log("Tempo-Wunsch an den Gastgeber: " .. (speed == 0 and "Pause" or (speed .. "x")))
+end
+
+-- Sind alle eigenen Bauaktionen alt genug, um sie einzulesen?
+function Session:dirtyReady(now)
+  for _, d in ipairs(self.dirtyAreas) do
+    if now - d.at < BUILD_EVENT_DELAY then return false end
+  end
+  return true
+end
+
+function Session:sendStepCheck(s)
+  local ok, fp = pcall(self.api.simFingerprint, { noIds = true })
+  if not ok then fp = { err = "?: " .. tostring(fp) } end
+  self.ex:send({ t = "step_check", e = s.epoch, n = s.done, fp = fp,
+    infra = self.infra:fingerprint(), fleet = self.fleet:fingerprint() })
+end
+
+-- Eigene Änderungen an dieser Grenze erfassen; ein "step_hold" danach freigeben
+function Session:stepCapture(now, force)
+  self:captureLocal(now, force)
+  if self.stepHold and #self.dirtyAreas == 0 then
+    local s = self.step
+    self.stepHold = nil
+    if s then self.ex:send({ t = "step_release", e = s.epoch }) end
+  end
+end
+
+function Session:stepTick(now)
+  -- Das Spiel steht still. Eine Tempo-Taste des Spiels wird zum Wunsch an
+  -- den Gastgeber, das Spiel wird sofort wieder angehalten.
+  local speed = self.api.getGameSpeed()
+  if speed ~= 0 then
+    self.api.setGameSpeed(0)
+    self:requestSpeed(speed, now)
+  end
+  local s = self.step
+  if not s then
+    -- Abgleich läuft oder die Runden haben noch nicht begonnen
+    self:captureLocal(now)
+    return
+  end
+  if s.stepping then
+    if now - s.stepAt > STEP_TIMEOUT then
+      s.stepping = false
+      self:log("Schritt-Lockstep: keine Rückmeldung vom Befehl 'Simulationsschritte'")
+      self.ex:send({ t = "turn_done", e = s.epoch, n = s.done + 1, err = "Zeitüberschreitung" })
+      self.step = nil
+    end
+    return
+  end
+  -- Messen direkt nach den Schritten, vor den Aktionen dieser Grenze
+  local gt = self.api.getGameTime()
+  if s.measure then
+    s.measure, s.gt = false, gt
+    self.ex:send({ t = "turn_done", e = s.epoch, n = s.done, gt = gt, total = s.total })
+    if s.done % s.checkEvery == 0 then self:sendStepCheck(s) end
+  elseif s.gt and math.abs(gt - s.gt) > 1e-6 then
+    -- Zwischen den Runden darf die Spielzeit nicht weiterlaufen
+    s.oob, s.gt = s.oob + 1, gt
+    self.stats.oob = (self.stats.oob or 0) + 1
+    self:log("Schritt-Lockstep: die Spielzeit lief außerhalb der Runden weiter (Tempo-Taste?) – "
+      .. "die nächste Prüfung zeigt, ob das Spiel abweicht")
+  end
+  if self.current then
+    if now - self.current.startedAt > APPLY_TIMEOUT then self:finishApply(false, "Zeitüberschreitung") end
+    return
+  end
+  -- Fällige Fremd-Aktionen dieser Grenze (in der Reihenfolge des Gastgebers)
+  local msg = self.applyQueue[1]
+  if msg and (tonumber(msg.at) or 0) <= s.done then
+    if msg.kind == "build" and #self.dirtyAreas > 0 then
+      -- eigene Bauaktionen zuerst senden (danach wird der Bereich still eingelesen)
+      if not self:dirtyReady(now) then return end
+      self:stepCapture(now, true)
+    end
+    table.remove(self.applyQueue, 1)
+    if (tonumber(msg.at) or 0) < s.done then self.stats.lateApply = (self.stats.lateApply or 0) + 1 end
+    self:applyNow(msg, now)
+    return
+  end
+  local steps = s.turns[s.done + 1]
+  if not steps then
+    -- Warten auf die nächste Runde: eigene Änderungen gleich erfassen, damit
+    -- sie den Gastgeber erreichen, bevor er die nächste Runde vergibt – dann
+    -- wenden alle sie an derselben Grenze an
+    self:stepCapture(now)
+    return
+  end
+  -- Eigene Änderungen gehören zu dieser Grenze: erst erfassen, dann rechnen
+  if not self:dirtyReady(now) then return end
+  self:stepCapture(now, true)
+  local n = s.done + 1
+  s.turns[n] = nil
+  s.stepping, s.stepAt, s.stepsPerTurn = true, now, steps
+  self.api.performSimulationSteps(steps, function(ok, err)
+    if self.step ~= s or not s.stepping then return end
+    s.stepping = false
+    if not ok then
+      self:log("Schritt-Lockstep: Runde " .. n .. " nicht gerechnet: " .. tostring(err))
+      self.ex:send({ t = "turn_done", e = s.epoch, n = n, err = tostring(err or "Befehl fehlgeschlagen") })
+      self.step = nil
+      return
+    end
+    s.done, s.total, s.measure = n, s.total + steps, true
+  end)
+end
+
 -- Daten für die Oberfläche ----------------------------------------------------
 
 function Session:viewModel(now)
@@ -762,11 +998,23 @@ function Session:viewModel(now)
       following = self.followPid == p.id,
     }
   end
-  local sync
-  if self:isHost() then
+  local sync, speed
+  local s = self.step
+  if self.stepOn then
+    if s then
+      local behind = s.issued - s.done
+      sync = string.format("Schritt-Lockstep · Runde %d · %s Schritte/Runde%s", s.done, tostring(s.stepsPerTurn or "?"),
+        behind > 1 and (" · " .. behind .. " Runden im Rückstand") or "")
+    else
+      sync = "Schritt-Lockstep · Abgleich läuft"
+    end
+    speed = self.stepSpeed
+  elseif self:isHost() then
     sync = self.pacer.waitingFor and ("warte auf " .. self.pacer.waitingFor) or "Taktgeber (Lockstep)"
+    speed = self.pacer.userSpeed
   else
     sync = self.timesync.state
+    speed = self.timesync.hostSpeed
   end
   return {
     bridge = self.ex.status ~= nil,
@@ -776,7 +1024,7 @@ function Session:viewModel(now)
     role = st.role, me = me, active = self:isActive(), started = self.started,
     company = st.company, money = self.api.getMoney(), vehicles = self.fleet:count(),
     connected = st.connected, host = st.hostAddress, players = players,
-    sync = sync, speed = self:isHost() and self.pacer.userSpeed or self.timesync.hostSpeed,
+    sync = sync, speed = speed, stepMode = self.stepOn, turn = s and s.done or nil,
     queue = #self.applyQueue, stats = self.stats, notice = self.notice,
     chat = self.chat, log = self.logLines,
     syncInfo = self.syncInfo, lobbyStarted = st.lobbyStarted ~= false,

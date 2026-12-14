@@ -18,3 +18,8 @@ name =
 
 # Nur beim Beitreten: IP des Gastgebers (sonst Auswahl in der Lobby)
 host =
+
+# Nur beim Gastgeber: Schritt-Lockstep (experimentell) gleich einschalten.
+# "ja" = alle Spiele rechnen dieselben Simulationsschritte im Takt des
+# Gastgebers. Laesst sich auch in der Lobby im Browser umschalten.
+lockstep =

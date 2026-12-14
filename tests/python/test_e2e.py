@@ -88,6 +88,44 @@ class EndToEndTest(unittest.TestCase):
         self.assertTrue(c["active"], dump())
         self.assertIn("TRACK:1000,0-1000,800", c["summary"]["edges"], dump())
 
+    def test_step_lockstep(self):
+        """Schritt-Lockstep: beide laden dieselbe Karte (auch der Gastgeber), dann
+        rechnen beide im Takt des Gastgebers dieselben Simulationsschritte. Bauen
+        geht weiter, die Tempo-Taste wird zum Wunsch an den Gastgeber, die
+        exakten Prüfungen sind alle gleich."""
+        h, c, lobby, dump = self.run_session("steps", 30)
+        step = lobby["host_core"]["step"]
+        self.assertTrue(h["stepOn"] and c["stepOn"], dump())
+        self.assertEqual(step["phase"], "run", dump())
+        self.assertGreater(min(h["maxTurn"], c["maxTurn"]), 30, dump())
+        # beide haben genau einmal geladen: Mitspieler die Karte, Gastgeber dieselbe Karte
+        self.assertEqual((h["reloads"], c["reloads"]), (1, 1), dump())
+        # Bauen kommt an
+        self.assertIn("TRACK:1000,0-1000,800", c["summary"]["edges"], dump())
+        self.assertIn("station/rail/station.con@1000,800", h["summary"]["cons"], dump())
+        self.assertEqual(h["summary"]["edges"], c["summary"]["edges"], dump())
+        self.assertEqual(h["summary"]["cons"], c["summary"]["cons"], dump())
+        # exakte Prüfungen: alle gleich, kein Desync
+        self.assertGreaterEqual(step["stats"]["checks"], 2, dump())
+        self.assertEqual(step["stats"]["checksOk"], step["stats"]["checks"], dump())
+        self.assertEqual(lobby["host_core"]["desyncs"], 0, dump())
+        # Tempo-Taste des Mitspielers -> Tempo 2 für alle, die Spiele stehen trotzdem still
+        self.assertEqual(step["speed"], 2, dump())
+        self.assertEqual((h["stepSpeed"], c["stepSpeed"]), (2, 2), dump())
+        self.assertEqual((h["speed"], c["speed"]), (0, 0), dump())
+        self.assertFalse(h.get("ranFree") or c.get("ranFree"), dump())
+        self.assertIsNotNone(step["msPerStep"], dump())
+        self.assertAlmostEqual(step["msPerStep"], 200.0, delta=1.0)
+
+    def test_step_lockstep_detects_divergence(self):
+        """Schritt-Lockstep, aber die Simulation des Mitspielers würfelt: die
+        exakte Prüfung erkennt das, alle laden die Karte neu (auch der Gastgeber)."""
+        h, c, lobby, dump = self.run_session("steps_noise", 30)
+        self.assertGreaterEqual(lobby["host_core"]["desyncs"], 1, dump())
+        self.assertTrue(any("Desync bei Ben" in e for e in lobby["host_core"]["events"]), dump())
+        self.assertGreaterEqual(h["reloads"], 2, dump())
+        self.assertGreaterEqual(c["reloads"], 2, dump())
+
     def run_session(self, mode, duration):
         tmp = tempfile.mkdtemp(prefix="lanmp_e2e_")
         dirs = {k: os.path.join(tmp, k) for k in ("host_ex", "host_save", "client_ex", "client_save")}
@@ -99,7 +137,8 @@ class EndToEndTest(unittest.TestCase):
 
         async def scenario():
             host = HostRuntime("Anna", dirs["host_ex"], dirs["host_save"], port=port, bind="127.0.0.1",
-                               discovery_port=False, quiet=True, lobby=True, web_port=hweb)
+                               discovery_port=False, quiet=True, lobby=True, web_port=hweb,
+                               step_mode=mode.startswith("steps"))
             await host.start()
             client = ClientRuntime("Ben", dirs["client_ex"], dirs["client_save"], port=port, quiet=True,
                                    discovery_port=free_port(), web_port=cweb, auto_connect=False)
@@ -132,7 +171,8 @@ class EndToEndTest(unittest.TestCase):
             await asyncio.sleep(3)
             lobby["started"] = await asyncio.to_thread(http, host.web.port, "start", {})
             results = [await p.communicate() for p in procs]
-            lobby["host_core"] = {"desyncs": host.core.desyncs, "events": list(host.core.events)}
+            lobby["host_core"] = {"desyncs": host.core.desyncs, "events": list(host.core.events),
+                                  "step": host.core.step_state()}
             lobby["client_state"] = client.web_state()
             client.stop_requested = True
             client_task.cancel()

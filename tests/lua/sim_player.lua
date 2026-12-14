@@ -12,6 +12,12 @@
 -- Der Austauschordner entspricht "<Userdata>/lanmp"; userdata_fs.lua ersetzt
 -- app.saveUserdata/loadUserdata/removeUserdata.
 --
+-- Szenario "steps": Schritt-Lockstep (die Bridge des Gastgebers läuft mit
+-- step_mode). Beide bauen, der Mitspieler drückt die Tempo-Taste des Spiels
+-- (wird zum Wunsch an den Gastgeber), am Ende rechnen beide exakt gleich.
+-- "steps_noise": die Simulation des Mitspielers würfelt – die exakte
+-- Prüfung muss das erkennen und alle laden die Karte neu.
+--
 -- Szenario "dettest": nach dem Start fordert der Gastgeber den
 -- Determinismus-Test an; danach wird normal weitergebaut. "dettest_noise":
 -- ebenso, aber die Simulation des Mitspielers würfelt anders (nicht
@@ -27,7 +33,7 @@ local UD = require "userdata_fs"
 
 local role, exDir, saveDir, outFile, duration = arg[1], arg[2], arg[3], arg[4], tonumber(arg[5] or "25")
 local scenario = arg[6] or "full"
-local noise = scenario == "dettest_noise" and role == "client"
+local noise = (scenario == "dettest_noise" or scenario == "steps_noise") and role == "client"
 local DT = 0.05
 
 local world, session
@@ -81,6 +87,9 @@ end
 while world.clockValue < duration do
   world:step(DT)
   local t = world.clockValue
+  -- Tempo-Taste des Spiels im Schritt-Lockstep: im selben Bild bemerkt die
+  -- Mod das und hält wieder an (bester Fall; siehe README "OFFEN")
+  if done.speedPress == true then world.speed = 2; done.speedPress = "gedrückt" end
   local ok, err = pcall(session.tick, session, t, os.time())
   if not ok then io.stderr:write("tick-Fehler: " .. tostring(err) .. "\n") end
 
@@ -112,7 +121,28 @@ while world.clockValue < duration do
     if p.id ~= session:playerId() and p.active then others = others + 1 end
   end
 
-  if scenario == "dettest" or scenario == "dettest_noise" then
+  local stepDone = session.step and session.step.done or 0
+  if scenario == "steps" or scenario == "steps_noise" then
+    done.maxTurn = math.max(done.maxTurn or 0, stepDone)
+    if session.stepOn and world.speed ~= 0 then done.ranFree = (done.ranFree or 0) + 1 end
+    if role == "host" then
+      -- zeitlich mitten in eine Runde gelegt (nicht genau auf das Rundenende)
+      if stepDone > 10 and others > 0 and not done.hostTrackTime then done.hostTrackTime = t + 0.37 end
+      once("hostTrack", done.hostTrackTime ~= nil and t >= done.hostTrackTime, function()
+        local _, param = world:buildTrack({ x = 1000, y = 0 }, { x = 1000, y = 800 }, 20000)
+        localEvent("trackBuilder", param)
+        done.hostTrackAt = t
+      end)
+    else
+      if stepDone > 15 and not done.clientStationTime then done.clientStationTime = t + 0.53 end
+      once("clientStation", done.clientStationTime ~= nil and t >= done.clientStationTime, function()
+        local _, p1 = world:buildConstruction("station/rail/station.con", { x = 1000, y = 800 }, 150000)
+        localEvent("constructionBuilder", p1)
+      end)
+      -- Tempo-Taste des Spiels: wird zum Wunsch an den Gastgeber, das Spiel bleibt angehalten
+      once("clientSpeed", stepDone > 25, function() done.speedPress = true end)
+    end
+  elseif scenario == "dettest" or scenario == "dettest_noise" then
     if role == "host" then
       once("clientIn", others > 0, function() done.clientInAt = t end)
       if done.clientInAt then
@@ -216,5 +246,7 @@ f:write(json.encode({
   userSpeed = session:isHost() and session.pacer.userSpeed or session.timesync.hostSpeed,
   terrainEvents = session.stats.terrain or 0,
   dettestResult = session.dettestResult, speed = world.speed,
+  stepOn = session.stepOn, stepDone = session.step and session.step.done or nil, maxTurn = done.maxTurn,
+  ranFree = done.ranFree, stepSpeed = session.stepSpeed, sims = world.sims,
 }))
 f:close()

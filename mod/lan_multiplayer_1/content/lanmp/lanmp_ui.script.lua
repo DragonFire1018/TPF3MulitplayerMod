@@ -19,7 +19,7 @@
 -- Im Spiel kam über die Abfrage allein nichts an ("LAN-MP: lädt"). Kommt auf
 -- keinem Weg etwas, meldet die Leiste das nach NO_DATA_AFTER Sekunden.
 -- Knöpfe schicken "lanmp_ui"-Ereignisse (ready, start, resync, chat, jump,
--- follow, diagnose, dettest).
+-- follow, diagnose, dettest, speed).
 
 local react = ug_require "::/gui/main/react.lua"
 local builtin = ug_require "::/gui/main/builtin.lua"
@@ -91,7 +91,12 @@ local function statusLine(v, noData)
 	if not v.lobbyStarted then return "LAN-MP: Lobby" end
 	if not v.active then return "LAN-MP: Karte wird abgeglichen" end
 	local ok = v.syncInfo and v.syncInfo.ok
-	return "LAN-MP: " .. tostring(#(v.players or {})) .. " Spieler" .. (ok == false and " · Abweichung!" or "")
+	local mode = ""
+	if v.stepMode then
+		mode = v.turn and (" · Runde " .. tostring(v.turn)) or " · Abgleich"
+		if v.speed == 0 then mode = mode .. " · Pause" end
+	end
+	return "LAN-MP: " .. tostring(#(v.players or {})) .. " Spieler" .. mode .. (ok == false and " · Abweichung!" or "")
 end
 
 -- Tafel ---------------------------------------------------------------------------
@@ -140,7 +145,17 @@ local function windowContent(v, diag, onDiag, noData)
 			"   Tempo: " .. (v.speed == 0 and "Pause" or (tostring(v.speed or 1) .. "x")), "info")
 		if v.syncInfo then
 			children[#children + 1] = text(v.syncInfo.ok == false and "Prüfsumme: Abweichung erkannt"
-				or "Prüfsumme: synchron", "sync")
+				or (v.syncInfo.exact and "Prüfsumme: exakt gleich" or "Prüfsumme: synchron"), "sync")
+		end
+		if v.stepMode then
+			-- Im Schritt-Lockstep steht das Spiel still; das Tempo gilt für alle
+			children[#children + 1] = row({
+				text("Tempo für alle:", "speedLabel"),
+				button("Pause", function() ask("speed", { speed = 0 }) end, "sp0"),
+				button("1x", function() ask("speed", { speed = 1 }) end, "sp1"),
+				button("2x", function() ask("speed", { speed = 2 }) end, "sp2"),
+				button("4x", function() ask("speed", { speed = 4 }) end, "sp4"),
+			}, "speedRow")
 		end
 		for _, r in ipairs(playerRows(v)) do children[#children + 1] = r end
 		local actions = {}
@@ -151,7 +166,7 @@ local function windowContent(v, diag, onDiag, noData)
 			end
 		end
 		actions[#actions + 1] = button("Karte neu abgleichen", function() ask("resync") end, "resync")
-		if v.role == "host" and v.lobbyStarted then
+		if v.role == "host" and v.lobbyStarted and not v.stepMode then
 			actions[#actions + 1] = button("Determinismus-Test", function() ask("dettest") end, "dettest",
 				v.dettest == nil)
 		end

@@ -164,12 +164,13 @@ class Printer:
 # =============================================================================
 class HostRuntime:
     def __init__(self, name, exchange_dir, save_dir, port=DEFAULT_PORT, bind="0.0.0.0",
-                 discovery_port=None, quiet=False, lobby=False, web_port=None, world_sync_minutes=0):
+                 discovery_port=None, quiet=False, lobby=False, web_port=None, world_sync_minutes=0,
+                 step_mode=False):
         self.out = Printer(quiet)
         self.exchange = Exchange(exchange_dir)
         announce_exchange(self)
         self.core = HostCore(name, players_file=os.path.join(exchange_dir, "players.json"), on_log=self.out,
-                             lobby=lobby, world_sync_minutes=world_sync_minutes)
+                             lobby=lobby, world_sync_minutes=world_sync_minutes, step_mode=step_mode)
         self.web = WebLobby(self, web_port) if web_port else None
         self.transfers = {}         # pid -> {"sent", "total"}
         self.save_dir = save_dir
@@ -206,11 +207,12 @@ class HostRuntime:
         self.exchange.write_status(role="host", playerId=HOST_PID, players=self.core.player_list(),
                                    company=self.core.company,
                                    connected=True, hostAddress=f"{local_ip()}:{self.port}",
-                                   lobbyStarted=self.core.started, bridgeVersion=__version__)
+                                   lobbyStarted=self.core.started, bridgeVersion=__version__,
+                                   stepMode=self.core.step_mode)
 
     # Browser-Lobby -----------------------------------------------------------
     def web_state(self):
-        return {"role": "host", "me": HOST_PID, "connected": True, "started": self.core.started,
+        return {"role": "host", "step": self.core.step_state(), "me": HOST_PID, "connected": True, "started": self.core.started,
                 "allReady": self.core.all_ready(), "host": f"{local_ip()}:{self.port}",
                 "players": self.core.player_list(), "chat": list(self.core.chat),
                 "transfers": self.transfers, "log": list(self.out.lines)[-40:],
@@ -240,6 +242,10 @@ class HostRuntime:
             self.dispatch(self.core.handle(HOST_PID, {"t": "resync_request"}))
         elif name == "dettest":
             self.dispatch(self.core.handle(HOST_PID, {"t": "dettest_request"}))
+        elif name == "stepmode":
+            self.dispatch(self.core.set_step_mode(bool(data.get("on"))))
+        elif name == "speed":
+            self.dispatch(self.core.handle(HOST_PID, {"t": "speed_request", "speed": data.get("speed")}))
         else:
             return None
         self.write_status()
@@ -424,6 +430,8 @@ class ClientRuntime:
         self.players = []
         self.company = None
         self.dettest_last = None
+        self.step_mode = False
+        self.step_info = {}
         self.token = None
         self.incoming = {}
         self.stop_requested = False
@@ -434,7 +442,7 @@ class ClientRuntime:
                                    company=self.company, connected=self.writer is not None,
                                    hostAddress=f"{self.host}:{self.port}" if self.host else None,
                                    sessionToken=self.token, lobbyStarted=self.started,
-                                   bridgeVersion=__version__)
+                                   bridgeVersion=__version__, stepMode=self.step_mode)
 
     def send(self, msg):
         if self.writer is not None and not self.writer.is_closing():
@@ -453,7 +461,8 @@ class ClientRuntime:
                 "transfer": self.transfer, "synced": self.token is not None,
                 "log": list(self.out.lines)[-40:], "error": self.fatal, "colors": COLORS,
                 "version": __version__, "company": self.company,
-                "dettest": {"running": None, "last": self.dettest_last}}
+                "dettest": {"running": None, "last": self.dettest_last},
+                "step": dict(self.step_info, on=self.step_mode)}
 
     def web_api(self, method, name, data):
         if name == "state":
@@ -488,6 +497,8 @@ class ClientRuntime:
                 self.exchange.deliver([{"t": "chat", "from": self.pid, "fromName": "Ich", "text": text}])
         elif name == "resync":
             self.send({"t": "resync_request"})
+        elif name == "speed":
+            self.send({"t": "speed_request", "speed": data.get("speed")})
         else:
             return None
         return self.web_state()
@@ -608,6 +619,7 @@ class ClientRuntime:
             self.players = msg.get("players") or []
             self.company = msg.get("company") or self.company
             self.started = bool(msg.get("started", True))
+            self.step_mode = bool(msg.get("stepMode"))
             self.out(f"Beigetreten als {self.pid} bei {msg.get('hostName')}"
                      + ("" if self.started else " – Lobby, warte auf den Spielstart"))
             self.write_status()
@@ -617,8 +629,18 @@ class ClientRuntime:
             self.company = msg.get("company") or self.company
             if "started" in msg:
                 self.started = bool(msg["started"])
+            if "stepMode" in msg:
+                self.step_mode = bool(msg["stepMode"])
             self.write_status()
             return
+        if t == "step_mode":
+            self.step_mode = bool(msg.get("on"))
+            self.write_status()
+        if t in ("step_start", "step_speed", "turn"):
+            if "speed" in msg:
+                self.step_info["speed"] = msg["speed"]
+            if t == "turn":
+                self.step_info["turn"] = msg.get("n")
         if t == "dettest_done":
             self.dettest_last = {"ok": msg.get("ok"), "text": msg.get("text"), "rows": msg.get("rows")}
             self.out(str(msg.get("text")))

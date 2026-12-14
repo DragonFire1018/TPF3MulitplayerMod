@@ -539,15 +539,17 @@ function W:api()
     w:defer(function() w:simulate(n); cb(true) end)
   end
 
-  function A.simFingerprint()
+  function A.simFingerprint(opts)
+    local noIds = type(opts) == "table" and opts.noIds
     local ids = {}
     for id in pairs(w.vehicles) do ids[#ids + 1] = id end
     table.sort(ids)
     local parts = {}
     for _, id in ipairs(ids) do
       local p = w.vehicles[id].pos or { x = 0, y = 0 }
-      parts[#parts + 1] = string.format("%d:%.2f,%.2f;", id, p.x, p.y)
+      parts[#parts + 1] = noIds and string.format("%.2f,%.2f;", p.x, p.y) or string.format("%d:%.2f,%.2f;", id, p.x, p.y)
     end
+    if noIds then table.sort(parts) end
     return { gt = string.format("%.3f", w.gt), money = tostring(w.money), vehicles = table.concat(parts),
       persons = tostring(w.sims), buildings = "?: nicht verfügbar" }
   end

@@ -143,6 +143,17 @@ Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":5}`; Gastgeber →
 | `dettest_run` | Gastgeber-Bridge → alle Teilnehmer | messen, `plan[i]` Schritte rechnen, messen … |
 | `dettest_result` | jede Mod → Gastgeber-Bridge | `round`, `steps`, `fp` (Messwerte als Text) oder `err` |
 | `dettest_done` | Gastgeber-Bridge → alle Teilnehmer | `ok`, `text`, `rows` (je Runde: gleich/verschieden, was weicht ab) |
+| `step_mode` | Browser → Gastgeber-Bridge → alle | Schritt-Lockstep an/aus (`on`); der Modus steht auch in `players`, `welcome` und im Status (`stepMode`) |
+| `step_pause` | Gastgeber-Bridge → alle | Abgleich beginnt, Runden ruhen (`reason`) |
+| `save_request.stepMode` | Gastgeber-Bridge → Gastgeber-Mod | kommt in den Spielstand: wer ihn lädt, hält sofort an |
+| `step_load` | Gastgeber-Bridge → Gastgeber-Mod | Gastgeber lädt `lanmp_sync` selbst (`token`) |
+| `step_start` | Gastgeber-Bridge → alle Teilnehmer | neue Epoche `e`, `speed`, `steps`, `checkEvery`; davor der Rückstand als `op` mit `at = 0`, `all = true` |
+| `turn` | Gastgeber-Bridge → alle Teilnehmer | Runde `n` der Epoche `e`: `steps` Simulationsschritte, `speed` |
+| `turn_done` | jede Mod → Gastgeber-Bridge | Runde `n` gerechnet; `gt` (Spielzeit), `total` (Schritte seit Epochenbeginn) oder `err` |
+| `step_check` | jede Mod → Gastgeber-Bridge | Messwerte an Grenze `n` (`fp` ohne Entity-IDs, `infra`, `fleet`) |
+| `step_hold` / `step_release` | Mod → Gastgeber-Bridge | Spieler baut an Grenze `bnd` → keine neue Runde, bis die Aktion da ist / doch keine Aktion |
+| `step_speed` | Gastgeber-Bridge → alle Teilnehmer | neues Tempo für alle (`speed`, `by`) |
+| `op.at` / `op.e` / `op.bnd` | | Schritt-Lockstep: Grenze, an der alle anderen anwenden / Epoche / Grenze beim Bauenden |
 
 ## Lobby
 
@@ -191,3 +202,23 @@ Prüft die Voraussetzung für einen echten Lockstep (nur Befehle übertragen, je
 6. `dettest_done` an alle; die Mods verwerfen den Auftrag (auch aus dem Spielstand) und geben das Tempo frei. War das Ergebnis nicht „bestanden“, folgt ein Karten-Abgleich für alle.
 
 Zeitlimits ohne Fortschritt: `sync` 15 min, `hostload` 5 min, `run` 10 min; verlässt ein Teilnehmer die Sitzung, wird abgebrochen. Eine Mod, die einen Auftrag ohne Startsignal geladen hat, verwirft ihn nach 30 min.
+
+## Schritt-Lockstep
+
+Umschaltbar (Lobby, `--lockstep`, `lockstep = ja`). Grundlage: Der Determinismus-Test hat im Spiel bestanden.
+
+**Epoche** (`core.py`: `_step_sync` → `_step_after_sync` → `_step_begin`):
+
+1. `sync`: alle verbundenen Mitspieler bekommen die Karte, mit **einem** gemeinsamen Token; `save_request.stepMode` sorgt dafür, dass jedes Spiel nach dem Laden sofort anhält (schon im ersten `guiUpdate`). Aktionen von Mitspielern werden in dieser Zeit abgelehnt, weil der Spielstand schon verteilt ist.
+2. `hostload`: sind alle aktiv, lädt auch der Gastgeber den Spielstand (`step_load`). Sein `hello` mit dem Token beendet den Abgleich. Ohne Mitspieler beginnt die Epoche sofort, ohne Neuladen.
+3. `run`: Aktionen, die nicht im Spielstand stecken (`_in_save` mit dem `saved` des Gastgebers), gehen an **alle**, auch an den Absender, mit `at = 0`. Dann `step_start` und die Runden.
+
+Jeder Beitritt, jeder Desync, ein Neuladen des Gastgebers und der regelmäßige Welt-Abgleich starten eine neue Epoche für alle.
+
+**Runden** (`_step_tick`, alle 0,05 s): neue Runde, wenn (a) kein `step_hold` offen ist (höchstens 2 s), (b) alle Teilnehmer die letzte Runde gemeldet haben (`STEP_WINDOW = 1`), (c) 0,2 s seit der letzten vergangen sind, (d) das Tempo nicht 0 ist. Schritte je Runde = Tempo × tatsächlicher Rundenabstand / Schrittlänge. Die Schrittlänge misst die Bridge aus den `turn_done` des Gastgebers (Spielzeit gegen Schrittzahl), bis dahin gelten 200 ms.
+
+**Mod** (`session.lua`: `stepTick`): Tempo des Spiels immer 0; eine Tempo-Taste wird zu `speed_request` (höchstens 1×/s gleich) und sofort zurückgesetzt. Nach dem Rückruf des Schritte-Befehls (laut Referenz ein Bild nach der Ausführung, Zustand dann sichtbar): Messung `turn_done`, bei `n % checkEvery == 0` `step_check`. Danach die fälligen Fremd-Aktionen (`at ≤ done`) in gseq-Reihenfolge, dann eigene Änderungen erfassen (`bnd = done`), dann die nächste Runde. Während des Wartens auf eine Runde wird laufend erfasst (Fuhrpark alle 0,25 s), damit Aktionen den Gastgeber vor der nächsten Runde erreichen. Ein Bau-Ereignis schickt sofort `step_hold`. Ändert sich die Spielzeit zwischen den Runden, zählt die Mod das als `oob` und meldet es im Protokoll.
+
+**Aktionen:** Der Gastgeber setzt `at` = zuletzt vergebene Runde. Weil jede Nachricht an einen Teilnehmer in Reihenfolge ankommt (Aktion vor der nächsten Runde), wenden alle außer dem Absender die Aktion an derselben Grenze an. Ist `bnd < at`, war sie verspätet: Mit Fenster 1 sind das höchstens 1 Runde. Die Prüfungen mit `bnd < n ≤ at` werden ausgelassen.
+
+**Prüfung** (`compare_step`): Messwerte ohne Entity-IDs (`simFingerprint{noIds = true}`: sortierte Fahrzeugpositionen, Einwohner nach Fortbewegungsart und Reisezeit, Stadtgebäude, Industrien), dazu `infra`/`fleet` wie im normalen Takt. Nicht lesbare Werte (`?…`) zählen nicht, die Kasse ist nur ein Hinweis. Zweimal hintereinander verschieden → Desync → neue Epoche.

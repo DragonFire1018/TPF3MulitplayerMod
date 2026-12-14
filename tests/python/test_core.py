@@ -490,3 +490,209 @@ class DesyncTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StepLockstepTest(unittest.TestCase):
+    """Schritt-Lockstep: Abgleich mit Neuladen beim Gastgeber, Runden, Aktionen
+    an Rundengrenzen, exakte Prüfung, Tempo."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.clock = Clock()
+        self.core = HostCore("Anna", players_file=os.path.join(self.tmp, "players.json"), clock=self.clock,
+                             lobby=True, step_mode=True)
+
+    def start_with(self, *names):
+        """Lobby -> Start -> alle laden die Karte -> Gastgeber lädt sie auch -> Runden."""
+        pids = [self.core.join(n)[0] for n in names]
+        out = self.core.start_game()
+        reqs = [m for m in to(out, HOST_PID) if m["t"] == "save_request"]
+        self.assertEqual(len(reqs), len(pids))
+        self.assertTrue(all(r.get("stepMode") for r in reqs))
+        token = reqs[0]["token"]
+        self.assertTrue(all(r["token"] == token for r in reqs), "ein Token für alle")
+        self.assertNotIn("pause", types(out, HOST_PID))     # im Schritt-Lockstep steht das Spiel ohnehin
+        self.clock.t += 5
+        self.assertEqual(sorted(self.core.on_save_ready(self.clock.t)), sorted(pids))
+        last = []
+        for pid in pids:
+            self.core.sync_files_sent(pid)
+            last = self.core.handle(pid, {"t": "hello", "active": True, "token": token})
+        self.assertEqual(to(last, HOST_PID)[-1], {"t": "step_load", "name": SAVE_NAME, "token": token})
+        self.assertEqual(self.core.step_phase, "hostload")
+        out = self.core.handle(HOST_PID, {"t": "hello", "active": True, "token": token,
+                                          "saved": {"inst": "h0", "lseq": 0, "gseq": 0}})
+        self.assertEqual(self.core.step_phase, "run")
+        starts = [m for p, m in out if m["t"] == "step_start"]
+        self.assertEqual(len(starts), 1 + len(pids))
+        return pids, starts[0]["e"]
+
+    def turn(self):
+        self.clock.t += 0.25
+        out = self.core.tick()
+        return [m for _p, m in out if m["t"] == "turn"]
+
+    def done(self, pid, epoch, n, **kw):
+        return self.core.handle(pid, dict({"t": "turn_done", "e": epoch, "n": n}, **kw))
+
+    def test_start_reloads_everyone_and_begins_turns(self):
+        (ben,), e = self.start_with("Ben")
+        turns = self.turn()
+        self.assertEqual(len(turns), 2)          # Gastgeber und Ben
+        self.assertEqual((turns[0]["n"], turns[0]["e"]), (1, e))
+        # Fenster 1: keine neue Runde, solange nicht alle Runde 1 gerechnet haben
+        self.assertEqual(self.turn(), [])
+        self.done(HOST_PID, e, 1)
+        self.assertEqual(self.turn(), [])
+        self.assertEqual(self.core.step_state()["waiting"], "Ben")
+        self.done(ben, e, 1)
+        self.assertEqual(self.turn()[0]["n"], 2)
+
+    def test_host_alone_starts_without_reload(self):
+        out = self.core.start_game()
+        self.assertEqual(self.core.step_phase, "run")
+        self.assertIn("step_start", types(out, HOST_PID))
+        self.assertNotIn("step_load", types(out, HOST_PID))
+
+    def test_ops_get_a_boundary_and_late_ones_are_counted(self):
+        (ben,), e = self.start_with("Ben")
+        self.turn()
+        out = self.core.handle(ben, {"t": "op", "kind": "build", "data": {}, "bnd": 1, "e": e})
+        op = to(out, HOST_PID)[0]
+        self.assertEqual((op["at"], op["e"]), (1, e))
+        self.assertEqual(self.core.step_stats["late"], 0)
+        out = self.core.handle(ben, {"t": "op", "kind": "build", "data": {}, "bnd": 0, "e": e})
+        self.assertEqual(to(out, HOST_PID)[0]["at"], 1)
+        self.assertEqual(self.core.step_stats["late"], 1)
+
+    def test_hold_stops_turns_until_the_op_arrives(self):
+        (ben,), e = self.start_with("Ben")
+        self.turn()
+        self.done(HOST_PID, e, 1)
+        self.done(ben, e, 1)
+        self.core.handle(ben, {"t": "step_hold", "e": e, "bnd": 1})
+        self.assertEqual(self.turn(), [])
+        self.assertIn("Ben", self.core.step_state()["waiting"])
+        out = self.core.handle(ben, {"t": "op", "kind": "build", "data": {}, "bnd": 1, "e": e})
+        self.assertEqual(to(out, HOST_PID)[0]["at"], 1)     # exakt an Bens Grenze
+        self.assertEqual(self.turn()[0]["n"], 2)
+        # Freigabe ohne Aktion und Zeitüberschreitung
+        self.done(HOST_PID, e, 2)
+        self.done(ben, e, 2)
+        self.core.handle(ben, {"t": "step_hold", "e": e, "bnd": 2})
+        self.core.handle(ben, {"t": "step_release", "e": e})
+        self.assertEqual(self.turn()[0]["n"], 3)
+        self.done(HOST_PID, e, 3)
+        self.done(ben, e, 3)
+        self.core.handle(ben, {"t": "step_hold", "e": e, "bnd": 3})
+        self.clock.t += 3
+        self.assertEqual(self.turn()[0]["n"], 4)
+
+    def test_exact_check_and_resync_of_everyone(self):
+        (ben,), e = self.start_with("Ben")
+        fp = {"gt": "1000", "money": "5", "vehicles": "1/2", "persons": "3#1/7"}
+        infra = {"edges": 3, "cons": 1}
+
+        def check(n, fp_ben, money="5"):
+            self.core.handle(HOST_PID, {"t": "step_check", "e": e, "n": n, "fp": fp, "infra": infra})
+            return self.core.handle(ben, {"t": "step_check", "e": e, "n": n, "fp": dict(fp_ben, money=money),
+                                          "infra": infra})
+
+        out = check(25, fp, money="7")               # nur die Kasse: kein Neuabgleich
+        self.assertTrue(to(out, ben)[0]["ok"])
+        self.assertEqual(self.core.step_stats["softDiff"], ["Kasse"])
+        out = check(50, dict(fp, persons="3#1/8"))
+        self.assertFalse(to(out, ben)[0]["ok"])
+        self.assertEqual(self.core.step_phase, "run")
+        out = check(75, dict(fp, persons="3#1/9"))
+        self.assertEqual(self.core.desyncs, 1)
+        self.assertEqual(self.core.step_phase, "sync")
+        self.assertIn("step_pause", types(out, HOST_PID))
+        self.assertIn("save_request", types(out, HOST_PID))
+        self.assertTrue(any("Desync bei Ben" in ev for ev in self.core.events))
+
+    def test_check_skipped_while_a_late_op_is_only_at_the_builder(self):
+        (ben,), e = self.start_with("Ben")
+        for _ in range(3):
+            self.turn()
+            n = self.core.step["turn"]
+            self.done(HOST_PID, e, n)
+            self.done(ben, e, n)
+        self.core.handle(ben, {"t": "op", "kind": "build", "data": {}, "bnd": 1, "e": e})   # at = 3
+        self.core.handle(HOST_PID, {"t": "step_check", "e": e, "n": 2, "fp": {"gt": "1"}})
+        self.core.handle(ben, {"t": "step_check", "e": e, "n": 2, "fp": {"gt": "1"}, "infra": {"edges": 9}})
+        self.assertEqual(self.core.step_stats["checks"], 0)
+
+    def test_speed_request_from_anyone(self):
+        (ben,), e = self.start_with("Ben")
+        out = self.core.handle(ben, {"t": "speed_request", "speed": 2})
+        self.assertEqual(self.core.step_speed, 2)
+        self.assertEqual(to(out, HOST_PID)[0], {"t": "step_speed", "speed": 2, "by": "Ben"})
+        self.assertEqual(self.turn()[0]["speed"], 2)
+        self.core.handle(HOST_PID, {"t": "speed_request", "speed": 0})
+        self.assertEqual(self.turn(), [])            # Pause: keine Runden
+
+    def test_join_during_play_resyncs_everyone_and_host_reloads(self):
+        (ben,), e = self.start_with("Ben")
+        pid, out, _ = self.core.join("Cara")
+        self.assertEqual(self.core.step_phase, "sync")
+        self.assertFalse(self.core.players[ben].active)
+        reqs = [m for m in to(out, HOST_PID) if m["t"] == "save_request"]
+        self.assertEqual(len(reqs), 2)
+        # während des Abgleichs: Aktionen von Mitspielern werden abgelehnt
+        token = reqs[0]["token"]
+        self.clock.t += 5
+        self.core.on_save_ready(self.clock.t)
+        self.core.sync_files_sent(ben)
+        self.core.handle(ben, {"t": "hello", "active": True, "token": token})
+        out = self.core.handle(ben, {"t": "op", "kind": "build", "data": {}})
+        self.assertEqual(types(out, ben), ["reject"])
+        self.core.sync_files_sent(pid)
+        out = self.core.handle(pid, {"t": "hello", "active": True, "token": token})
+        self.assertIn("step_load", types(out, HOST_PID))
+        # Gastgeber baute nach dem Speichern: geht nach dem Laden an ALLE (auch an ihn)
+        self.core.handle(HOST_PID, {"t": "op", "kind": "build", "data": {"x": 1}, "inst": "h1", "lseq": 5})
+        out = self.core.handle(HOST_PID, {"t": "hello", "active": True, "token": token,
+                                          "saved": {"inst": "h1", "lseq": 4, "gseq": 0}})
+        for who in (HOST_PID, ben, pid):
+            got = to(out, who)
+            ops = [m for m in got if m["t"] == "op"]
+            self.assertEqual(len(ops), 1, who)
+            self.assertEqual((ops[0]["at"], ops[0]["all"]), (0, True))
+            self.assertLess(got.index(ops[0]), [m["t"] for m in got].index("step_start"))
+
+    def test_host_reload_during_play_resyncs_everyone(self):
+        (ben,), e = self.start_with("Ben")
+        out = self.core.handle(HOST_PID, {"t": "hello", "active": True, "token": "anders"})
+        self.assertEqual(self.core.step_phase, "sync")
+        self.assertIn("save_request", types(out, HOST_PID))
+
+    def test_toggle_during_play(self):
+        core = HostCore("Anna", players_file=os.path.join(self.tmp, "p2.json"), clock=self.clock, lobby=True)
+        ben = core.join("Ben")[0]
+        out = core.start_game()
+        token = to(out, HOST_PID)[-1]["token"]
+        self.clock.t += 5
+        core.on_save_ready(self.clock.t)
+        core.sync_files_sent(ben)
+        core.handle(ben, {"t": "hello", "active": True, "token": token})
+        self.assertTrue(core.players[ben].active)
+        out = core.set_step_mode(True)
+        self.assertEqual(core.step_phase, "sync")
+        self.assertIn({"t": "step_mode", "on": True, "speed": 1}, to(out, ben))
+        self.assertTrue(to(out, ben)[-1].get("stepMode"))       # Spielerliste trägt den Modus
+        out = core.set_step_mode(False)
+        self.assertIsNone(core.step_phase)
+        self.assertIn("save_request", types(out, HOST_PID))     # Ben lud gerade: normaler Abgleich
+        self.assertIn("pause", types(out, HOST_PID))
+
+    def test_dettest_refused_in_step_mode(self):
+        self.start_with("Ben")
+        out = self.core.handle(HOST_PID, {"t": "dettest_request"})
+        self.assertIn("Schritt-Lockstep", to(out, HOST_PID)[0]["text"])
+
+    def test_measures_step_length_from_host(self):
+        (ben,), e = self.start_with("Ben")
+        for i in range(1, 8):
+            self.done(HOST_PID, e, i, gt=100.0 + i * 0.5, total=i * 2)
+        self.assertAlmostEqual(self.core.step_ms, 250.0)

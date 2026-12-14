@@ -82,6 +82,19 @@
       </div>
       <div id="companyName" style="font-weight:bold"></div>
       <div class="muted" id="worldSync" style="margin-top:6px"></div>
+      <div id="stepBox" style="margin-top:8px">
+        <label id="stepToggle" class="hidden" title="Experimentell: alle Spiele stehen still und rechnen im Takt des Gastgebers dieselben Simulationsschritte (offizieller Befehl „Simulationsschritte“). Jeder Abgleich lädt bei allen – auch beim Gastgeber – dieselbe Karte.">
+          <input type="checkbox" id="stepMode" onchange="post('stepmode', {on: this.checked})"> Schritt-Lockstep (experimentell, wie OpenTTD)
+        </label>
+        <div class="muted" id="stepInfo"></div>
+        <div class="row hidden" id="speedRow" style="margin-top:6px">
+          <span class="muted">Tempo für alle:</span>
+          <button onclick="post('speed',{speed:0})">Pause</button>
+          <button onclick="post('speed',{speed:1})">1x</button>
+          <button onclick="post('speed',{speed:2})">2x</button>
+          <button onclick="post('speed',{speed:4})">4x</button>
+        </div>
+      </div>
       <div class="muted" style="margin:10px 0 4px">Meine Farbe (Markierung auf der Karte, wo ich bin und baue)</div>
       <div class="palette" id="palette"></div>
       <div class="row" style="margin-top:14px">
@@ -162,6 +175,23 @@ function startGame() {
 }
 function sendChat() { const t = $('chatText').value; if (t.trim()) { post('chat', {text: t}); $('chatText').value = ''; } }
 
+// Zustand des Schritt-Lockstep in einer Zeile
+function stepText(st, isHost) {
+  if (!st || !st.on) return isHost ? 'Normaler Takt: jedes Spiel läuft selbst, der Gastgeber gleicht die Spielzeit an.' : '';
+  const sp = st.speed === 0 ? 'Pause' : (st.speed || 1) + 'x';
+  if (!isHost) return `Schritt-Lockstep an · Tempo ${sp}` + (st.turn != null ? ` · Runde ${st.turn}` : '');
+  const ph = {sync: 'alle laden die Karte', hostload: 'Gastgeber lädt die Karte'}[st.phase];
+  if (ph) return `Schritt-Lockstep: Abgleich – ${ph} …`;
+  if (st.phase !== 'run') return 'Schritt-Lockstep an – beginnt mit dem Spielstart.';
+  const s = st.stats || {};
+  let t = `Schritt-Lockstep läuft · Runde ${st.turn} · ${st.steps} Schritte je Runde · Tempo ${sp}`;
+  if (st.msPerStep) t += ` · 1 Schritt = ${Math.round(st.msPerStep)} ms Spielzeit`;
+  if (st.waiting) t += ` · wartet auf ${st.waiting}`;
+  t += ` · exakte Prüfungen ${s.checksOk || 0}/${s.checks || 0} gleich`;
+  if (s.late) t += ` · ${s.late} verspätete Aktion(en)`;
+  if (s.softDiff) t += ` · Abweichung ohne Neuabgleich: ${s.softDiff.join(', ')}`;
+  return t;
+}
 function render() {
   if (!S) return;
   const me = meP();
@@ -217,6 +247,11 @@ function render() {
     $('startBtn').classList.toggle('hidden', !isHost || S.started);
     $('startBtn').textContent = S.allReady ? 'Spiel starten' : 'Spiel starten (nicht alle bereit)';
     $('resyncBtn').classList.toggle('hidden', !S.started);
+    const st = S.step || {};
+    $('stepToggle').classList.toggle('hidden', !isHost);
+    if (document.activeElement !== $('stepMode')) $('stepMode').checked = !!st.on;
+    $('speedRow').classList.toggle('hidden', !st.on || !S.started);
+    $('stepInfo').textContent = stepText(st, isHost);
     const dt = S.dettest || {};
     $('dettestBtn').classList.toggle('hidden', !isHost || !S.started || !!dt.running);
     const dtText = dt.running ? `Determinismus-Test läuft (${({sync: 'Karte wird verteilt', hostload: 'Gastgeber lädt die Karte', run: 'Rechner rechnen'})[dt.running] || dt.running}) …`

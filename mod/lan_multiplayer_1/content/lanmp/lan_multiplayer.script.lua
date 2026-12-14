@@ -67,6 +67,7 @@ local uiActions = {
 	follow = function(param) session:toggleFollow(param and param.pid) end,
 	diagnose = function() return GameApi.diagnose() end,
 	dettest = function() session:requestDettest() end,
+	speed = function(param) session:requestSpeed(param and param.speed, GameApi.clock()) end,
 }
 
 local function currentView(now)
@@ -109,11 +110,11 @@ function script.guiUpdate(userParams, stateRO, guiState)
 	if disabled then return end
 	if session == nil then
 		if firstGuiUpdate == nil then
-			-- Determinismus-Test im Spielstand: sofort anhalten, nicht erst nach
-			-- dem Start der Sitzung (siehe Session.new)
+			-- Determinismus-Test oder Schritt-Lockstep im Spielstand: sofort
+			-- anhalten, nicht erst nach dem Start der Sitzung (siehe Session.new)
 			pcall(function()
 				local st = stateRO:get()
-				if type(st) == "table" and type(st.lanmp) == "table" and st.lanmp.dettest then
+				if type(st) == "table" and type(st.lanmp) == "table" and (st.lanmp.dettest or st.lanmp.stepMode) then
 					GameApi.setGameSpeed(0)
 				end
 			end)
