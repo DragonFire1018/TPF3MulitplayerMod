@@ -20,7 +20,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.4"
+Session.VERSION = "0.5.5"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -481,17 +481,42 @@ end
 
 -- Hauptschleife -------------------------------------------------------------
 
+-- Schreibt die Kennung für die Bridge. Klappt das nicht (z.B. weil der
+-- Ordner "lanmp" noch fehlt – app.saveUserdata legt ihn nicht an), wird es
+-- alle PROBE_RETRY Sekunden erneut versucht, bis die Bridge ihn angelegt hat.
+local PROBE_RETRY = 3.0
+local PROBE_REFRESH = 30.0
+
 function Session:writeProbe()
   self.userDataFolder = self.api.userDataFolder and self.api.userDataFolder() or nil
-  self.ex:writeProbe({
+  local ok, err = self.ex:writeProbe({
     modVersion = Session.VERSION,
     userDataFolder = self.userDataFolder,
     saveGames = self.api.saveGameNames and self.api.saveGameNames() or {},
   })
+  if ok then
+    if self.probeOk == false then
+      self:log("Austausch funktioniert jetzt – Ordner lanmp ist beschreibbar")
+    end
+    self.probeOk = true
+    self.probeError = nil
+  else
+    local msg = tostring(err)
+    if self.probeOk ~= false or msg ~= self.probeError then
+      self:log("Kann nicht in den Ordner lanmp schreiben (" .. msg .. "). "
+        .. "Bridge starten (sie legt den Ordner an) – die Mod versucht es alle "
+        .. PROBE_RETRY .. " s erneut.")
+    end
+    self.probeOk = false
+    self.probeError = msg
+  end
+  return ok
 end
 
 function Session:tick(now, wallClock)
-  if self:every("probe", 30.0, now) then self:writeProbe() end
+  if self:every("probe", self.probeOk == false and PROBE_RETRY or PROBE_REFRESH, now) then
+    self:writeProbe()
+  end
   local newEpoch = self.ex:refreshStatus(now)
   if newEpoch and self.started then self:sendHello() end
   -- Spieler-ID kann sich ändern (z.B. Bridge neu gestartet): neu beginnen
@@ -748,6 +773,7 @@ function Session:viewModel(now)
   return {
     bridge = self.ex.status ~= nil,
     exchangeErrors = self.ex.errors, exchangeError = self.ex.lastError,
+    exchangeOk = self.probeOk, probeError = self.probeError, modVersion = Session.VERSION,
     userDataFolder = self.userDataFolder,
     role = st.role, me = me, active = self:isActive(), started = self.started,
     company = st.company, money = self.api.getMoney(), vehicles = self.fleet:count(),

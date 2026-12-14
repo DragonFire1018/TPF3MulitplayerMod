@@ -34,7 +34,7 @@
 --   isTerrainChange(param)
 --   setMarker(id, pos, r, color, filled) / clearMarker(id)
 --   persist(tbl) / saveGame(name, cb(ok)) / loadGame(name) / saveGameNames()
---   userDataFolder() / log(msg) / diagnose()
+--   userDataFolder() / log(msg) / diagnose() / pushUi(name, param)
 --   performSimulationSteps(n, cb(ok, err)) / simFingerprint()   (Determinismus-Test)
 
 local A = {}
@@ -1035,6 +1035,13 @@ function A.simFingerprint()
     return hashText(parts)
   end)
   return fp
+end
+
+-- Daten an die Oberfläche schicken: "Fire a react event (same as
+-- react.fireEvent() but from outside of react)". Die Spielleiste empfängt sie
+-- mit react.onEvent(name, …).
+function A.pushUi(name, param)
+  return try("fireReactEvent", function() api.gui.fireReactEvent(name, param); return true end) == true
 end
 
 function A.log(msg)

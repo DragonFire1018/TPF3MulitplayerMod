@@ -127,6 +127,14 @@ let S = null, chatCount = -1, companyTouched = false;
 const $ = id => document.getElementById(id);
 const css = c => c ? `rgb(${Math.round(c[0]*255)},${Math.round(c[1]*255)},${Math.round(c[2]*255)})` : '#666';
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch]));
+// Läuft die Mod im Spiel dieses Spielers und spricht mit seiner Bridge?
+function modBadge(p) {
+  if (!p.connected || !p.mod) return '';
+  const v = p.modVersion ? ` ${esc(p.modVersion)}` : '';
+  if (p.mod === 'verbunden') return ` <span class="ready" title="Die Mod im Spiel meldet sich regelmäßig">· Mod ✔${v}</span>`;
+  if (p.mod === 'getrennt') return ' <span class="notready" title="Die Mod hat sich über 10 s nicht gemeldet">· Mod antwortet nicht</span>';
+  return ' <span class="notready" title="Spiel mit aktivierter Mod starten und einen Spielstand laden">· Mod fehlt</span>';
+}
 const same = (a, b) => a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.01);
 
 async function post(name, data) {
@@ -186,7 +194,7 @@ function render() {
   $('players').innerHTML = (S.players || []).map(p => `<tr class="${p.id === S.me ? 'me' : ''}">
     <td><span class="sw" style="background:${css(p.color)}"></span></td>
     <td>${esc(p.name)} <span class="muted">${esc(p.id)}${p.id === 'p1' ? ' · Gastgeber' : ''}</span></td>
-    <td>${esc(p.state)}${p.drift != null ? ` <span class="muted">(Abw. ${Math.round(p.drift)} m)</span>` : ''}</td>
+    <td>${esc(p.state)}${p.drift != null ? ` <span class="muted">(Abw. ${Math.round(p.drift)} m)</span>` : ''}${modBadge(p)}</td>
     <td>${p.ready ? '<span class="ready">✔ bereit</span>' : '<span class="notready">–</span>'}</td></tr>`).join('');
 
   // Eigene Einstellungen

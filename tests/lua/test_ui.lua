@@ -144,4 +144,26 @@ ok(#buttons(win, "Diagnose") == 1, "Diagnose auch ohne Bridge")
 toggle(win).onClick()
 ok(#entry().children == 1, "zweiter Klick klappt die Tafel zu")
 
+-- Abfrage per fireGuiScriptEvent liefert nichts (so im Spiel mit v0.5.4):
+-- Daten kommen über den zweiten Weg (fireReactEvent -> react.onEvent)
+view = nil
+states, timers, handlers = {}, {}, {}
+ok(toggle(entry()).content.text == "LAN-MP: lädt …", "ohne Daten zuerst: lädt")
+for _ = 1, 10 do for _, fn in pairs(timers) do fn() end end
+ok(toggle(entry()).content.text == "LAN-MP: keine Daten vom Game-Script", "nach 5 s ohne Daten: Hinweis statt 'lädt'")
+handlers.lanmpView("lanmpView", { bridge = true, started = true, lobbyStarted = true, active = true,
+  players = { { id = "p1", name = "Anna", isMe = true } } })
+ok(toggle(entry()).content.text == "LAN-MP: 1 Spieler", "Daten per fireReactEvent kommen an")
+handlers.lanmpView("lanmpView", { bridge = false, exchangeOk = false, probeError = "not available", uiEvents = 0 })
+win = entry()
+ok(toggle(win).content.text == "LAN-MP: Ordner lanmp nicht beschreibbar – Bridge starten", "fehlender Ordner lanmp")
+toggle(win).onClick()
+t = texts(entry())
+ok(t:find("Schreiben dort: not available", 1, true) and t:find("Ereignisse der Leiste beim Game-Script: 0", 1, true),
+  "Tafel nennt Schreibfehler und angekommene Ereignisse")
+handlers.lanmpDiag("lanmpDiag", { { name = "x", ok = false, info = "kaputt" } })
+ok(texts(entry()):find("FEHL x: kaputt", 1, true), "Diagnose per fireReactEvent")
+handlers.lanmpView("lanmpView", { bridge = false, starting = true })
+ok(toggle(entry()).content.text == "LAN-MP: startet …", "vor dem Start der Sitzung: startet")
+
 print(("test_ui: %d Prüfungen OK"):format(passed))

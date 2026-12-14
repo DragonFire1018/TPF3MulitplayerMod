@@ -25,8 +25,8 @@ Module werden mit `require "/lanmp/x.lua"` geladen (Pfad relativ zum `content`-O
 
 | Datei | Aufgabe |
 |---|---|
-| `lan_multiplayer.script.lua` | Einstieg. **Engine-Teil** (`update`/`handleEvent`): abonniert `lanmpPersist` und legt den Mod-Zustand mit `state:set` in den Spielstand. **GUI-Teil** (`guiUpdate`): erzeugt nach 2 s die Session und ruft je Frame `tick`; `guiHandleEvent` bekommt die Bau-Ereignisse und die Anfragen der Oberfläche (`lanmp_ui`) und gibt ihnen den Rückgabewert. |
-| `lanmp_ui.script.lua` | Spielleiste: Kurzstatus als Knopf, ein Klick klappt darunter die Tafel auf (nur `BoxLayout`, `Component`, `TextView`, `Button`, `TextInputField` – kein `Window`, kein `ModEntryPointExtension`). Daten holt es alle 0,5 s per `api.gui.fireGuiScriptEvent("lanmp_ui","view")`. |
+| `lan_multiplayer.script.lua` | Einstieg. **Engine-Teil** (`update`/`handleEvent`): abonniert `lanmpPersist` und legt den Mod-Zustand mit `state:set` in den Spielstand. **GUI-Teil** (`guiUpdate`): erzeugt nach 2 s die Session und ruft je Frame `tick`; `guiHandleEvent` bekommt die Bau-Ereignisse und die Anfragen der Oberfläche (`lanmp_ui`) und gibt ihnen den Rückgabewert. Zusätzlich schickt `guiUpdate` die Daten alle 0,5 s mit `api.gui.fireReactEvent("lanmpView", …)` an die Spielleiste, auch schon vor dem Start der Session. Das Diagnose-Ergebnis geht als `lanmpDiag` hinterher. |
+| `lanmp_ui.script.lua` | Spielleiste: Kurzstatus als Knopf, ein Klick klappt darunter die Tafel auf (nur `BoxLayout`, `Component`, `TextView`, `Button`, `TextInputField` – kein `Window`, kein `ModEntryPointExtension`). Daten kommen auf zwei Wegen: als Abfrage alle 0,5 s per `api.gui.fireGuiScriptEvent("lanmp_ui","view")` und als Push per `react.onEvent("lanmpView")`. Kommt 5 s lang nichts, steht „keine Daten vom Game-Script“ da. |
 | `session.lua` | Hauptschleife (`tick`): Status lesen, Nachrichten verarbeiten, Fremd-Aktionen anwenden, lokale Änderungen erfassen, Zeit, Anwesenheit, Gelände → Karten-Abgleich. |
 | `game_api.lua` | **Einzige** Datei mit Spiel-API-Aufrufen (Adapter). Jeder Aufruf läuft über `pcall` und wird für die Diagnose gezählt. |
 | `infra.lua` | Cache der Spieler-Infrastruktur; Bereichs-Abgleich → Bau-Operation; Positions-Identifikation. |
@@ -56,7 +56,7 @@ Module werden mit `require "/lanmp/x.lua"` geladen (Pfad relativ zum `content`-O
 | Determinismus-Test | `api.cmd.debug.makeGamePerformSimulationStepsCmd`, `api.engine.getEntitiesWithComponent` (ohne Filter), Komponenten `TRANSPORT_VEHICLE`, `SIM_PERSON` (`targetOrAtEntity`, `happiness`), `TOWN_BUILDING` (`level`, `timeBuilt`), `INDUSTRY` (`level`, `upgradeProgress`, `closureTimeStamp`, `stockList`), `STOCK_LIST` (`thrownAwayCargo`) |
 | Austausch | `app.saveUserdata`, `app.loadUserdata`, `app.removeUserdata`, `app.getUserDataFolder` |
 | Zustand im Spielstand | `state:subscribeToEvent`, `state:set/get`, `api.cmd.makeScriptingSendEventCmd` |
-| Oberfläche | `ug_require "::/gui/main/react.lua"`, `builtin.lua`, `game_bar_widgets.tl`, `mod_entry_point.tl`, `react.RegisterPluginRecipe/useState/onStepTimer/onEvent`, `api.gui.fireReactEvent`, `api.gui.fireGuiScriptEvent` |
+| Oberfläche | `ug_require "::/gui/main/react.lua"`, `builtin.lua`, `game_bar_widgets.tl`, `react.RegisterPluginRecipe/useState/onStepTimer/onEvent`, `api.gui.fireReactEvent`, `api.gui.fireGuiScriptEvent` |
 
 **Nicht in der Referenz – deshalb nicht benutzt:** einzelne Geländehöhen setzen (`GridVec2f` hat nur
 `new` und `at`; `makeWorldReplaceTerrainCmd` ersetzt das ganze Gelände wie im Karteneditor),

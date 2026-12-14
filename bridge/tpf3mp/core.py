@@ -33,11 +33,17 @@ import time
 import uuid
 from collections import deque
 
+from . import __version__
+
 HOST_PID = "p1"
 SAVE_NAME = "lanmp_sync"
 
 # Nachrichten, die nur die Mod des Gastgebers senden darf
 HOST_ONLY = {"time"}
+# Nachrichten, die nur die Mod im Spiel schickt (nicht die Lobby im Browser):
+# daran sieht die Bridge, dass die Mod eines Spielers läuft.
+MOD_MESSAGES = {"hello", "presence", "sync_check", "op", "ack", "dettest_result", "saved"}
+MOD_TIMEOUT = 10.0           # so lange ohne Nachricht der Mod gilt sie als getrennt
 KNOWN_OPS = {"build", "fleet"}
 
 COLORS = [
@@ -103,6 +109,9 @@ class Player:
         self.save_mtime = None       # Zeitpunkt des übertragenen Spielstands
         self.files_sent = False
         self.mod_seen = False
+        self.mod_last = None         # Zeitpunkt der letzten Nachricht der Mod
+        self.mod_version = None
+        self.mod_lost = False        # "antwortet nicht mehr" schon gemeldet
         self.mismatches = 0
         self.drift = None
         self.last_check = None
@@ -121,16 +130,25 @@ class Player:
             return "wartet auf Karte"
         return "Lobby – bereit" if self.ready else "Lobby"
 
-    def to_dict(self):
+    def mod_state(self, now):
+        """'verbunden', 'getrennt' (war da, schweigt seit MOD_TIMEOUT) oder 'fehlt' (nie gesehen)."""
+        if self.mod_last is None:
+            return "fehlt"
+        return "verbunden" if now - self.mod_last <= MOD_TIMEOUT else "getrennt"
+
+    def to_dict(self, now=None):
+        now = time.time() if now is None else now
         return {"id": self.pid, "name": self.name, "connected": self.connected, "active": self.active,
                 "color": self.color, "ready": self.ready,
-                "state": self.state(), "drift": self.drift}
+                "state": self.state(), "drift": self.drift,
+                "mod": self.mod_state(now) if self.connected else "fehlt", "modVersion": self.mod_version}
 
 
 class HostCore:
     def __init__(self, host_name="Gastgeber", players_file=None, clock=time.time, on_log=None, lobby=False,
-                 world_sync_minutes=0):
+                 world_sync_minutes=0, bridge_version=__version__):
         self.clock = clock
+        self.bridge_version = bridge_version
         self.on_log = on_log
         self.players_file = players_file
         self.names = {}              # name -> pid (dauerhaft)
@@ -212,7 +230,8 @@ class HostCore:
             self.on_log(text)
 
     def player_list(self):
-        res = [p.to_dict() for p in sorted(self.players.values(), key=lambda p: p.pid)]
+        now = self.clock()
+        res = [p.to_dict(now) for p in sorted(self.players.values(), key=lambda p: p.pid)]
         if not self.started:
             for d in res:
                 if d["id"] == HOST_PID:
@@ -287,6 +306,8 @@ class HostCore:
         p.active = False
         p.ready = False
         p.mismatches = 0
+        p.mod_last = None            # die Mod meldet sich gleich neu (hello)
+        p.mod_lost = False
         self.players[pid] = p
         self._save_names()
         self.log(f"{name} ({pid}) ist beigetreten")
@@ -471,7 +492,40 @@ class HostCore:
         if p is None or not p.connected:
             return []
         t = msg.get("t")
+        if t in MOD_MESSAGES:
+            self._mod_alive(p, msg)
+        return self._handle(p, sender, msg, t)
 
+    def _mod_alive(self, p, msg):
+        """Die Mod dieses Spielers hat sich gemeldet: Lebenszeichen merken und
+        das erste Melden (bzw. das Wiederkommen) im Protokoll vermerken.
+        Nur für Anzeige und Protokoll: es entstehen keine Nachrichten (die
+        Lobby des Gastgebers liest den Zustand direkt, die der Mitspieler mit
+        der nächsten Spielerliste)."""
+        first = p.mod_last is None
+        back = p.mod_lost
+        p.mod_last = self.clock()
+        p.mod_lost = False
+        if msg.get("t") == "hello" and msg.get("modVersion"):
+            p.mod_version = str(msg.get("modVersion"))
+        if not (first or back):
+            return
+        version = f" (Mod {p.mod_version})" if p.mod_version else ""
+        self.log(f"Mod von {p.name} {'wieder ' if back else ''}verbunden{version} – Spiel und Bridge sprechen miteinander")
+        if p.mod_version and self.bridge_version and p.mod_version != self.bridge_version:
+            self.log(f"Achtung: Mod {p.mod_version} und Bridge {self.bridge_version} von {p.name} "
+                     "haben verschiedene Versionen – bitte beide aus demselben Release nehmen")
+
+    def _check_mods(self):
+        """Mods, die seit MOD_TIMEOUT schweigen, einmal als getrennt melden."""
+        now = self.clock()
+        lost = [p for p in self.players.values()
+                if p.connected and p.mod_last is not None and not p.mod_lost and now - p.mod_last > MOD_TIMEOUT]
+        for p in lost:
+            p.mod_lost = True
+            self.log(f"Mod von {p.name} antwortet nicht mehr (Spiel beendet, im Menü oder hängt?)")
+
+    def _handle(self, p, sender, msg, t):
         if t == "op":
             reason = self._validate(p, msg)
             if reason:
@@ -596,6 +650,10 @@ class HostCore:
 
     def tick(self):
         """Regelmäßig von der Netzwerkschicht aufgerufen."""
+        self._check_mods()
+        return self._tick()
+
+    def _tick(self):
         if self.dettest:
             d = self.dettest
             if self.clock() - d["at"] > DETTEST_TIMEOUTS.get(d["phase"], 600.0):

@@ -6,7 +6,8 @@ dofile("tests/lua/setup.lua")
 local json = require "/lanmp/json.lua"
 
 local t = 0
-local files, cmds = {}, {}
+local files, cmds, pushes = {}, {}, {}
+local lanmpDir = false     -- gibt es den Ordner "lanmp" schon? (legt die Bridge an)
 local function strict(name, tbl)
   return setmetatable(tbl, { __index = function(_, k) error("nicht nachgebaut: " .. name .. "." .. tostring(k), 2) end })
 end
@@ -44,6 +45,7 @@ api = strict("api", {
       getHeightAboveTerrain = function() return 500 end },
     mouse = { hasTerrainPosition = function() return false end },
     mission = { setZoneCircle = function() end, removeZone = function() end },
+    fireReactEvent = function(name, param) pushes[#pushes + 1] = { name = name, param = param } end,
   }),
   cmd = strict("api.cmd", {
     makeScriptingSendEventCmd = function(src, id, name, param)
@@ -55,7 +57,11 @@ api = strict("api", {
 })
 
 app = strict("app", {
-  saveUserdata = function(dir, name, tbl) files[dir .. "/" .. name] = json.decode(json.encode(tbl)) end,
+  saveUserdata = function(dir, name, tbl)
+    -- so meldet sich das Spiel, wenn es den Ordner (noch) nicht gibt
+    if dir == "lanmp" and not lanmpDir then error("The directory you trying to access is not available or invalid") end
+    files[dir .. "/" .. name] = json.decode(json.encode(tbl))
+  end,
   loadUserdata = function(dir, name) return files[dir .. "/" .. name] end,
   removeUserdata = function(dir, name) files[dir .. "/" .. name] = nil end,
   getUserDataFolder = function() return "C:/Steam/userdata/1/3493540/local" end,
@@ -104,9 +110,26 @@ local stateRO = { get = function() return stored end }
 local v = script.guiHandleEvent({}, stateRO, {}, "", "lanmp_ui", "view", nil)
 check(type(v) == "table" and v.bridge == false, "Ansicht vor dem Start")
 
+-- Spielstart vor der Bridge: der Ordner "lanmp" fehlt noch
 for _ = 1, 30 do t = t + 0.1; script.guiUpdate({}, stateRO, {}) end
+local function logged(s)
+  for _, l in ipairs(logs) do if l:find(s, 1, true) then return true end end
+  return false
+end
+check(files["lanmp/probe"] == nil and logged("Kann nicht in den Ordner lanmp schreiben"),
+  "fehlender Ordner lanmp wird gemeldet")
+local last = pushes[#pushes]
+check(last and last.name == "lanmpView" and type(last.param) == "table" and last.param.exchangeOk == false,
+  "Spielleiste bekommt die Daten per fireReactEvent (mit Hinweis auf den Ordner)")
+local n = #pushes
+for _ = 1, 10 do t = t + 0.1; script.guiUpdate({}, stateRO, {}) end
+check(#pushes - n == 2, "Daten gehen alle 0,5 s an die Spielleiste")
+
+-- Bridge legt den Ordner an: die Mod schreibt innerhalb weniger Sekunden
+lanmpDir = true
+for _ = 1, 35 do t = t + 0.1; script.guiUpdate({}, stateRO, {}) end
 local probe = files["lanmp/probe"]
-check(probe ~= nil, "probe wird mit app.saveUserdata geschrieben")
+check(probe ~= nil and logged("Austausch funktioniert jetzt"), "probe wird nachgeholt, sobald der Ordner da ist")
 local info = probe and json.decode(probe.json) or {}
 check(info.saveGames and info.saveGames[1] == "meine_karte", "probe enthält die Spielstandnamen")
 check(info.userDataFolder == "C:/Steam/userdata/1/3493540/local", "probe enthält den Userdata-Ordner")
@@ -208,6 +231,11 @@ script2.guiUpdate({}, { get = function() return { lanmp = { dettest = { id = "x"
 local paused = false
 for i = before + 1, #cmds do if cmds[i].kind == "speed" and cmds[i].s == 0 then paused = true end end
 check(paused, "Spielstand mit Test-Auftrag: Pause schon beim ersten guiUpdate")
+
+pushes = {}
+script.guiHandleEvent({}, stateRO, {}, "", "lanmp_ui", "diagnose", nil)
+check(pushes[1] and pushes[1].name == "lanmpDiag" and type(pushes[1].param) == "table",
+  "Diagnose-Ergebnis geht auch per fireReactEvent an die Leiste")
 
 local errs = {}
 for _, l in ipairs(logs) do

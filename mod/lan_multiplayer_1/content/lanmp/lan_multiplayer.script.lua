@@ -7,8 +7,11 @@
 -- GUI-Zustand (guiUpdate/guiHandleEvent): hier läuft die eigentliche Mod
 -- (Session), weil dort Befehle mit Rückmeldung gesendet, Bauwerkzeug-
 -- Ereignisse ("builder.proposalApply") empfangen und Kamera/Maus gelesen
--- werden. Die Oberfläche (lanmp_ui.script) fragt ihre Daten per
--- api.gui.fireGuiScriptEvent("lanmp_ui", …) hier ab.
+-- werden. Die Oberfläche (lanmp_ui.script) bekommt ihre Daten auf zwei Wegen:
+-- sie fragt per api.gui.fireGuiScriptEvent("lanmp_ui", "view") hier nach, und
+-- dieses Skript schickt sie ihr zusätzlich alle 0,5 s per
+-- api.gui.fireReactEvent("lanmpView", …). Im Spiel (v0.5.4) kam über den
+-- ersten Weg nichts an ("LAN-MP: lädt"); welcher Weg trägt, zeigt die Tafel.
 
 local Session = require "/lanmp/session.lua"
 local GameApi = require "/lanmp/game_api.lua"
@@ -17,6 +20,11 @@ local Exchange = require "/lanmp/exchange.lua"
 local session = nil
 local disabled = false
 local firstGuiUpdate = nil
+local VIEW_EVENT = "lanmpView"     -- Daten für die Spielleiste (react.onEvent)
+local DIAG_EVENT = "lanmpDiag"     -- Ergebnis des Diagnose-Knopfs
+local PUSH_INTERVAL = 0.5
+local lastPush = nil
+local uiEvents = 0                 -- angekommene "lanmp_ui"-Ereignisse der Oberfläche
 
 local function copy(t)
 	if type(t) ~= "table" then return t end
@@ -35,10 +43,14 @@ local function createSession(stateRO)
 		store = copy(persisted or {}),
 		config = {},
 	})
-	local okTest, err = session.ex:selfTest()
-	if not okTest then session:log("Austausch über app.saveUserdata gestört: " .. tostring(err)) end
-	session:writeProbe()
-	session:log("Mod geladen, Austausch im Userdata-Ordner: " .. tostring(session.userDataFolder) .. "/lanmp")
+	-- Klappt das Schreiben nicht (Ordner "lanmp" fehlt noch), meldet
+	-- writeProbe das und versucht es in Session:tick alle paar Sekunden erneut.
+	if session:writeProbe() then
+		local okTest, err = session.ex:selfTest()
+		if not okTest then session:log("Austausch über app.saveUserdata gestört: " .. tostring(err)) end
+	end
+	local folder = tostring(session.userDataFolder or "?"):gsub("[/\\]+$", "")
+	session:log("Mod " .. Session.VERSION .. " geladen, Austauschordner: " .. folder .. "/lanmp")
 end
 
 -- Befehle der Oberfläche
@@ -53,6 +65,26 @@ local uiActions = {
 	diagnose = function() return GameApi.diagnose() end,
 	dettest = function() session:requestDettest() end,
 }
+
+local function currentView(now)
+	local v
+	if session == nil then
+		v = { bridge = false, starting = not disabled, failed = disabled }
+	else
+		v = session:viewModel(now)
+	end
+	v.uiEvents = uiEvents
+	return v
+end
+
+-- Daten an die Spielleiste schicken (unabhängig davon, ob deren Abfrage
+-- über fireGuiScriptEvent eine Antwort bekommt)
+local function pushView(now)
+	if lastPush ~= nil and now - lastPush < PUSH_INTERVAL then return end
+	lastPush = now
+	local ok, v = pcall(currentView, now)
+	if ok then GameApi.pushUi(VIEW_EVENT, v) end
+end
 
 local script = {}
 
@@ -69,8 +101,9 @@ function script.handleEvent(userParams, state, src, id, name, param)
 end
 
 function script.guiUpdate(userParams, stateRO, guiState)
-	if disabled then return end
 	local now = GameApi.clock()
+	pushView(now)
+	if disabled then return end
 	if session == nil then
 		if firstGuiUpdate == nil then
 			-- Determinismus-Test im Spielstand: sofort anhalten, nicht erst nach
@@ -100,7 +133,18 @@ function script.guiHandleEvent(userParams, stateRO, guiState, src, id, name, par
 	if id == "lanmp_ui" then
 		local action = uiActions[name]
 		if not action then return nil end
-		if session == nil then return name == "view" and { bridge = false, starting = not disabled } or nil end
+		uiEvents = uiEvents + 1
+		if uiEvents == 1 then GameApi.log("[LAN-MP] Oberfläche erreicht das Game-Script (erstes lanmp_ui-Ereignis: " .. tostring(name) .. ")") end
+		if name == "view" then
+			local ok, v = pcall(currentView, GameApi.clock())
+			return ok and v or nil
+		end
+		if name == "diagnose" then
+			local ok, res = pcall(action, param)
+			if ok then GameApi.pushUi(DIAG_EVENT, res); return res end
+			return nil
+		end
+		if session == nil then return nil end
 		local ok, res = pcall(action, param)
 		if ok then return res end
 		GameApi.log("[LAN-MP] UI-Fehler: " .. tostring(res))

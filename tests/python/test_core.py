@@ -306,6 +306,56 @@ def fingerprint(slot, edges=10, vpos=None, oh=5):
 
 
 
+class ModLivenessTest(unittest.TestCase):
+    """Bridge und Lobby zeigen, ob die Mod im Spiel wirklich verbunden ist –
+    das lässt sich auch allein, ohne Mitspieler, prüfen."""
+
+    def setUp(self):
+        self.clock = Clock()
+        self.lines = []
+        self.core = HostCore("Anna", clock=self.clock, on_log=self.lines.append, bridge_version="0.5.5")
+
+    def host(self):
+        return next(p for p in self.core.player_list() if p["id"] == HOST_PID)
+
+    def test_missing_until_hello(self):
+        self.assertEqual(self.host()["mod"], "fehlt")
+        self.core.handle(HOST_PID, {"t": "hello", "modVersion": "0.5.5", "active": True})
+        self.assertEqual(self.host()["mod"], "verbunden")
+        self.assertEqual(self.host()["modVersion"], "0.5.5")
+        self.assertTrue(any("Mod von Anna verbunden (Mod 0.5.5)" in line for line in self.lines))
+        self.assertFalse(any("Achtung" in line for line in self.lines))
+
+    def test_silence_and_return(self):
+        self.core.handle(HOST_PID, {"t": "hello", "modVersion": "0.5.5"})
+        for _ in range(5):
+            self.clock.t += 2
+            self.core.handle(HOST_PID, {"t": "presence"})
+            self.core.tick()
+        self.assertEqual(self.host()["mod"], "verbunden")
+        self.clock.t += 11
+        self.core.tick()
+        self.core.tick()
+        self.assertEqual(self.host()["mod"], "getrennt")
+        self.assertEqual(sum("antwortet nicht mehr" in line for line in self.lines), 1)
+        self.core.handle(HOST_PID, {"t": "presence"})
+        self.assertEqual(self.host()["mod"], "verbunden")
+        self.assertTrue(any("wieder verbunden" in line for line in self.lines))
+
+    def test_version_mismatch_is_reported(self):
+        self.core.handle(HOST_PID, {"t": "hello", "modVersion": "0.5.3"})
+        self.assertTrue(any("Achtung: Mod 0.5.3 und Bridge 0.5.5" in line for line in self.lines))
+
+    def test_lobby_messages_do_not_count(self):
+        pid, _, _ = self.core.join("Ben")
+        self.core.handle(pid, {"t": "chat", "text": "hallo"})
+        ben = next(p for p in self.core.player_list() if p["id"] == pid)
+        self.assertEqual(ben["mod"], "fehlt")
+        self.core.handle(pid, {"t": "hello", "modVersion": "0.5.5"})
+        ben = next(p for p in self.core.player_list() if p["id"] == pid)
+        self.assertEqual(ben["mod"], "verbunden")
+
+
 class LobbyTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

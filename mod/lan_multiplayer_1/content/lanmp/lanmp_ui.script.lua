@@ -11,11 +11,15 @@
 -- Bausteine, die auch die Plugins des Spiels dort benutzen (BoxLayout,
 -- Component, TextView, Button).
 --
--- Die Daten kommen vom Game-Script (lan_multiplayer.script), abgefragt mit
--- api.gui.fireGuiScriptEvent("lanmp_ui", "view") – laut Referenz kann ein
--- guiHandleEvent darauf einen Wert zurückgeben. Knöpfe schicken ebenso
--- "lanmp_ui"-Ereignisse (ready, start, resync, chat, jump, follow, diagnose,
--- dettest).
+-- Die Daten kommen vom Game-Script (lan_multiplayer.script) auf zwei Wegen:
+--   * Abfrage mit api.gui.fireGuiScriptEvent("lanmp_ui", "view") – laut
+--     Referenz kann ein guiHandleEvent darauf einen Wert zurückgeben;
+--   * das Game-Script schickt sie alle 0,5 s selbst mit
+--     api.gui.fireReactEvent("lanmpView", …), hier empfangen mit react.onEvent.
+-- Im Spiel kam über die Abfrage allein nichts an ("LAN-MP: lädt"). Kommt auf
+-- keinem Weg etwas, meldet die Leiste das nach NO_DATA_AFTER Sekunden.
+-- Knöpfe schicken "lanmp_ui"-Ereignisse (ready, start, resync, chat, jump,
+-- follow, diagnose, dettest).
 
 local react = ug_require "::/gui/main/react.lua"
 local builtin = ug_require "::/gui/main/builtin.lua"
@@ -27,10 +31,27 @@ local function ask(name, param)
 	return nil
 end
 
+local VIEW_EVENT = "lanmpView"
+local DIAG_EVENT = "lanmpDiag"
+local NO_DATA_AFTER = 5           -- s ohne Daten, bis die Leiste das meldet
+
+-- Liefert die Daten und ob seit NO_DATA_AFTER Sekunden nichts gekommen ist.
 local function useView()
 	local view = react.useState(ask("view"))
-	react.onStepTimer(function() view:set(ask("view")) end, 0.5)
-	return view:old()
+	local waited = react.useState(0)
+	local function got(v)
+		if type(v) ~= "table" then return false end
+		view:set(v)
+		if waited:old() ~= 0 then waited:set(0) end
+		return true
+	end
+	react.onEvent(VIEW_EVENT, function(_, param) got(param) end)
+	react.onStepTimer(function()
+		if not got(ask("view")) and view:old() == nil and waited:old() < NO_DATA_AFTER then
+			waited:set(waited:old() + 0.5)
+		end
+	end, 0.5)
+	return view:old(), waited:old() >= NO_DATA_AFTER
 end
 
 local function text(s, key)
@@ -59,9 +80,13 @@ local function money(v)
 	return ok and s or tostring(math.floor(v))
 end
 
-local function statusLine(v)
-	if not v then return "LAN-MP: lädt …" end
-	if not v.bridge then return "LAN-MP: Bridge nicht verbunden" end
+local function statusLine(v, noData)
+	if not v then
+		return noData and "LAN-MP: keine Daten vom Game-Script" or "LAN-MP: lädt …"
+	end
+	if v.failed then return "LAN-MP: Start fehlgeschlagen (siehe Spiel-Log)" end
+	if v.exchangeOk == false then return "LAN-MP: Ordner lanmp nicht beschreibbar – Bridge starten" end
+	if not v.bridge then return v.starting and "LAN-MP: startet …" or "LAN-MP: Bridge nicht verbunden" end
 	if not v.started then return "LAN-MP: verbinde …" end
 	if not v.lobbyStarted then return "LAN-MP: Lobby" end
 	if not v.active then return "LAN-MP: Karte wird abgeglichen" end
@@ -105,8 +130,8 @@ local function diagRows(list)
 	return rows
 end
 
-local function windowContent(v, diag, onDiag)
-	local children = { text(statusLine(v), "status") }
+local function windowContent(v, diag, onDiag, noData)
+	local children = { text(statusLine(v, noData), "status") }
 	if v and v.bridge then
 		children[#children + 1] = text((v.company or "Gemeinsames Unternehmen") .. "   Kasse: " .. money(v.money) ..
 			"   Fahrzeuge: " .. tostring(v.vehicles or 0), "company")
@@ -156,6 +181,14 @@ local function windowContent(v, diag, onDiag)
 		if v and v.userDataFolder then
 			children[#children + 1] = text("Austauschordner: " .. v.userDataFolder .. "/lanmp", "folder")
 		end
+		if v and v.probeError then
+			children[#children + 1] = text("Schreiben dort: " .. tostring(v.probeError), "probeErr")
+		end
+		if v then
+			-- Zählt die "lanmp_ui"-Ereignisse, die beim Game-Script angekommen sind:
+			-- bleibt das 0, erreichen auch die Knöpfe das Game-Script nicht.
+			children[#children + 1] = text("Ereignisse der Leiste beim Game-Script: " .. tostring(v.uiEvents or "?"), "uiev")
+		end
 		children[#children + 1] = button("Diagnose", onDiag, "diagnose")
 	end
 	if diag then
@@ -175,8 +208,9 @@ local LanmpGameBarPlugin = react.RegisterPluginRecipe(game_bar_widgets.GameBarIn
 	"LanmpGameBarPlugin", function()
 		local open = react.useState(false)
 		local diag = react.useState(nil)
-		local v = useView()
-		local toggle = button(statusLine(v), function() open:set(not open:old()) end, "lanmpOpen")
+		local v, noData = useView()
+		react.onEvent(DIAG_EVENT, function(_, param) if type(param) == "table" then diag:set(param) end end)
+		local toggle = button(statusLine(v, noData), function() open:set(not open:old()) end, "lanmpOpen")
 		if not open:old() then
 			return builtin.BoxLayout{
 				orientation = builtin.type.Orientation.Horizontal,
@@ -189,7 +223,10 @@ local LanmpGameBarPlugin = react.RegisterPluginRecipe(game_bar_widgets.GameBarIn
 				toggle,
 				builtin.Component{
 					meta = { localKey = "lanmpPanel" },
-					layout = windowContent(v, diag:old(), function() diag:set(ask("diagnose")) end),
+					layout = windowContent(v, diag:old(), function()
+						local d = ask("diagnose")
+						if d ~= nil then diag:set(d) end
+					end, noData),
 				},
 			},
 		}
