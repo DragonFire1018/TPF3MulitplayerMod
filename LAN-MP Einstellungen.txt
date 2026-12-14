@@ -1,0 +1,20 @@
+# Einstellungen der LAN-Bridge (TPF3 LAN-Multiplayer)
+#
+# Nur ausfuellen, wenn die Bridge etwas nicht selbst findet. Ein Eintrag hier
+# hat Vorrang vor der automatischen Suche. Zeilen mit # werden ignoriert.
+# Pfade so eintragen, wie sie im Explorer oben in der Adresszeile stehen
+# (ohne Anfuehrungszeichen, \ ist in Ordnung).
+
+# Userdata-Ordner von Transport Fever 3: der Ordner "local", in dem auch
+# "mods" liegt. Beispiel:
+#   userdata = C:\Program Files (x86)\Steam\userdata\<ID>\3493540\local
+userdata =
+
+# Spielstand-Ordner (nur noetig, wenn die Bridge ihn nicht selbst findet)
+spielstaende =
+
+# Dein Spielername (sonst der Windows-Benutzername)
+name =
+
+# Nur beim Beitreten: IP des Gastgebers (sonst Auswahl in der Lobby)
+host =

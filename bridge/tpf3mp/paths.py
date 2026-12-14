@@ -3,8 +3,8 @@
 * Austauschordner: "<Userdata>/lanmp". Die Mod schreibt dort mit
   app.saveUserdata die Datei "probe" (darin auch app.getUserDataFolder()).
   Gesucht wird unter Steam/userdata/<id>/3493540/local/ (Steam-App 3493540);
-  sonst gibt man den Userdata-Ordner mit --userdata an – die Mod zeigt ihn im
-  Fenster "LAN Multiplayer" an.
+  sonst gibt man den Userdata-Ordner mit --userdata an (oder wählt ihn beim
+  Start aus) – die Mod zeigt ihn in der Tafel "LAN Multiplayer" an.
 * Spielstand-Ordner: die Mod meldet in "probe" die Namen der vorhandenen
   Spielstände (app.findAllSavegames). Die Bridge sucht im Userdata-Ordner den
   Ordner, der Dateien mit diesen Namen enthält. Alternativ --save-dir.
@@ -18,6 +18,10 @@ import sys
 APP_ID = "3493540"
 EXCHANGE_SUBDIR = "lanmp"
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".tpf3mp_bridge.json")
+
+# Einstellungsdatei zum Selbst-Ausfüllen, neben den Startdateien (.bat/.sh)
+SETTINGS_NAME = "LAN-MP Einstellungen.txt"
+SETTINGS_KEYS = ("userdata", "spielstaende", "name", "host")
 
 
 def steam_roots():
@@ -37,20 +41,43 @@ def steam_roots():
         roots.append(os.path.expanduser("~/Library/Application Support/Steam"))
     else:
         roots += [os.path.expanduser("~/.steam/steam"), os.path.expanduser("~/.local/share/Steam")]
+    return _unique_dirs(roots)
+
+
+def _same_key(path):
+    # Windows: Groß-/Kleinschreibung und / vs \ sind egal. Die Registry nennt
+    # Steam meist "c:/program files (x86)/steam", die Umgebungsvariable
+    # "C:\Program Files (x86)\Steam" – das ist derselbe Ordner.
+    return os.path.normcase(os.path.realpath(os.path.normpath(path)))
+
+
+def _unique_dirs(paths):
     seen, res = set(), []
-    for r in roots:
-        r = os.path.normpath(r)
-        if r not in seen and os.path.isdir(r):
-            seen.add(r)
-            res.append(r)
+    for p in paths:
+        p = os.path.normpath(p)
+        key = _same_key(p)
+        if key not in seen and os.path.isdir(p):
+            seen.add(key)
+            res.append(p)
     return res
 
 
-def candidate_userdata_dirs():
-    res = []
-    for root in steam_roots():
-        res += glob.glob(os.path.join(root, "userdata", "*", APP_ID, "local"))
-    return res
+def candidate_userdata_dirs(roots=None):
+    found = []
+    for root in (steam_roots() if roots is None else roots):
+        found += glob.glob(os.path.join(root, "userdata", "*", APP_ID, "local"))
+    return _unique_dirs(found)
+
+
+def _has_mod(userdata):
+    return os.path.isdir(os.path.join(userdata, "mods", "lan_multiplayer_1"))
+
+
+def _mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0
 
 
 def _probe_mtime(userdata):
@@ -64,13 +91,28 @@ def _probe_mtime(userdata):
     return best
 
 
-def find_userdata_dir():
+def find_userdata_by_probe(cands=None):
     """Userdata-Ordner, in dem die Mod zuletzt ihre probe-Datei geschrieben hat."""
-    cands = candidate_userdata_dirs()
+    cands = candidate_userdata_dirs() if cands is None else cands
     with_probe = [(t, d) for d in cands if (t := _probe_mtime(d)) is not None]
-    if with_probe:
-        return max(with_probe)[1]
-    return cands[0] if len(cands) == 1 else None
+    return max(with_probe)[1] if with_probe else None
+
+
+def find_userdata_dir(cands=None):
+    """Userdata-Ordner von TF3 (Steam/userdata/<id>/3493540/local).
+
+    Reihenfolge bei mehreren Steam-Konten: der Ordner, in dem die Mod zuletzt
+    ihre probe-Datei geschrieben hat; sonst der mit der Mod unter
+    mods/lan_multiplayer_1; sonst der zuletzt geänderte."""
+    cands = candidate_userdata_dirs() if cands is None else cands
+    if not cands:
+        return None
+    by_probe = find_userdata_by_probe(cands)
+    if by_probe:
+        return by_probe
+    with_mod = [d for d in cands if _has_mod(d)]
+    pool = with_mod or cands
+    return max(pool, key=lambda d: (_mtime(os.path.join(d, "mods")), _mtime(d)))
 
 
 def exchange_dir(userdata):
@@ -109,3 +151,69 @@ def save_config(cfg):
             json.dump(cfg, f, indent=1, ensure_ascii=False)
     except OSError:
         pass
+
+
+# Einstellungsdatei ---------------------------------------------------------------
+#
+# Einfaches "schluessel = wert" pro Zeile, # leitet Kommentare ein. Kein JSON,
+# damit Windows-Pfade mit \ so eingetragen werden können, wie sie im
+# Explorer stehen.
+
+def settings_path():
+    """LAN-MP Einstellungen.txt im Paketordner (über bridge/)."""
+    here = os.path.dirname(os.path.abspath(__file__))           # .../bridge/tpf3mp
+    return os.path.join(os.path.dirname(os.path.dirname(here)), SETTINGS_NAME)
+
+
+def _read_text(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):              # Editor: UTF-8 mit/ohne BOM oder ANSI
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def load_settings(path=None):
+    """Eingetragene Werte (leere Einträge fehlen). Unbekannte Schlüssel werden ignoriert."""
+    path = path or settings_path()
+    try:
+        text = _read_text(path)
+    except OSError:
+        return {}
+    res = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip().lower()
+        value = value.strip().strip('"').strip("'").strip()
+        if key in SETTINGS_KEYS and value and key not in res:
+            res[key] = value
+    return res
+
+
+def save_setting(key, value, path=None):
+    """Trägt einen Wert ein (ersetzt die erste Zeile "key =" oder hängt sie an)."""
+    path = path or settings_path()
+    try:
+        lines = _read_text(path).splitlines()
+    except OSError:
+        lines = []
+    newline = f"{key} = {value}"
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped.startswith("#") and "=" in stripped and stripped.split("=", 1)[0].strip().lower() == key:
+            lines[i] = newline
+            break
+    else:
+        lines.append(newline)
+    try:
+        with open(path, "w", encoding="utf-8", newline="\r\n" if sys.platform.startswith("win") else None) as f:
+            f.write("\n".join(lines) + "\n")
+        return True
+    except OSError:
+        return False

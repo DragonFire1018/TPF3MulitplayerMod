@@ -17,14 +17,71 @@ from . import paths
 from .net import DEFAULT_WEB_PORT, ClientRuntime, HostRuntime
 
 
-def resolve_dirs(args, cfg):
-    userdata = args.userdata or paths.find_userdata_dir() or cfg.get("userdata")
-    save_dir = args.save_dir or cfg.get("save_dir")
+def normalize_userdata(path):
+    """Eingabe aufräumen: Anführungszeichen weg; wer ...\\local\\mods oder
+    ...\\local\\lanmp angibt, meint den Ordner darüber."""
+    if not path:
+        return path
+    path = os.path.normpath(path.strip().strip('"').strip("'").strip())
+    if os.path.basename(path).lower() in ("mods", paths.EXCHANGE_SUBDIR):
+        path = os.path.dirname(path)
+    return path
+
+
+def ask_userdata(cands, ask=input, out=print):
+    """Ordner im Konsolenfenster auswählen oder einfügen (nur interaktiv)."""
+    out("Der TF3-Userdata-Ordner wurde nicht eindeutig gefunden.")
+    for i, d in enumerate(cands, 1):
+        out(f"  {i}) {d}")
+    out('Nummer wählen oder den Ordner einfügen (der Ordner "local", in dem auch "mods" liegt),')
+    out(r'z.B. C:\Program Files (x86)\Steam\userdata\<ID>\3493540\local')
+    try:
+        answer = ask("> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if answer.isdigit() and 1 <= int(answer) <= len(cands):
+        return cands[int(answer) - 1]
+    return normalize_userdata(answer) or None
+
+
+def resolve_dirs(args, cfg, interactive=False, ask=input, out=print, settings=None, settings_file=None):
+    """Userdata- und Spielstand-Ordner bestimmen.
+
+    Vorrang: --userdata, dann "LAN-MP Einstellungen.txt", dann der Ordner mit
+    der frischesten probe-Datei der Mod, dann der gemerkte Ordner, dann die
+    beste Vermutung unter Steam; zuletzt (im Konsolenfenster) nachfragen –
+    die Antwort wird in die Einstellungsdatei eingetragen."""
+    settings = paths.load_settings() if settings is None else settings
+    settings_file = settings_file or paths.settings_path()
+    from_file = normalize_userdata(settings.get("userdata"))
+    remembered = normalize_userdata(cfg.get("userdata"))
     problems = []
+    if args.userdata:
+        userdata = normalize_userdata(args.userdata)
+    elif from_file:
+        userdata = from_file
+        if not os.path.isdir(userdata):
+            problems.append(f'Der Ordner aus "{paths.SETTINGS_NAME}" (userdata = {userdata}) existiert nicht. '
+                            "Bitte dort korrigieren oder die Zeile leeren, dann sucht die Bridge selbst.")
+            return userdata, None, problems
+    else:
+        userdata = paths.find_userdata_by_probe() \
+            or (remembered if remembered and os.path.isdir(remembered) else None) or paths.find_userdata_dir()
+        if (not userdata or not os.path.isdir(userdata)) and interactive:
+            userdata = ask_userdata(paths.candidate_userdata_dirs(), ask=ask, out=out)
+            if userdata and os.path.isdir(userdata) and paths.save_setting("userdata", userdata, settings_file):
+                out(f'Gespeichert in "{settings_file}".')
+    save_dir = args.save_dir or settings.get("spielstaende") or cfg.get("save_dir")
     if not userdata or not os.path.isdir(userdata):
-        problems.append("TF3-Userdata-Ordner nicht gefunden. Bitte mit --userdata angeben, z.B.\n"
-                        r'   --userdata "C:\Program Files (x86)\Steam\userdata\<ID>\3493540\local"' "\n"
-                        "   (Die Mod zeigt den Ordner im Fenster \"LAN Multiplayer\" an.)")
+        cands = paths.candidate_userdata_dirs()
+        found = ("\n   Gefundene Steam-Ordner: " + ", ".join(cands)) if cands else \
+            "\n   Unter Steam wurde kein Ordner userdata\\<ID>\\3493540\\local gefunden."
+        problems.append("TF3-Userdata-Ordner nicht gefunden" +
+                        (f" ({userdata})" if userdata else "") +
+                        f'. Bitte in "{paths.SETTINGS_NAME}" eintragen (userdata = ...) oder mit --userdata angeben, z.B.\n'
+                        r'   userdata = C:\Program Files (x86)\Steam\userdata\<ID>\3493540\local' "\n"
+                        '   (der Ordner "local", in dem auch "mods" liegt; die Mod zeigt ihn in der Tafel '
+                        '"LAN Multiplayer" an)' + found)
     if save_dir and not os.path.isdir(save_dir):
         problems.append(f"Spielstand-Ordner {save_dir} existiert nicht.")
     return userdata, save_dir, problems
@@ -54,12 +111,15 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     cfg = paths.load_config()
-    userdata, save_dir, problems = resolve_dirs(args, cfg)
+    settings = paths.load_settings()
+    userdata, save_dir, problems = resolve_dirs(args, cfg, interactive=sys.stdin.isatty(), settings=settings)
     if problems:
         for pr in problems:
             print("FEHLER: " + pr)
         return 2
-    name = args.name or cfg.get("name") or os.environ.get("USERNAME") or os.environ.get("USER") or "Spieler"
+    if args.cmd == "join" and not args.host and settings.get("host"):
+        args.host = settings["host"]
+    name = args.name or settings.get("name") or cfg.get("name") or os.environ.get("USERNAME") or os.environ.get("USER") or "Spieler"
     cfg.update(userdata=userdata, name=name)
     if args.save_dir:
         cfg["save_dir"] = args.save_dir
@@ -68,6 +128,7 @@ def main(argv=None):
     exchange_dir = paths.exchange_dir(userdata)
     print(f"TPF3 LAN-Multiplayer Bridge {__version__}")
     print(f"  Spieler:      {name}")
+    print(f"  Userdata:     {userdata}")
     print(f"  Austausch:    {exchange_dir}")
     print(f"  Spielstände:  {save_dir or 'automatisch (über die Spielstandnamen der Mod)'}")
     print("  Beenden mit Strg+C\n")

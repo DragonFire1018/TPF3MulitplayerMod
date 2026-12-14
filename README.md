@@ -54,11 +54,22 @@ Ein neuer Release entsteht automatisch, sobald ein Pull Request in `main` gemerg
 
 **Reihenfolge beim ersten Mal:** erst das Spiel mit aktivierter Mod starten (Spielstand laden genügt), dann die Bridge. Die Mod legt über `app.saveUserdata` im Userdata-Ordner des Spiels den Unterordner `lanmp/` an und schreibt dort eine Datei `probe` mit dem Ordnerpfad und den Namen der vorhandenen Spielstände. Daran findet die Bridge den Austauschordner und den Spielstand-Ordner selbst.
 
-Findet sie ihn nicht (andere Steam-Installation, Linux …): Im Spiel zeigt die Tafel „LAN Multiplayer“ den Austauschordner an. Den Userdata-Ordner gibt man der Bridge einmal an – er wird gemerkt:
+Bei mehreren Steam-Konten nimmt sie das Konto, in dem die Mod unter `mods\lan_multiplayer_1` liegt.
 
-```bash
-python -m tpf3mp host --name Anna --userdata "C:\Program Files (x86)\Steam\userdata\<DeineID>\3493540\local"
-```
+**Findet sie den Ordner nicht**, gibt es drei Wege (der erste reicht):
+
+1. **`LAN-MP Einstellungen.txt`** neben den Startdateien mit dem Editor öffnen und den Ordner eintragen – so, wie er im Explorer oben in der Adresszeile steht, ohne Anführungszeichen:
+   ```
+   userdata = C:\Program Files (x86)\Steam\userdata\<DeineID>\3493540\local
+   ```
+   Gemeint ist der Ordner `local`, in dem auch `mods` liegt (wer `…\local\mods` einträgt, wird verstanden). Ein Eintrag dort hat immer Vorrang vor der Suche. In derselben Datei lassen sich auch `spielstaende`, `name` und (beim Beitreten) `host` festlegen. Achtung: Beim Ersetzen des Ordners durch eine neue Version die Datei vorher sichern.
+2. Die Bridge fragt im Konsolenfenster nach (Nummer wählen oder Ordner einfügen) und trägt die Antwort selbst in `LAN-MP Einstellungen.txt` ein.
+3. Auf der Kommandozeile:
+   ```bash
+   python -m tpf3mp host --name Anna --userdata "C:\Program Files (x86)\Steam\userdata\<DeineID>\3493540\local"
+   ```
+
+Den Ordner zeigt auch die Tafel „LAN Multiplayer“ im Spiel an.
 
 `--save-dir` braucht man nur, falls der Spielstand-Ordner nicht automatisch gefunden wird.
 
@@ -171,7 +182,8 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 
 ## Fehlerbehebung
 
-- **„LAN-MP: Bridge nicht verbunden“** in der Spielleiste → Bridge auf diesem PC starten; zeigt sie keinen Austauschordner an, `--userdata` auf den Ordner setzen, der in der Tafel als „Austauschordner“ steht (ohne `/lanmp`).
+- **„LAN-MP: Bridge nicht verbunden“** in der Spielleiste → Bridge auf diesem PC starten; zeigt sie keinen Austauschordner an, den Ordner, der in der Tafel als „Austauschordner“ steht (ohne `/lanmp`), in `LAN-MP Einstellungen.txt` bei `userdata =` eintragen.
+- **„TF3-Userdata-Ordner nicht gefunden“** beim Start der Bridge → siehe oben: Ordner in `LAN-MP Einstellungen.txt` eintragen. (Bis 0.5.3 fand die Bridge den Ordner nicht, wenn Steam doppelt erkannt wurde – über die Registry und über „Programme (x86)“ mit anderer Schreibweise.)
 - **Mitspieler findet den Gastgeber nicht** → `--host <IP des Gastgebers>` angeben (die IP zeigt die Gastgeber-Bridge beim Start an); Firewall prüfen.
 - **„Warte auf Spielstand lanmp_sync“** → beim Gastgeber im Spiel unter genau diesem Namen speichern; ggf. `--save-dir` angeben.
 - **„Aktion … konnte nicht angewendet werden“** → *Karte neu abgleichen*.
