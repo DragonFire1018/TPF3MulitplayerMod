@@ -42,7 +42,7 @@ SAVE_NAME = "lanmp_sync"
 HOST_ONLY = {"time"}
 # Nachrichten, die nur die Mod im Spiel schickt (nicht die Lobby im Browser):
 # daran sieht die Bridge, dass die Mod eines Spielers läuft.
-MOD_MESSAGES = {"hello", "presence", "sync_check", "op", "ack", "dettest_result", "saved"}
+MOD_MESSAGES = {"hello", "presence", "sync_check", "op", "ack", "applyResult", "dettest_result", "saved"}
 MOD_TIMEOUT = 10.0           # so lange ohne Nachricht der Mod gilt sie als getrennt
 KNOWN_OPS = {"build", "fleet"}
 

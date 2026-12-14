@@ -81,10 +81,10 @@ Dafür braucht es keinen Mitspieler: Spiel mit Mod laden, `LAN-MP Gastgeber.bat`
    - „Ordner lanmp nicht beschreibbar – Bridge starten“: die Bridge läuft nicht oder schaut in einen anderen Userdata-Ordner (sie zeigt ihren beim Start als `Userdata:` an).
    - „Bridge nicht verbunden“: die Mod kann schreiben, aber keine Bridge antwortet.
    - „keine Daten vom Game-Script“: das Game-Script der Mod läuft nicht. Steht im Spiel-Log eine Zeile mit `[LAN-MP]`?
-2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.5“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
-3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.5) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
+2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.6“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
+3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.6) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
 4. **Ordner `…\local\lanmp`:** dort liegen `probe.lua`, `status.lua` und kurzlebige `in_…`/`out_…`-Dateien.
-5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.5 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
+5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.6 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
 
 Was sich allein **nicht** prüfen lässt: das Übertragen von Bauten an andere PCs, den Karten-Abgleich und den Determinismus-Test. Dafür braucht es mindestens einen Mitspieler.
 
@@ -185,6 +185,7 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 
 - Einheit von `GAME_TIME.gameTime` (angenommen: Millisekunden).
 - Ob die Indizes der `old2new`-Zuordnung im Bau-Ergebnis bei 0 oder 1 beginnen (angenommen: 0).
+- Neue Straßen und Gleise beim Mitspieler: In 0.5.5 brach `makeWorldBuildProposalCmd` mit „Unknown exception“ ab. Die Straße kam dann nur über den Karten-Abgleich an, und der dauert. Seit 0.5.6 bekommt jede neue Kante Fahrspuren, Straßentyp und Stil aus ihrer Straßenvorlage (`streetTemplateRep`) sowie den Kantentyp „normal“. Neue Knoten und Kanten werden je Liste ab −1 nummeriert, und lehnt das Spiel das ab, wird ein gemeinsamer Zähler versucht. Welche Nummerierung das Spiel verlangt, ist offen. Die Diagnose zeigt die angenommene Variante als `buildIdMode:…`. Scheitert der Bau weiterhin, nennt die Fehlermeldung, was im Vorschlag steckte.
 - Fahrtrichtung von Signalen (nur über die Kantenrichtung abgeleitet).
 - Ob vom Spieler gesetzte Assets einen Besitzer tragen (sonst werden sie nicht als „vom Spieler gebaut“ erkannt).
 - Ob `app` (Speichern/Laden, Userdata) im GUI-Teil des Game-Scripts verfügbar ist, und das genaue Dateiformat von `app.saveUserdata` (die Bridge liest es aus `probe`, statt es anzunehmen).
@@ -203,7 +204,8 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 - **„TF3-Userdata-Ordner nicht gefunden“** beim Start der Bridge → siehe oben: Ordner in `LAN-MP Einstellungen.txt` eintragen. (Bis 0.5.3 fand die Bridge den Ordner nicht, wenn Steam doppelt erkannt wurde – über die Registry und über „Programme (x86)“ mit anderer Schreibweise.)
 - **Mitspieler findet den Gastgeber nicht** → `--host <IP des Gastgebers>` angeben (die IP zeigt die Gastgeber-Bridge beim Start an); Firewall prüfen.
 - **„Warte auf Spielstand lanmp_sync“** → beim Gastgeber im Spiel unter genau diesem Namen speichern; ggf. `--save-dir` angeben.
-- **„Aktion … konnte nicht angewendet werden“** → *Karte neu abgleichen*.
+- **Spiel bleibt dauerhaft pausiert, keine Einwohner** (bis 0.5.5): Der Gastgeber wartete auf einen zurückliegenden Mitspieler, und der hielt ebenfalls an, statt aufzuholen. Seit 0.5.6 holt der Mitspieler bis zur Spielzeit des Gastgebers auf, danach laufen beide weiter. Die Grenze, ab der der Gastgeber wartet, wächst mit dem Tempo (1,5 Spielsekunden mal Tempo). Bei 2x und 4x hält er deshalb nicht mehr ständig kurz an. Den Zustand zeigt die Tafel unter „Takt“.
+- **„Aktion … konnte nicht angewendet werden“** → Die Mod gleicht die Karte dann von selbst ab, sobald die Prüfsumme abweicht. Das dauert, weil der Gastgeber speichert und der Mitspieler neu lädt. Bitte die vollständige Meldung schicken: Seit 0.5.6 steht darin, welche Kanten und Vorlagen im Vorschlag waren. *Karte neu abgleichen* stößt den Abgleich sofort an.
 - **Diagnose** in der Tafel listet jede Spiel-API-Funktion, die einen Fehler geliefert hat, mit der Fehlermeldung. Zusätzlich schreibt die Mod über `debugPrint` ins Spiel-Log.
 
 ## Entwicklung & Tests

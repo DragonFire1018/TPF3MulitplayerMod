@@ -281,15 +281,39 @@ test("Lockstep: Gastgeber wartet auf den Langsamsten", function()
   eq(p:update(10, 2, 0, {}, {}), nil)                 -- Spieler-Tempo 2 übernommen
   p:onAck("p2", 9.5, 0)
   eq(p:update(10, 2, 0.1, { "p2" }, { p2 = "Ben" }), nil)
-  eq(p:update(11.2, 2, 0.2, { "p2" }, { p2 = "Ben" }), 0, "muss warten")
+  eq(p:update(11.2, 2, 0.15, { "p2" }, { p2 = "Ben" }), nil, "1,7 s Rückstand bei Tempo 2: noch kein Warten")
+  eq(p:update(13.2, 2, 0.2, { "p2" }, { p2 = "Ben" }), 0, "muss warten")
   eq(p.waitingFor, "Ben")
-  p:onAck("p2", 10.9, 0.3)
-  eq(p:update(11.2, 0, 0.4, { "p2" }, { p2 = "Ben" }), 2, "weiter mit Tempo 2")
+  p:onAck("p2", 12.9, 0.3)
+  eq(p:update(13.2, 0, 0.4, { "p2" }, { p2 = "Ben" }), 2, "weiter mit Tempo 2")
   -- Gastgeber stellt selbst auf 4
-  eq(p:update(11.3, 4, 0.5, { "p2" }, {}), nil)
+  eq(p:update(13.3, 4, 0.5, { "p2" }, {}), nil)
   eq(p.userSpeed, 4)
   -- Spieler ohne Meldung seit langem wird nicht abgewartet
   eq(p:update(30, 4, 20, { "p2" }, {}), nil)
+end)
+
+test("Lockstep: wartet der Gastgeber, holt der Mitspieler auf (keine Verklemmung)", function()
+  local host = TimeSync.Pacer.new({ maxLag = 1.5 })
+  local client = TimeSync.new()
+  local hostT, clientT, hostSpeed, clientSpeed = 50, 47, 1, 1
+  host:update(hostT, hostSpeed, 0, {}, {})
+  host:onAck("p2", clientT, 0)
+  local s = host:update(hostT, hostSpeed, 0.1, { "p2" }, { p2 = "Ben" })
+  eq(s, 0, "Gastgeber wartet auf Ben"); hostSpeed = 0
+  -- Echtzeit läuft weiter: der Mitspieler muss aufholen, nicht anhalten
+  local now = 0.1
+  for _ = 1, 100 do
+    now = now + 0.1
+    client:onHostTime({ gt = hostT, speed = host.effective, waiting = host.waitingFor }, now)
+    clientSpeed = client:desiredSpeed(clientT, clientSpeed, now) or clientSpeed
+    clientT = clientT + 0.1 * clientSpeed
+    host:onAck("p2", clientT, now)
+    hostSpeed = host:update(hostT, hostSpeed, now, { "p2" }, { p2 = "Ben" }) or hostSpeed
+    hostT = hostT + 0.1 * hostSpeed
+  end
+  assert(hostSpeed == 1, "Gastgeber läuft wieder (Tempo " .. tostring(hostSpeed) .. ")")
+  assert(hostT > 55 and math.abs(hostT - clientT) < 1.5, "beide laufen gemeinsam weiter: " .. hostT .. " / " .. clientT)
 end)
 
 test("Mitspieler: eigener Tempo-Wunsch wird erkannt", function()

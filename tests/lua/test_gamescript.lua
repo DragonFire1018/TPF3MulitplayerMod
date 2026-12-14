@@ -232,6 +232,63 @@ local paused = false
 for i = before + 1, #cmds do if cmds[i].kind == "speed" and cmds[i].s == 0 then paused = true end end
 check(paused, "Spielstand mit Test-Auftrag: Pause schon beim ersten guiUpdate")
 
+-- Bauen im echten Adapter: neue Kanten tragen Fahrspuren und Straßentyp der
+-- Vorlage; Knoten und Kanten werden je Liste ab -1 nummeriert, und lehnt das
+-- Spiel das ab, wird die gemeinsame Nummerierung versucht (und gemerkt).
+api.type.SimpleProposal = { new = function() return { streetProposal = {} } end }
+api.type.SegmentAndEntity = { new = function() return { comp = {}, playerOwned = {} } end }
+api.type.NodeAndEntity = { new = function() return { comp = {} } end }
+api.type.Context = { new = function() return {} end }
+api.type.enum.BaseEdgeType = { NORMAL = 0, BRIDGE = 1, TUNNEL = 2 }
+api.res = strict("api.res", {
+  streetTemplateRep = {
+    find = function(n) return n == "street/standard.lua" and 7 or -1 end,
+    get = function(i) assert(i == 7); return { roadType = 0, laneConfigs = { "L1", "L2" }, streetStyle = "style/std" } end,
+  },
+})
+local wanted, built, attempts = "perList", nil, 0
+api.cmd.makeWorldBuildProposalCmd = function(proposal, ctx, ignoreErrors, playerInitiated)
+  attempts = attempts + 1
+  local sp = proposal.streetProposal
+  local nodes = {}
+  for i, n in ipairs(sp.nodesToAdd) do
+    local expect = wanted == "perList" and -i or nil
+    if expect and n.entity ~= expect then error("Unknown exception") end
+    nodes[n.entity] = true
+  end
+  for i, e in ipairs(sp.edgesToAdd) do
+    if wanted == "perList" and e.entity ~= -i then error("Unknown exception") end
+    if wanted == "shared" and nodes[e.entity] then error("Unknown exception") end
+    if not (nodes[e.comp.node0] and nodes[e.comp.node1]) then error("Unknown exception") end
+    if type(e.comp.laneConfigs) ~= "table" or #e.comp.laneConfigs == 0 or e.comp.roadType == nil
+        or e.comp.type ~= 0 or e.comp.typeIndex ~= -1 or e.comp.roadStyle ~= "style/std" then
+      error("Unknown exception")
+    end
+  end
+  built = proposal
+  return { kind = "build", proposal = proposal }
+end
+local function street(x0, x1)
+  return { p0 = { x = x0, y = 0, z = 0 }, p1 = { x = x1, y = 0, z = 0 }, t0 = { x = x1 - x0, y = 0, z = 0 },
+    t1 = { x = x1 - x0, y = 0, z = 0 }, kind = "STREET", data = { template = "street/standard.lua" } }
+end
+local res, resErr
+GameApi.applyBuild({ edgesAdd = { street(0, 100), street(100, 200) } }, function(ok, e) res, resErr = ok, e end)
+check(res == true and built and #built.streetProposal.edgesToAdd == 2 and #built.streetProposal.nodesToAdd == 3
+  and attempts == 1, "Straße: Vorschlag mit Fahrspuren der Vorlage, Nummerierung je Liste" .. (resErr and (" – " .. resErr) or ""))
+wanted, attempts, res = "shared", 0, nil
+GameApi.applyBuild({ edgesAdd = { street(300, 400) } }, function(ok, e) res, resErr = ok, e end)
+check(res == true and attempts == 2, "lehnt das Spiel die Nummerierung ab, klappt es mit der anderen")
+attempts, res = 0, nil
+GameApi.applyBuild({ edgesAdd = { street(500, 600) } }, function(ok, e) res, resErr = ok, e end)
+check(res == true and attempts == 1, "die angenommene Nummerierung wird danach zuerst genommen")
+res = nil
+GameApi.applyBuild({ edgesAdd = { { p0 = { x = 0, y = 9, z = 0 }, p1 = { x = 9, y = 9, z = 0 }, t0 = { x = 9, y = 0, z = 0 },
+  t1 = { x = 9, y = 0, z = 0 }, kind = "STREET", data = { template = "mod_strasse.lua" } } } },
+  function(ok, e) res, resErr = ok, e end)
+check(res == false and tostring(resErr):find("Straßenvorlage auf diesem PC nicht vorhanden: mod_strasse.lua", 1, true),
+  "fehlende Straßenvorlage wird mit Namen gemeldet")
+
 pushes = {}
 script.guiHandleEvent({}, stateRO, {}, "", "lanmp_ui", "diagnose", nil)
 check(pushes[1] and pushes[1].name == "lanmpDiag" and type(pushes[1].param) == "table",

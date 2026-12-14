@@ -180,7 +180,7 @@ function Fleet:apply(op, done)
         local rec = { name = op.name, stops = op.stops, color = op.color }
         self.lines[id] = { rec = rec, sig = lineSig(rec) }
       end
-      done(ok and id ~= nil, ok and nil or "Linie konnte nicht erstellt werden")
+      done(ok and id ~= nil, (not (ok and id ~= nil)) and "Linie konnte nicht erstellt werden" or nil)
     end)
 
   elseif kind == "line.update" then
@@ -189,7 +189,7 @@ function Fleet:apply(op, done)
     local rec = { name = op.name, stops = op.stops, color = op.color }
     api.updateLine(id, rec, function(ok)
       if ok then self.lines[id] = { rec = rec, sig = lineSig(rec) } end
-      done(ok, ok and nil or "Linie konnte nicht geändert werden")
+      done(ok, (not ok) and "Linie konnte nicht geändert werden" or nil)
     end)
 
   elseif kind == "line.remove" then
@@ -198,7 +198,7 @@ function Fleet:apply(op, done)
     api.deleteLine(id, function(ok)
       self:unmapNid("l", op.nid)
       self.lines[id] = nil
-      done(ok, ok and nil or "Linie konnte nicht gelöscht werden")
+      done(ok, (not ok) and "Linie konnte nicht gelöscht werden" or nil)
     end)
 
   elseif kind == "vehicle.add" then
@@ -224,7 +224,7 @@ function Fleet:apply(op, done)
       if ok and self.vehicles[vid] then
         self.vehicles[vid].line, self.vehicles[vid].stop = lineId, op.stop
       end
-      done(ok, ok and nil or "Linienzuweisung fehlgeschlagen")
+      done(ok, (not ok) and "Linienzuweisung fehlgeschlagen" or nil)
     end)
 
   elseif kind == "vehicle.config" then
@@ -234,7 +234,7 @@ function Fleet:apply(op, done)
       if ok and self.vehicles[vid] then
         self.vehicles[vid].cfg, self.vehicles[vid].config = configSig(op.config), op.config
       end
-      done(ok, ok and nil or "Umrüstung fehlgeschlagen")
+      done(ok, (not ok) and "Umrüstung fehlgeschlagen" or nil)
     end)
 
   elseif kind == "vehicle.rename" then
@@ -251,7 +251,7 @@ function Fleet:apply(op, done)
     api.sellVehicle(vid, function(ok)
       self:unmapNid("v", op.nid)
       self.vehicles[vid] = nil
-      done(ok, ok and nil or "Verkauf fehlgeschlagen")
+      done(ok, (not ok) and "Verkauf fehlgeschlagen" or nil)
     end)
 
   else

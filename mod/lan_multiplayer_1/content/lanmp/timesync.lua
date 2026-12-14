@@ -13,6 +13,7 @@ local TimeSync = {}
 TimeSync.__index = TimeSync
 
 TimeSync.SPEEDS = { 0, 1, 2, 4 }
+local CATCHUP_EPS = 0.05   -- Spielsekunden: so weit hinter dem stehenden Gastgeber gilt als eingeholt
 
 local function faster(speed)
   for _, s in ipairs(TimeSync.SPEEDS) do
@@ -78,8 +79,17 @@ function TimeSync:desiredSpeed(localTime, localSpeed, now)
   if diff > self.aheadTolerance then
     want = 0; self.state = string.format("voraus (+%.1fs) – warte", diff)
   elseif self.hostSpeed == 0 then
-    want = 0
-    self.state = self.hostWaiting and ("Gastgeber wartet auf " .. tostring(self.hostWaiting)) or "pausiert"
+    -- Gastgeber steht (Pause oder er wartet auf jemanden): bis zu seiner
+    -- Spielzeit aufholen, erst dann anhalten. Bis 0.5.5 hielt der Mitspieler
+    -- hier sofort an – wartete der Gastgeber gerade auf IHN, warteten beide
+    -- für immer aufeinander (Spiel dauerhaft pausiert, keine Einwohner).
+    if diff < -CATCHUP_EPS then
+      want = diff < -2 and 2 or 1
+      self.state = string.format("Gastgeber wartet – hole auf (%.1fs)", diff)
+    else
+      want = 0
+      self.state = self.hostWaiting and ("Gastgeber wartet auf " .. tostring(self.hostWaiting)) or "pausiert"
+    end
   elseif diff < -self.behindTolerance then
     want = faster(math.max(self.hostSpeed, 1)); self.state = string.format("zurück (%.1fs) – hole auf", diff)
   else
@@ -138,9 +148,14 @@ function Pacer:update(localTime, localSpeed, now, activePids, names)
       if lag > worstLag then worstLag, worst = lag, pid end
     end
   end
+  -- Der Rückstand eines Mitspielers enthält immer die Laufzeit seiner Meldung
+  -- (Dateien + Netz, rund 0,5 s Echtzeit) mal Tempo. Die Grenze wächst deshalb
+  -- mit dem Tempo, sonst hielte der Gastgeber bei 2x/4x ständig kurz an.
+  local maxLag = self.maxLag * math.max(1, self.userSpeed or 1)
+  self.lagLimit = maxLag
   if self.waitingFor then
-    if worstLag < self.maxLag / 3 then self.waitingFor = nil end
-  elseif worstLag > self.maxLag then
+    if worstLag < maxLag / 3 then self.waitingFor = nil end
+  elseif worstLag > maxLag then
     self.waitingFor = (names and names[worst]) or worst
   end
   local want = self.userSpeed

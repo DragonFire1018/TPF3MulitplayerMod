@@ -361,8 +361,32 @@ local function findConstruction(pos, fileName)
   return best
 end
 
--- Neue Kante als Proposal.SegmentAndEntity (type 0 = Straße, 1 = Gleis)
+-- Straßen-/Gleisvorlage aus api.res.streetTemplateRep ("ResTypeRep<integer,
+-- StreetTemplate>"). Fehlt sie auf diesem PC (z.B. andere Mods), lässt sich
+-- die Kante nicht bauen – das wird klar gemeldet statt als "Unknown exception".
+local templateCache = {}
+local function streetTemplate(name)
+  if type(name) ~= "string" or name == "" then error("Kante ohne Straßenvorlage (roadTemplate)", 0) end
+  local t = templateCache[name]
+  if t then return t end
+  local idx = api.res.streetTemplateRep.find(name)
+  if type(idx) ~= "number" or idx < 0 then error("Straßenvorlage auf diesem PC nicht vorhanden: " .. name, 0) end
+  t = api.res.streetTemplateRep.get(idx)
+  if not t then error("Straßenvorlage nicht lesbar: " .. name, 0) end
+  templateCache[name] = t
+  return t
+end
+
+-- Neue Kante als Proposal.SegmentAndEntity (type 0 = Straße, 1 = Gleis).
+--
+-- Ein neues BaseEdge ist leer. Im Spiel (v0.5.5) brach makeWorldBuildProposalCmd
+-- mit "Unknown exception" ab, solange nur Knoten, Tangenten und roadTemplate
+-- gesetzt waren. Deshalb wird alles gesetzt, was die Referenz an BaseEdge
+-- beschreibt: Kantentyp (NORMAL, typeIndex -1 wie bei normalen Kanten),
+-- roadType und Fahrspuren aus der Vorlage ("new edges take them from the
+-- street template (streetTemplate.laneConfigs)") und der Stil.
 local function makeSegment(e, entityId, node0, node1)
+  local tmpl = streetTemplate(e.data.template)
   local seg = api.type.SegmentAndEntity.new()
   seg.entity = entityId
   seg.type = e.kind == "TRACK" and 1 or 0
@@ -371,8 +395,14 @@ local function makeSegment(e, entityId, node0, node1)
   seg.comp.tangent0 = v3(e.t0)
   seg.comp.tangent1 = v3(e.t1)
   seg.comp.roadTemplate = e.data.template
-  if e.data.style then seg.comp.roadStyle = e.data.style end
+  seg.comp.roadType = tmpl.roadType
+  local okLanes, errLanes = pcall(function() seg.comp.laneConfigs = tmpl.laneConfigs end)
+  if not okLanes then error("Fahrspuren der Vorlage " .. e.data.template .. " nicht übernehmbar: " .. tostring(errLanes), 0) end
+  local style = e.data.style or tmpl.streetStyle
+  if style then seg.comp.roadStyle = style end
   local BT = enum("BaseEdgeType")
+  seg.comp.type = BT.NORMAL
+  seg.comp.typeIndex = -1
   if e.data.bridge then
     seg.comp.type = BT.BRIDGE
     seg.comp.typeIndex = api.res.bridgeTypeRep.find(e.data.bridge)
@@ -410,14 +440,30 @@ end
 -- edge in edgesToAdd"). Ändern sich die Objekte einer bestehenden Kante,
 -- wird die Kante deshalb mit allen Objekten ersetzt ("To modify a street:
 -- remove and re-add").
-function A.applyBuild(op, cb)
-  local ok, err = pcall(function()
+--
+-- Nummerierung neuer Knoten und Kanten. Die Referenz sagt bei jeder Liste
+-- "starting from -1" (nodesToAdd, edgesToAdd über EdgeObject.edgeEntity,
+-- constructionsToAdd), aber nicht eindeutig, ob Knoten und Kanten einen
+-- gemeinsamen Zähler haben. Im Spiel (v0.5.5) scheiterte makeWorldBuildProposalCmd
+-- mit "Unknown exception" – ob am gemeinsamen Zähler oder an den damals leeren
+-- Fahrspuren (siehe makeSegment), ist offen. Versucht werden beide Varianten; die
+-- angenommene wird für die folgenden Bauten zuerst genommen.
+-- OFFEN: welche Variante das Spiel verlangt.
+local ID_MODES = { "perList", "shared" }
+local idMode = nil
+
+local function buildProposal(op, mode)
     local proposal = api.type.SimpleProposal.new()
     local sp = proposal.streetProposal
     local nodesToAdd, edgesToAdd, edgesToRemove, objToRemove, objToAdd = {}, {}, {}, {}, {}
     local removed = {}       -- Kanten-ID -> true
-    local nextId = -1
-    local function newId() local id = nextId; nextId = nextId - 1; return id end
+    local counters = { node = -1, edge = -1 }
+    local function newId(kind)
+      local key = mode == "shared" and "node" or kind
+      local id = counters[key]
+      counters[key] = id - 1
+      return id
+    end
 
     local newNodes = {}
     local function nodeFor(p)
@@ -426,7 +472,7 @@ function A.applyBuild(op, cb)
       local existing = findNode(p)
       if existing then newNodes[key] = existing; return existing end
       local n = api.type.NodeAndEntity.new()
-      n.entity = newId()
+      n.entity = newId("node")
       n.comp.position = v3(p)
       nodesToAdd[#nodesToAdd + 1] = n
       newNodes[key] = n.entity
@@ -450,7 +496,7 @@ function A.applyBuild(op, cb)
     for _, e in ipairs(op.edgesAdd or {}) do
       local existing = findEdge(e.p0, e.p1)
       if not existing or removed[existing] then
-        local id = newId()
+        local id = newId("edge")
         edgesToAdd[#edgesToAdd + 1] = makeSegment(e, id, nodeFor(e.p0), nodeFor(e.p1))
         local t = { id = id, rec = e, objects = {} }
         -- Ersetzt die neue Kante eine entfernte (Ausbau), bleiben deren Objekte
@@ -479,7 +525,7 @@ function A.applyBuild(op, cb)
       local cur = readEdge(id)
       if not cur then return nil end
       removeEdge(id)
-      local nid = newId()
+      local nid = newId("edge")
       edgesToAdd[#edgesToAdd + 1] = makeSegment(cur, nid, nodeFor(cur.p0), nodeFor(cur.p1))
       t = { id = nid, rec = cur, objects = {} }
       for _, x in ipairs(cur.objects) do
@@ -575,13 +621,39 @@ function A.applyBuild(op, cb)
     if next(old2new) then proposal.old2new = old2new end
 
     if #nodesToAdd + #edgesToAdd + #edgesToRemove + #objToAdd + #objToRemove + #consAdd + #consRemove == 0 then
-      return cb(true)
+      return nil
     end
-    -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated)
-    api.cmd.sendCommand(api.cmd.makeWorldBuildProposalCmd(proposal, newContext(), true, false),
-      function(_, success)
-        cb(success and true or false, success and nil or "Bauvorschlag abgelehnt")
-      end)
+    local templates = {}
+    for _, e in ipairs(op.edgesAdd or {}) do
+      templates[#templates + 1] = tostring(e.data and e.data.template) .. (e.data and e.data.style and ("/" .. e.data.style) or "")
+    end
+    return proposal, string.format("%d Knoten, %d Kanten neu, %d weg, %d Objekte, %d Bauwerke; Vorlagen: %s",
+      #nodesToAdd, #edgesToAdd, #edgesToRemove, #objToAdd, #consAdd, table.concat(templates, ", "))
+end
+
+function A.applyBuild(op, cb)
+  local ok, err = pcall(function()
+    local order = {}
+    if idMode then order[1] = idMode end
+    for _, m in ipairs(ID_MODES) do if m ~= idMode then order[#order + 1] = m end end
+    local errors = {}
+    for _, mode in ipairs(order) do
+      local proposal, info = buildProposal(op, mode)
+      if proposal == nil then return cb(true) end
+      -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated)
+      local okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, newContext(), true, false)
+      if okCmd then
+        if idMode ~= mode then note("buildIdMode:" .. mode, true) end
+        idMode = mode
+        api.cmd.sendCommand(cmd, function(_, success)
+          if success then cb(true) else cb(false, "Bauvorschlag abgelehnt") end
+        end)
+        return
+      end
+      errors[#errors + 1] = mode .. ": " .. tostring(cmd)
+      if #errors == 1 then errors[1] = "(" .. info .. ") " .. errors[1] end
+    end
+    error("Bauvorschlag nicht annehmbar " .. table.concat(errors, " | "), 0)
   end)
   note("applyBuild", ok, err)
   if not ok then cb(false, tostring(err)) end
