@@ -1,0 +1,916 @@
+-- ============================================================================
+-- SPIEL-ADAPTER: die EINZIGE Datei der Mod, die die Spiel-API benutzt.
+-- ============================================================================
+--
+-- Verwendet ausschließlich Funktionen, Felder und Befehle, die in der
+-- offiziellen TF3-Modding-Referenz dokumentiert sind
+-- (https://tf3-docs.transportfever.net/en/reference/index.html):
+--
+--   Lesen      api.engine.getComponent / getEntitiesWithComponent / entityExists
+--              api.engine.util.octree.findEntitiesInCircle
+--              api.engine.util.getWorld / getPlayer, api.engine.util.finance.getPlayersBalance
+--              api.engine.util.vehicle.getPosition, api.engine.system.*
+--   Schreiben  api.cmd.sendCommand(api.cmd.make…Cmd(…), callback)
+--   GUI        api.gui.camera.*, api.gui.mouse.*, api.gui.mission.setZoneCircle/removeZone
+--   Zeit       api.util.getApplicationTime / getLocalTime
+--   Spielstand app.saveGame / app.loadGame / app.findAllSavegames
+--
+-- Jeder Aufruf ist mit pcall abgesichert und wird in der Diagnose
+-- (diagnose()) mit Erfolg/Fehler vermerkt. Stellen, an denen die Referenz
+-- eine Einzelheit offenlässt, sind mit "OFFEN:" markiert.
+--
+-- Schnittstelle (alle Positionen als { x=, y=, z= }):
+--   clock() / wallClock()
+--   getGameTime() / getGameSpeed() / setGameSpeed(s) / getMoney()
+--   getCamera() / setCamera(cam) / getCursorPos()
+--   getEdgesInArea(area) / getConstructionsInArea(area) / entityExists(id)
+--   applyBuild(op, cb(ok, err))
+--   listVehicles() / listLines()
+--   buyVehicle(rec, cb(ok, id)) / sellVehicle(id, cb) / setVehicleLine(v, l, stop, cb)
+--   renameEntity(id, name, cb) / createLine(rec, cb(ok, id)) / updateLine(id, rec, cb)
+--   deleteLine(id, cb) / replaceVehicle(id, config, cb)
+--   isBuildEvent(id, name) / eventArea(id, name, param) / eventCost(param)
+--   isTerrainChange(param)
+--   setMarker(id, pos, r, color, filled) / clearMarker(id)
+--   persist(tbl) / saveGame(name, cb(ok)) / loadGame(name) / saveGameNames()
+--   userDataFolder() / log(msg) / diagnose()
+
+local A = {}
+
+local diag = {}
+local function note(name, ok, info)
+  local d = diag[name]
+  if not d then
+    d = { name = name, ok = ok, info = info, calls = 0 }
+    diag[name] = d
+  end
+  d.calls = d.calls + 1
+  if ok == false or d.ok == nil then d.ok = ok; d.info = info end
+end
+
+-- pcall-Hülle: liefert Ergebnis oder nil, protokolliert Fehler.
+local function try(name, fn, ...)
+  local res = { pcall(fn, ...) }
+  if res[1] then
+    note(name, true)
+    return res[2], res[3]
+  end
+  note(name, false, tostring(res[2]))
+  return nil
+end
+
+local function CT(n) return api.type.ComponentType[n] end
+
+local function comp(id, n)
+  if type(id) ~= "number" or id < 0 then return nil end
+  local ok, c = pcall(api.engine.getComponent, id, CT(n))
+  if ok then return c end
+  return nil
+end
+
+local function vec(p)
+  if p == nil then return nil end
+  return { x = p.x, y = p.y, z = p.z or 0 }
+end
+
+local function v3(p) return api.type.Vec3f.new(p.x, p.y, p.z or 0) end
+
+-- Engine-Listen (Lua-Tabellen oder userdata) in Lua-Tabellen umwandeln
+local function list(x)
+  local r = {}
+  if x == nil then return r end
+  if type(x) == "table" then
+    for _, v in ipairs(x) do r[#r + 1] = v end
+    return r
+  end
+  pcall(function() for i = 1, #x do r[#r + 1] = x[i] end end)
+  return r
+end
+
+-- Mat4f: "Subscript mat[i]: returns element i of the 16 matrix elements in
+-- column-major order (1-based)".
+local function mat4ToList(m)
+  local r = {}
+  for i = 1, 16 do r[i] = m[i] end
+  return r
+end
+
+local function listToMat4(t)
+  return api.type.Mat4f.new(
+    api.type.Vec4f.new(t[1], t[2], t[3], t[4]), api.type.Vec4f.new(t[5], t[6], t[7], t[8]),
+    api.type.Vec4f.new(t[9], t[10], t[11], t[12]), api.type.Vec4f.new(t[13], t[14], t[15], t[16]))
+end
+
+local function player() return api.engine.util.getPlayer() end
+
+-- Zeit ----------------------------------------------------------------------------
+
+-- "Get seconds since application start. Only available in GUI thread."
+-- Die Mod läuft in guiUpdate (GUI-Zustand).
+function A.clock()
+  return try("clock", function() return api.util.getApplicationTime() end) or 0
+end
+
+-- "Get the local real time of the user machine"
+function A.wallClock()
+  return try("wallClock", function() return api.util.getLocalTime() end) or 0
+end
+
+-- GameTime.gameTime: "the current ingame time" (Ganzzahl).
+-- OFFEN: Die Einheit nennt die Referenz nicht; wie in den Vorgängerspielen
+-- wird Millisekunden angenommen. Die Mod vergleicht nur Spielzeiten
+-- untereinander – eine andere Einheit verändert lediglich die Taktung.
+function A.getGameTime()
+  local t = try("getGameTime", function()
+    return api.engine.getComponent(api.engine.util.getWorld(), CT("GAME_TIME")).gameTime / 1000
+  end)
+  return t or 0
+end
+
+-- GameSpeed.speedup (0 = Pause)
+function A.getGameSpeed()
+  local s = try("getGameSpeed", function()
+    return api.engine.getComponent(api.engine.util.getWorld(), CT("GAME_SPEED")).speedup
+  end)
+  return s or 1
+end
+
+function A.setGameSpeed(s)
+  try("setGameSpeed", function()
+    api.cmd.sendCommand(api.cmd.makeGameSetSpeedCmd(math.floor(s + 0.5)))
+  end)
+end
+
+-- "Get balance of the player's bank account." (nil = unbegrenztes Geld)
+function A.getMoney()
+  local m = try("getMoney", function()
+    return api.engine.util.finance.getPlayersBalance(player())
+  end)
+  return m or 0
+end
+
+-- Kamera / Maus ---------------------------------------------------------------------
+
+function A.getCamera()
+  return try("getCamera", function()
+    local c = api.gui.camera.getCenter()
+    return { x = c.x, y = c.y, z = c.z, dist = api.gui.camera.getHeightAboveTerrain() }
+  end)
+end
+
+function A.setCamera(cam)
+  try("setCamera", function()
+    api.gui.camera.focusPosition(api.type.Vec3f.new(cam.x, cam.y, cam.z or 0), cam.dist or 400)
+  end)
+end
+
+function A.getCursorPos()
+  return try("getCursorPos", function()
+    if not api.gui.mouse.hasTerrainPosition() then return nil end
+    return vec(api.gui.mouse.getTerrainPosition())
+  end)
+end
+
+-- Infrastruktur lesen --------------------------------------------------------------
+
+local WORLD_R = 1e8
+
+local function entitiesInArea(area, typ)
+  if area.r >= WORLD_R then
+    return list(try("getEntitiesWithComponent(" .. typ .. ")", function()
+      return api.engine.getEntitiesWithComponent(CT(typ))
+    end))
+  end
+  return list(try("findEntitiesInCircle(" .. typ .. ")", function()
+    return api.engine.util.octree.findEntitiesInCircle(api.type.Vec2f.new(area.x, area.y), area.r, CT(typ))
+  end))
+end
+
+-- Kanten, die zu einer Konstruktion gehören (Bahnhofsgleise usw.), entstehen
+-- mit der Konstruktion und werden nicht einzeln übertragen.
+local function edgeConstruction(id)
+  local ok, c = pcall(function()
+    return api.engine.system.streetConnectorSystem.getConstructionEntityForEdge(id)
+  end)
+  if ok and type(c) == "number" and c >= 0 then return c end
+  return nil
+end
+
+local function enum(name) return api.type.enum[name] end
+
+local function readObject(oid, edgeObjectType)
+  local eo = comp(oid, "EDGE_OBJECT")
+  if not eo then return nil end
+  local sl = comp(oid, "SIGNAL_LIST")
+  local sig = sl and list(sl.signals)[1]
+  local kind, oneWay = "OBJECT", false
+  if sig then
+    -- Signal.type: SIGNAL / ONE_WAY_SIGNAL / WAYPOINT (api.type.Signal.Type)
+    local T = api.type.Signal.Type
+    if sig.type == T.WAYPOINT then kind = "WAYPOINT"
+    else kind = "SIGNAL"; oneWay = sig.type == T.ONE_WAY_SIGNAL end
+  end
+  local left = edgeObjectType == enum("EdgeObjectType").STOP_LEFT
+  -- OFFEN: Für Signale nennt die Referenz die Fahrtrichtung nur über
+  -- Signal.edgePr {EdgeId, boolean}. Der boolesche Wert wird als Richtung
+  -- übernommen.
+  if sig and sig.edgePr then
+    local okDir, dir = pcall(function() return sig.edgePr[2] end)
+    if okDir and type(dir) == "boolean" then left = not dir end
+  end
+  local nameC = comp(oid, "NAME")
+  return {
+    entity = oid, model = eo.edgeObjectConstruction, param = eo.param,
+    left = left, kind = kind, oneWay = oneWay, name = nameC and nameC.name or nil,
+  }
+end
+
+local function readEdge(id)
+  local e = comp(id, "BASE_EDGE")
+  if not e then return nil end
+  local isTrack = e.roadType == enum("RoadType").TRACK
+  local rec = {
+    id = id, p0 = vec(e.position0), p1 = vec(e.position1),
+    t0 = vec(e.tangent0), t1 = vec(e.tangent1),
+    owned = comp(id, "PLAYER_OWNED") ~= nil,
+    kind = isTrack and "TRACK" or "STREET",
+    -- Gleistyp, Oberleitung, Straßentyp: alles steckt in der Vorlage
+    -- (roadTemplate, z.B. "::/infrastructure/track/standard/standard.street_template")
+    data = { template = e.roadTemplate, style = e.roadStyle },
+    objects = {},
+  }
+  local BT = enum("BaseEdgeType")
+  if e.type == BT.BRIDGE then
+    rec.data.bridge = try("bridgeTypeRep.getName", function() return api.res.bridgeTypeRep.getName(e.typeIndex) end)
+  elseif e.type == BT.TUNNEL then
+    rec.data.tunnel = try("tunnelTypeRep.getName", function() return api.res.tunnelTypeRep.getName(e.typeIndex) end)
+  end
+  for _, o in ipairs(list(e.objects)) do
+    local ok, obj = pcall(readObject, o[1], o[2])
+    if ok and obj and obj.model then rec.objects[#rec.objects + 1] = obj
+    elseif not ok then note("readEdgeObject", false, obj) end
+  end
+  return rec
+end
+
+function A.getEdgesInArea(area)
+  local res = {}
+  for _, id in ipairs(entitiesInArea(area, "BASE_EDGE")) do
+    if not edgeConstruction(id) then
+      local ok, rec = pcall(readEdge, id)
+      if ok and rec then res[#res + 1] = rec elseif not ok then note("readEdge", false, rec) end
+    end
+  end
+  return res
+end
+
+-- Konstruktionsparameter: nur einfache Werte (der "seed" wird beim Bauen neu gesetzt)
+local function plainParams(p)
+  local function conv(v, depth)
+    local t = type(v)
+    if t == "number" or t == "string" or t == "boolean" then return v end
+    if t == "table" and depth < 6 then
+      local r = {}
+      for k, x in pairs(v) do
+        if k ~= "seed" then r[k] = conv(x, depth + 1) end
+      end
+      return r
+    end
+    return nil
+  end
+  return conv(p, 0) or {}
+end
+
+function A.getConstructionsInArea(area)
+  local res = {}
+  for _, id in ipairs(entitiesInArea(area, "CONSTRUCTION")) do
+    local ok, rec = pcall(function()
+      -- Nur Konstruktionen mit Besitzer (Spieler-Bauwerke). Städte und
+      -- Industrien haben keinen PLAYER_OWNED-Eintrag.
+      -- OFFEN: ob vom Spieler platzierte Assets einen Besitzer tragen, sagt
+      -- die Referenz nicht.
+      if comp(id, "PLAYER_OWNED") == nil then return nil end
+      local c = comp(id, "CONSTRUCTION")
+      if not c then return nil end
+      local tf = mat4ToList(c.transf)
+      local nameC = comp(id, "NAME")
+      return {
+        id = id, fileName = c.fileName, params = plainParams(c.params), transf = tf,
+        pos = { x = tf[13] or 0, y = tf[14] or 0, z = tf[15] or 0 },
+        name = nameC and nameC.name or nil,
+      }
+    end)
+    if ok and rec then res[#res + 1] = rec elseif not ok then note("readConstruction", false, rec) end
+  end
+  return res
+end
+
+function A.entityExists(id)
+  local ok, r = pcall(api.engine.entityExists, id)
+  return ok and r or false
+end
+
+-- Infrastruktur bauen ----------------------------------------------------------------
+
+local SNAP = 0.5   -- m: Endpunkte so nah an einem bestehenden Knoten werden verbunden
+
+local function near(a, b, tol)
+  return math.abs(a.x - b.x) + math.abs(a.y - b.y) + math.abs((a.z or 0) - (b.z or 0)) < (tol or 1.0)
+end
+
+local function findNode(pos)
+  local best, bestD
+  for _, id in ipairs(entitiesInArea({ x = pos.x, y = pos.y, r = 5 }, "BASE_NODE")) do
+    local n = comp(id, "BASE_NODE")
+    if n then
+      local p = vec(n.position)
+      local d = math.sqrt((p.x - pos.x) ^ 2 + (p.y - pos.y) ^ 2 + (p.z - (pos.z or 0)) ^ 2)
+      if d <= SNAP and (not bestD or d < bestD) then best, bestD = id, d end
+    end
+  end
+  return best
+end
+
+local function findEdge(p0, p1)
+  local mid = { x = (p0.x + p1.x) / 2, y = (p0.y + p1.y) / 2,
+    r = 20 + math.sqrt((p0.x - p1.x) ^ 2 + (p0.y - p1.y) ^ 2) / 2 }
+  for _, id in ipairs(entitiesInArea(mid, "BASE_EDGE")) do
+    local e = comp(id, "BASE_EDGE")
+    if e then
+      local a, b = vec(e.position0), vec(e.position1)
+      if (near(a, p0) and near(b, p1)) or (near(a, p1) and near(b, p0)) then return id end
+    end
+  end
+  return nil
+end
+
+local function findConstruction(pos, fileName)
+  local best, bestD
+  for _, id in ipairs(entitiesInArea({ x = pos.x, y = pos.y, r = 10 }, "CONSTRUCTION")) do
+    local c = comp(id, "CONSTRUCTION")
+    if c then
+      local tf = mat4ToList(c.transf)
+      local d = math.abs((tf[13] or 0) - pos.x) + math.abs((tf[14] or 0) - pos.y)
+      if d < 2 and (not bestD or d < bestD) and (not fileName or c.fileName == fileName or d < 0.5) then
+        best, bestD = id, d
+      end
+    end
+  end
+  return best
+end
+
+-- Neue Kante als Proposal.SegmentAndEntity (type 0 = Straße, 1 = Gleis)
+local function makeSegment(e, entityId, node0, node1)
+  local seg = api.type.SegmentAndEntity.new()
+  seg.entity = entityId
+  seg.type = e.kind == "TRACK" and 1 or 0
+  seg.comp.node0 = node0
+  seg.comp.node1 = node1
+  seg.comp.tangent0 = v3(e.t0)
+  seg.comp.tangent1 = v3(e.t1)
+  seg.comp.roadTemplate = e.data.template
+  if e.data.style then seg.comp.roadStyle = e.data.style end
+  local BT = enum("BaseEdgeType")
+  if e.data.bridge then
+    seg.comp.type = BT.BRIDGE
+    seg.comp.typeIndex = api.res.bridgeTypeRep.find(e.data.bridge)
+  elseif e.data.tunnel then
+    seg.comp.type = BT.TUNNEL
+    seg.comp.typeIndex = api.res.tunnelTypeRep.find(e.data.tunnel)
+  end
+  pcall(function() seg.playerOwned.player = player() end)
+  return seg
+end
+
+-- Objekt-Parameter (normalisiert auf o.p0 -> o.p1) auf die Kantenrichtung umrechnen
+local function objectOnEdge(o, p0)
+  if near(p0, o.p0) then return o.param, o.left end
+  return 1 - o.param, not o.left
+end
+
+local function edgeKey(p0, p1)
+  local a = string.format("%.0f,%.0f,%.0f", p0.x, p0.y, p0.z or 0)
+  local b = string.format("%.0f,%.0f,%.0f", p1.x, p1.y, p1.z or 0)
+  if b < a then a, b = b, a end
+  return a .. "|" .. b
+end
+
+local function newContext()
+  local ctx = api.type.Context.new()
+  ctx.player = player()
+  return ctx
+end
+
+-- Eine Operation (Infra-Differenz) als SimpleProposal bauen.
+--
+-- Kanten-Objekte (Signale, Wegpunkte) können laut Referenz nur auf NEUE
+-- Kanten des Vorschlags gesetzt werden ("EdgeObject.edgeEntity: must be a new
+-- edge in edgesToAdd"). Ändern sich die Objekte einer bestehenden Kante,
+-- wird die Kante deshalb mit allen Objekten ersetzt ("To modify a street:
+-- remove and re-add").
+function A.applyBuild(op, cb)
+  local ok, err = pcall(function()
+    local proposal = api.type.SimpleProposal.new()
+    local sp = proposal.streetProposal
+    local nodesToAdd, edgesToAdd, edgesToRemove, objToRemove, objToAdd = {}, {}, {}, {}, {}
+    local removed = {}       -- Kanten-ID -> true
+    local nextId = -1
+    local function newId() local id = nextId; nextId = nextId - 1; return id end
+
+    local newNodes = {}
+    local function nodeFor(p)
+      local key = string.format("%.1f/%.1f/%.1f", p.x, p.y, p.z or 0)
+      if newNodes[key] then return newNodes[key] end
+      local existing = findNode(p)
+      if existing then newNodes[key] = existing; return existing end
+      local n = api.type.NodeAndEntity.new()
+      n.entity = newId()
+      n.comp.position = v3(p)
+      nodesToAdd[#nodesToAdd + 1] = n
+      newNodes[key] = n.entity
+      return n.entity
+    end
+
+    local function removeEdge(id)
+      if removed[id] then return end
+      removed[id] = true
+      edgesToRemove[#edgesToRemove + 1] = id
+    end
+
+    -- 1) zu entfernende Kanten
+    for _, r in ipairs(op.edgesRemove or {}) do
+      local id = findEdge(r.p0, r.p1)
+      if id then removeEdge(id) end
+    end
+
+    -- 2) neue Kanten (gleiche Kante nicht doppelt bauen)
+    local newEdges = {}      -- Endpunkt-Schlüssel -> { id, rec, objects }
+    for _, e in ipairs(op.edgesAdd or {}) do
+      local existing = findEdge(e.p0, e.p1)
+      if not existing or removed[existing] then
+        local id = newId()
+        edgesToAdd[#edgesToAdd + 1] = makeSegment(e, id, nodeFor(e.p0), nodeFor(e.p1))
+        newEdges[edgeKey(e.p0, e.p1)] = { id = id, rec = e, objects = {} }
+      end
+    end
+
+    -- 3) Objekte: betroffene bestehende Kanten mit allen Objekten ersetzen
+    local function targetFor(p0, p1)
+      local k = edgeKey(p0, p1)
+      local t = newEdges[k]
+      if t then return t end
+      local id = findEdge(p0, p1)
+      if not id or removed[id] then return nil end
+      local cur = readEdge(id)
+      if not cur then return nil end
+      removeEdge(id)
+      local nid = newId()
+      edgesToAdd[#edgesToAdd + 1] = makeSegment(cur, nid, nodeFor(cur.p0), nodeFor(cur.p1))
+      t = { id = nid, rec = cur, objects = {} }
+      for _, x in ipairs(cur.objects) do
+        objToRemove[#objToRemove + 1] = x.entity
+        t.objects[#t.objects + 1] = x
+      end
+      newEdges[k] = t
+      return t
+    end
+    for _, o in ipairs(op.objectsRemove or {}) do
+      local t = targetFor(o.p0, o.p1)
+      if t then
+        local param, left = objectOnEdge(o, t.rec.p0)
+        local keep = {}
+        for _, x in ipairs(t.objects) do
+          if not (x.model == o.model and math.abs(x.param - param) < 0.03 and x.left == left) then
+            keep[#keep + 1] = x
+          end
+        end
+        t.objects = keep
+      end
+    end
+    for _, o in ipairs(op.objectsAdd or {}) do
+      local t = targetFor(o.p0, o.p1)
+      if t then
+        local param, left = objectOnEdge(o, t.rec.p0)
+        t.objects[#t.objects + 1] = { model = o.model, param = param, left = left, oneWay = o.oneWay,
+          name = o.name }
+      end
+    end
+    for _, t in pairs(newEdges) do
+      for _, x in ipairs(t.objects) do
+        local eo = api.type.SimpleStreetProposal.EdgeObject.new()
+        eo.edgeEntity = t.id
+        eo.param = x.param
+        eo.left = x.left and true or false
+        eo.oneWay = x.oneWay and true or false
+        eo.model = x.model
+        eo.playerEntity = player()
+        if x.name then eo.name = x.name end
+        objToAdd[#objToAdd + 1] = eo
+      end
+    end
+
+    sp.nodesToAdd = nodesToAdd
+    sp.edgesToAdd = edgesToAdd
+    sp.edgesToRemove = edgesToRemove
+    sp.edgeObjectsToRemove = objToRemove
+    sp.edgeObjectsToAdd = objToAdd
+
+    -- 4) Konstruktionen
+    local consAdd, consRemove = {}, {}
+    local function conEntity(c)
+      local ce = api.type.SimpleProposal.ConstructionEntity.new()
+      ce.fileName = c.fileName
+      local params = {}
+      for k, v in pairs(c.params or {}) do params[k] = v end
+      -- Parameter "seed" verlangen manche Konstruktionen; aus der Position ableiten
+      if params.seed == nil then params.seed = math.floor(math.abs(c.pos.x * 31 + c.pos.y * 17)) % 100000 end
+      ce.params = params
+      ce.transf = listToMat4(c.transf)
+      ce.playerEntity = player()
+      if c.name then ce.name = c.name end
+      return ce
+    end
+    for _, c in ipairs(op.consRemove or {}) do
+      local id = findConstruction(c.pos, c.fileName)
+      if id then consRemove[#consRemove + 1] = id end
+    end
+    for _, c in ipairs(op.consAdd or {}) do consAdd[#consAdd + 1] = conEntity(c) end
+    -- Ausbau einer Konstruktion: ersetzen, alte -> neue Konstruktion zuordnen
+    -- (SimpleProposal.old2new: "must be an index in constructionsToAdd").
+    -- OFFEN: ob der Index bei 0 oder 1 beginnt, sagt die Referenz nicht;
+    -- angenommen wird 0 (Index eines C++-Vektors).
+    local old2new = {}
+    for _, u in ipairs(op.consUpdate or {}) do
+      local id = findConstruction(u.match.pos, u.match.fileName)
+      if id then
+        consRemove[#consRemove + 1] = id
+        consAdd[#consAdd + 1] = conEntity({ fileName = u.fileName, params = u.params, transf = u.transf,
+          pos = u.match.pos, name = u.name })
+        old2new[id] = #consAdd - 1
+      end
+    end
+    proposal.constructionsToAdd = consAdd
+    proposal.constructionsToRemove = consRemove
+    if next(old2new) then proposal.old2new = old2new end
+
+    if #nodesToAdd + #edgesToAdd + #edgesToRemove + #objToAdd + #objToRemove + #consAdd + #consRemove == 0 then
+      return cb(true)
+    end
+    -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated)
+    api.cmd.sendCommand(api.cmd.makeWorldBuildProposalCmd(proposal, newContext(), true, false),
+      function(_, success)
+        cb(success and true or false, success and nil or "Bauvorschlag abgelehnt")
+      end)
+  end)
+  note("applyBuild", ok, err)
+  if not ok then cb(false, tostring(err)) end
+end
+
+-- Fahrzeuge -----------------------------------------------------------------------
+
+local function vehicleModels(tvc)
+  local models = {}
+  for _, part in ipairs(list(tvc.vehicles)) do
+    models[#models + 1] = {
+      model = api.res.modelRep.getName(part.part.modelId),
+      reversed = part.part.reversed and true or false,
+    }
+  end
+  return models
+end
+
+local function myEntities(typ)
+  return list(try("getEntitiesWithComponent(" .. typ .. ")", function()
+    return api.engine.getEntitiesWithComponent(CT(typ), { requireOwnedByPlayer = player() })
+  end))
+end
+
+function A.listVehicles()
+  local res = {}
+  for _, id in ipairs(myEntities("TRANSPORT_VEHICLE")) do
+    local ok, rec = pcall(function()
+      local tv = comp(id, "TRANSPORT_VEHICLE")
+      if not tv then return nil end
+      local nameC = comp(id, "NAME")
+      return {
+        pos = vec(api.engine.util.vehicle.getPosition(id)) or { x = 0, y = 0, z = 0 },
+        line = (tv.line and tv.line >= 0) and tv.line or nil,
+        stop = tv.stopIndex or 0,
+        name = nameC and nameC.name or nil,
+        config = { models = vehicleModels(tv.transportVehicleConfig) },
+      }
+    end)
+    if ok and rec then res[id] = rec elseif not ok then note("readVehicle", false, rec) end
+  end
+  return res
+end
+
+-- Nächstes Depot (Konstruktion mit Depot) zur Position
+local function findDepot(pos)
+  local best, bestD
+  for _, id in ipairs(entitiesInArea({ x = pos.x, y = pos.y, r = 300 }, "CONSTRUCTION")) do
+    local c = comp(id, "CONSTRUCTION")
+    local depots = c and list(c.depots) or {}
+    if #depots > 0 then
+      local tf = mat4ToList(c.transf)
+      local d = math.sqrt(((tf[13] or 0) - pos.x) ^ 2 + ((tf[14] or 0) - pos.y) ^ 2)
+      if not bestD or d < bestD then best, bestD = depots[1], d end
+    end
+  end
+  return best
+end
+
+local function makeVehicleConfig(config)
+  local cfg = api.type.TransportVehicleConfig.new()
+  local parts = {}
+  for i, m in ipairs(config.models or {}) do
+    local part = api.type.TransportVehiclePart.new()
+    part.part.modelId = api.res.modelRep.find(m.model)
+    part.part.reversed = m.reversed and true or false
+    parts[i] = part
+  end
+  cfg.vehicles = parts
+  return cfg
+end
+
+local function simpleCmd(name, makeFn, cb)
+  local ok, err = pcall(function()
+    api.cmd.sendCommand(makeFn(), function(_, success) cb(success and true or false) end)
+  end)
+  note(name, ok, err)
+  if not ok then cb(false) end
+end
+
+function A.buyVehicle(rec, cb)
+  local ok, err = pcall(function()
+    local depot = findDepot(rec.pos)
+    if not depot then return cb(false) end
+    local cmd = api.cmd.makeVehicleBuyCmd(player(), depot, makeVehicleConfig(rec.config))
+    api.cmd.sendCommand(cmd, function(res, success)
+      local vid = success and res and res.resultVehicleEntity or nil
+      if vid and rec.name then
+        pcall(function() api.cmd.sendCommand(api.cmd.makeEntitySetNameCmd(vid, rec.name)) end)
+      end
+      cb(success and vid ~= nil, vid)
+    end)
+  end)
+  note("buyVehicle", ok, err)
+  if not ok then cb(false) end
+end
+
+function A.replaceVehicle(id, config, cb)
+  simpleCmd("replaceVehicle", function() return api.cmd.makeVehicleReplaceCmd(id, makeVehicleConfig(config)) end, cb)
+end
+
+function A.sellVehicle(id, cb)
+  simpleCmd("sellVehicle", function() return api.cmd.makeVehicleSellCmd({ id }) end, cb)
+end
+
+function A.setVehicleLine(vid, lineId, stop, cb)
+  if not lineId then
+    return simpleCmd("sendToDepot", function() return api.cmd.makeVehicleSendToDepotCmd(vid, false) end, cb)
+  end
+  simpleCmd("setLine", function() return api.cmd.makeVehicleSetLineCmd(vid, lineId, stop or 0) end, cb)
+end
+
+function A.renameEntity(id, name, cb)
+  simpleCmd("setName", function() return api.cmd.makeEntitySetNameCmd(id, name) end, cb)
+end
+
+-- Linien --------------------------------------------------------------------------
+
+-- Position einer Station: Transformation der Konstruktion, zu der sie gehört
+local function stationPos(stationEntity)
+  local con = api.engine.system.streetConnectorSystem.getConstructionEntityForStation(stationEntity)
+  local c = comp(con, "CONSTRUCTION")
+  if not c then return nil end
+  local tf = mat4ToList(c.transf)
+  return { x = tf[13], y = tf[14], z = tf[15] }
+end
+
+function A.listLines()
+  local res = {}
+  local ids = list(try("getLinesForPlayer", function()
+    return api.engine.system.lineSystem.getLinesForPlayer(player())
+  end))
+  for _, id in ipairs(ids) do
+    local ok, rec = pcall(function()
+      local l = comp(id, "LINE")
+      if not l then return nil end
+      local stops = {}
+      for _, s in ipairs(list(l.stops)) do
+        local sg = comp(s.stationGroup, "STATION_GROUP")
+        local st = sg and list(sg.stations)[(s.station or 0) + 1]
+        stops[#stops + 1] = { pos = (st and stationPos(st)) or { x = 0, y = 0, z = 0 }, terminal = s.terminal or 0 }
+      end
+      local nameC = comp(id, "NAME")
+      local colorC = comp(id, "COLOR")
+      return {
+        name = nameC and nameC.name or ("Linie " .. id), stops = stops,
+        color = colorC and { colorC.color.x, colorC.color.y, colorC.color.z } or nil,
+      }
+    end)
+    if ok and rec then res[id] = rec elseif not ok then note("readLine", false, rec) end
+  end
+  return res
+end
+
+local function stopFor(s)
+  for _, st in ipairs(entitiesInArea({ x = s.pos.x, y = s.pos.y, r = 60 }, "STATION")) do
+    local p = stationPos(st)
+    if p and math.abs(p.x - s.pos.x) + math.abs(p.y - s.pos.y) < 3 then
+      local group = api.engine.system.stationGroupSystem.getStationGroup(st)
+      local sg = comp(group, "STATION_GROUP")
+      for idx, member in ipairs(sg and list(sg.stations) or {}) do
+        if member == st then
+          local stop = api.type.Line.Stop.new()
+          stop.stationGroup = group
+          stop.station = idx - 1
+          stop.terminal = s.terminal or 0
+          return stop
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function makeLine(rec)
+  local line = api.type.Line.new()
+  local stops = {}
+  for i, s in ipairs(rec.stops or {}) do
+    local stop = stopFor(s)
+    if not stop then error("Haltestelle nicht gefunden bei " .. s.pos.x .. "/" .. s.pos.y) end
+    stops[i] = stop
+  end
+  line.stops = stops
+  return line
+end
+
+local function color(rec)
+  local c = rec.color or { 0.5, 0.5, 0.5 }
+  return api.type.Vec3f.new(c[1], c[2], c[3])
+end
+
+function A.createLine(rec, cb)
+  local ok, err = pcall(function()
+    local cmd = api.cmd.makeLineCreateCmd(rec.name or "Linie", color(rec), player(), makeLine(rec))
+    api.cmd.sendCommand(cmd, function(res, success)
+      cb(success and true or false, success and res and res.resultEntity or nil)
+    end)
+  end)
+  note("createLine", ok, err)
+  if not ok then cb(false) end
+end
+
+function A.updateLine(id, rec, cb)
+  simpleCmd("updateLine", function() return api.cmd.makeLineUpdateCmd(id, makeLine(rec)) end, function(ok)
+    if ok and rec.name then pcall(function() api.cmd.sendCommand(api.cmd.makeEntitySetNameCmd(id, rec.name)) end) end
+    if ok and rec.color then
+      try("setLineColor", function() api.cmd.sendCommand(api.cmd.makeEntitySetColorCmd(id, color(rec))) end)
+    end
+    cb(ok)
+  end)
+end
+
+function A.deleteLine(id, cb)
+  simpleCmd("deleteLine", function() return api.cmd.makeLineDestroyCmd(id) end, cb)
+end
+
+-- Ereignisse der Bauwerkzeuge ---------------------------------------------------------
+--
+-- guiHandleEvent bekommt nach jeder Bauaktion "builder.proposalApply" mit der
+-- Werkzeug-ID (constructionBuilder, streetTerminalBuilder, bulldozer,
+-- trackBuilder, streetBuilder …) und ProposalEventData { proposal, data, result }.
+
+function A.isBuildEvent(id, name) return name == "builder.proposalApply" end
+
+-- Bereich einer Bauaktion aus dem Vorschlag
+function A.eventArea(id, name, param)
+  local pts = {}
+  local function add(p) if p and p.x and p.y then pts[#pts + 1] = { x = p.x, y = p.y } end end
+  local function addTf(m) local t = mat4ToList(m); add({ x = t[13], y = t[14] }) end
+  pcall(function()
+    local prop = param.proposal
+    local sp = prop.proposal
+    for _, n in ipairs(list(sp.addedNodes)) do add(n.comp.position) end
+    for _, s in ipairs(list(sp.addedSegments)) do add(s.comp.position0); add(s.comp.position1) end
+    for _, s in ipairs(list(sp.removedSegments)) do add(s.comp.position0); add(s.comp.position1) end
+    for _, n in ipairs(list(sp.removedNodes)) do add(n.comp.position) end
+    for _, c in ipairs(list(prop.toAdd)) do addTf(c.transf) end
+    for _, id2 in ipairs(list(prop.toRemove)) do
+      local c = comp(id2, "CONSTRUCTION")
+      if c then addTf(c.transf) end
+    end
+  end)
+  pcall(function()
+    for _, id2 in ipairs(list(param.result)) do
+      local c = comp(id2, "CONSTRUCTION")
+      if c then addTf(c.transf) end
+      local e = comp(id2, "BASE_EDGE")
+      if e then add(e.position0); add(e.position1) end
+    end
+  end)
+  if #pts == 0 then return nil end
+  local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+  for _, p in ipairs(pts) do
+    minX, minY = math.min(minX, p.x), math.min(minY, p.y)
+    maxX, maxY = math.max(maxX, p.x), math.max(maxY, p.y)
+  end
+  local cx, cy = (minX + maxX) / 2, (minY + maxY) / 2
+  return { x = cx, y = cy, r = math.sqrt((maxX - cx) ^ 2 + (maxY - cy) ^ 2) + 150 }
+end
+
+-- ProposalData.costs: "Total cost of the proposal, in game currency."
+function A.eventCost(param)
+  local ok, c = pcall(function() return param.data.costs end)
+  if ok and type(c) == "number" then return c end
+  return nil
+end
+
+-- Geländeänderung im Vorschlag? (Proposal.terrain.baseHeightMod: GridVec2f)
+-- Ein Befehl, um Höhen direkt zu setzen, ist nicht dokumentiert. Gelände
+-- erreicht die Mitspieler deshalb über den Kartenabgleich.
+function A.isTerrainChange(param)
+  local ok, r = pcall(function()
+    local g = param.proposal.terrain.baseHeightMod
+    return g.width > 0 and g.height > 0
+  end)
+  return ok and r or false
+end
+
+-- Markierungen im Gelände (Position/Baubereich der Mitspieler) ---------------------------
+-- api.gui.mission.setZoneCircle(key, center, radius, draw, drawColor, prohibitBuilding)
+
+function A.setMarker(id, pos, r, colorRGB, filled)
+  try("setMarker", function()
+    local c = colorRGB or { 1, 0.5, 0 }
+    api.gui.mission.setZoneCircle(id, api.type.Vec2f.new(pos.x, pos.y), r, true,
+      api.type.Vec4f.new(c[1] or 1, c[2] or 0.5, c[3] or 0, filled and 0.25 or 0.8), false, false)
+  end)
+end
+
+function A.clearMarker(id)
+  try("clearMarker", function() api.gui.mission.removeZone(id) end)
+end
+
+-- Persistenz / Spielstand ------------------------------------------------------------
+
+-- An den Engine-Teil des eigenen Game-Scripts schicken, der es mit
+-- state:set() im Spielstand ablegt.
+function A.persist(tbl)
+  try("persist", function()
+    api.cmd.sendCommand(api.cmd.makeScriptingSendEventCmd("lanmp", "lanmp", "lanmpPersist", tbl))
+  end)
+end
+
+-- app.saveGame(name, callBack, isMapEditor)
+function A.saveGame(name, cb)
+  local ok = try("saveGame", function()
+    app.saveGame(name, function() cb(true) end, false)
+    return true
+  end)
+  if not ok then cb(false) end
+end
+
+-- app.loadGame(saveId, isMapEditor) mit SaveGameId { saveGameName, saveGameNamespace }
+function A.loadGame(name)
+  return try("loadGame", function()
+    local id = api.type.SavegameId.new()
+    id.saveGameName = name
+    id.saveGameNamespace = app.SaveGameNamespace.getSavegame()
+    app.loadGame(id, false)
+    return true
+  end) or false
+end
+
+-- Namen der vorhandenen Spielstände (die Bridge findet damit den Spielstand-Ordner)
+function A.saveGameNames()
+  local res = {}
+  local all = try("findAllSavegames", function()
+    return app.findAllSavegames(app.SaveGameNamespace.getSavegame())
+  end)
+  for _, info in ipairs(list(all)) do
+    local ok, n = pcall(function() return info.saveName end)
+    if ok and n then res[#res + 1] = n end
+    if #res >= 50 then break end
+  end
+  return res
+end
+
+function A.userDataFolder()
+  return try("getUserDataFolder", function() return app.getUserDataFolder() end)
+end
+
+function A.log(msg)
+  if debugPrint then debugPrint(msg) else print(msg) end
+end
+
+function A.diagnose()
+  local res = {}
+  for _, d in pairs(diag) do res[#res + 1] = d end
+  table.sort(res, function(a, b) return a.name < b.name end)
+  return res
+end
+
+return A

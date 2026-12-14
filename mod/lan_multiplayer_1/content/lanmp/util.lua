@@ -1,6 +1,6 @@
 -- Kleine Hilfsfunktionen ohne Abhängigkeit zur Spiel-API.
 
-local json = require "lanmp/json"
+local json = require "/lanmp/json.lua"
 
 local util = {}
 

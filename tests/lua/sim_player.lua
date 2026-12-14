@@ -3,24 +3,30 @@
 -- echten Bridges gestartet.
 --
 -- Ablauf: Lobby -> Start -> Karte übertragen -> gemeinsames Bauen (Gleise,
--- Bahnhof, Asset, Oberleitung, Signale, Wegpunkt, Gelände) -> eigene Linien
--- und Fahrzeuge -> Tempo-Wunsch des Mitspielers -> künstlicher Desync beim
--- Mitspieler -> automatische Neusynchronisation.
+-- Bahnhof, Asset, Oberleitung, Signale, Wegpunkt) -> Gelände des Gastgebers
+-- -> eigene Linien und Fahrzeuge -> Tempo-Wunsch des Mitspielers ->
+-- künstlicher Desync beim Mitspieler -> automatische Neusynchronisation
+-- (bringt auch das Gelände des Gastgebers zum Mitspieler).
+--
+-- Der Austauschordner entspricht "<Userdata>/lanmp"; userdata_fs.lua ersetzt
+-- app.saveUserdata/loadUserdata/removeUserdata.
 --
 --   lua5.1 tests/lua/sim_player.lua <host|client> <austauschordner> <spielstandordner> <ausgabe.json> <dauer_s>
-package.path = "mod/lan_multiplayer_1/res/scripts/?.lua;tests/lua/?.lua;" .. package.path
+dofile("tests/lua/setup.lua")
 
-local json = require "lanmp/json"
-local Session = require "lanmp/session"
+local json = require "/lanmp/json.lua"
+local Session = require "/lanmp/session.lua"
 local W = require "fake_world"
+local UD = require "userdata_fs"
 
 local role, exDir, saveDir, outFile, duration = arg[1], arg[2], arg[3], arg[4], tonumber(arg[5] or "25")
 local DT = 0.05
 
 local world, session
 local function newSession(store)
-  session = Session.new({ api = world:api(), fs = io, dir = exDir, store = store or {},
+  session = Session.new({ api = world:api(), backend = UD.new(exDir), store = store or {},
     config = { startCapital = 1000000, syncPeriod = 3 } })
+  session:writeProbe()
 end
 
 if role == "host" then
@@ -44,7 +50,7 @@ local function once(name, cond, fn)
 end
 
 local function localEvent(id, param)
-  session:onGuiEvent(id, "builder.apply", param, world.clockValue)
+  session:onGuiEvent(id, "builder.proposalApply", param, world.clockValue)
 end
 
 local function findCon(pattern, x, y)
@@ -108,6 +114,10 @@ while world.clockValue < duration do
           { density = 3 })
         localEvent("constructionBuilder", param)
       end)
+      -- Gelände: wird nicht als Befehl übertragen, sondern mit der Karte
+      once("terrain", t > done.clientInAt + 4.0, function()
+        localEvent("bulldozer", world:terraform({ x = 600, y = 600 }, 25, 5))
+      end)
       once("catenary", t > done.clientInAt + 3.0, function()
         local e = world:findEdgeBetween({ x = 0, y = 0 }, { x = 1000, y = 0 })
         local _, param = world:upgradeEdge(e, { catenary = true })
@@ -139,9 +149,6 @@ while world.clockValue < duration do
         localEvent("trackBuilder", world:placeObject(e, 0.7, "railroad/signal_path_new.mdl", false, "SIGNAL", true))
         localEvent("trackBuilder", world:placeObject(e, 0.5, "railroad/waypoint.mdl", true, "WAYPOINT"))
       end)
-      once("terrain", t > activeAt + 5.0, function()
-        localEvent("terrainBuilder", world:terraform({ x = 600, y = 600 }, 25, 5))
-      end)
       once("speed", t > activeAt + 6.0, function()
         world.speed = 2        -- Spieler klickt auf "schneller" -> Wunsch an den Gastgeber
       end)
@@ -171,5 +178,6 @@ f:write(json.encode({
   resyncs = resyncs + session.stats.resyncs, reloads = reloads, desyncInjected = desyncInjected,
   syncRatio = activeFrames > 0 and syncFrames / activeFrames or 0,
   userSpeed = session:isHost() and session.pacer.userSpeed or session.timesync.hostSpeed,
+  terrainEvents = session.stats.terrain or 0,
 }))
 f:close()

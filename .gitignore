@@ -7,3 +7,4 @@ mod/lan_multiplayer_1/exchange/*.json
 mod/lan_multiplayer_1/exchange/*.tmp
 mod/lan_multiplayer_1/exchange/mod_selftest.txt
 *.zip
+dist/

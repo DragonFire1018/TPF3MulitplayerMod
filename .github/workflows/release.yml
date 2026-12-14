@@ -1,0 +1,86 @@
+name: Release
+
+# Ein Release entsteht, sobald ein Pull Request in main gemergt wird.
+# Von Hand: Actions → Release → "Run workflow".
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COMMIT: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.COMMIT }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Lua installieren
+        run: sudo apt-get update && sudo apt-get install -y lua5.1
+
+      - name: Tests
+        run: ./run_tests.sh
+
+      - name: Versions-Tag bestimmen
+        id: tag
+        run: |
+          VERSION=$(python3 -c "import sys; sys.path.insert(0, 'bridge'); import tpf3mp; print(tpf3mp.__version__)")
+          TAG="v$VERSION"
+          # Gibt es die Version schon (keine Versionserhöhung im PR), bekommt der Release eine Build-Nummer.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            TAG="v$VERSION-build.$GITHUB_RUN_NUMBER"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Pakete bauen
+        run: tools/build_release.sh "${{ steps.tag.outputs.tag }}"
+
+      - name: Release-Text
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          {
+            echo "## Installation"
+            echo
+            echo "**\`lan_multiplayer_1-$TAG.zip\`** – die Mod. Entpacken in den Mod-Ordner von Transport Fever 3, sodass dort der Ordner \`lan_multiplayer_1\` liegt, z.B."
+            echo "\`C:\\Program Files (x86)\\Steam\\userdata\\<DeineID>\\3493540\\local\\mods\\lan_multiplayer_1\`."
+            echo "Danach im Spiel die Mod **LAN Multiplayer** aktivieren."
+            echo
+            echo "**\`TPF3-LAN-Multiplayer-$TAG.zip\`** – komplett: Mod, LAN-Bridge (Python 3.8+), Startdateien für Windows/Linux und Anleitung. Wird auf jedem PC zum Spielen gebraucht."
+            echo
+            if [ -n "$PR_URL" ]; then
+              echo "Aus Pull Request: [$PR_TITLE]($PR_URL)"
+              echo
+            fi
+          } > dist/notes.md
+
+      - name: Release erstellen
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$COMMIT" \
+            --title "LAN Multiplayer $TAG" \
+            --notes-file dist/notes.md \
+            --generate-notes \
+            dist/lan_multiplayer_1-"$TAG".zip \
+            dist/TPF3-LAN-Multiplayer-"$TAG".zip

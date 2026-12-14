@@ -5,7 +5,7 @@
 -- der Besitzer. Jeder Rechner führt eine Zuordnung NID <-> lokale ID, die im
 -- Spielstand gespeichert wird.
 
-local util = require "lanmp/util"
+local util = require "/lanmp/util.lua"
 
 local Fleet = {}
 Fleet.__index = Fleet

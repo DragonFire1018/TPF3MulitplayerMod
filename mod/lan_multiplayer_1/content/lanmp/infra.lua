@@ -10,7 +10,7 @@
 -- Lokale Entity-IDs unterscheiden sich zwischen den Rechnern. Infrastruktur
 -- wird deshalb über die POSITION identifiziert (mit Toleranz), nicht über IDs.
 
-local util = require "lanmp/util"
+local util = require "/lanmp/util.lua"
 
 local Infra = {}
 Infra.__index = Infra

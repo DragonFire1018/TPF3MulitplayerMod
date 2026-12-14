@@ -1,0 +1,138 @@
+-- Prüft das Game-Script (lan_multiplayer.script.lua) mit einer nachgebauten
+-- api/app-Oberfläche. Nachgebaut sind genau die dokumentierten Funktionen,
+-- die die Mod benutzt; jeder Aufruf einer anderen Funktion schlägt fehl.
+--   lua5.1 tests/lua/test_gamescript.lua
+dofile("tests/lua/setup.lua")
+local json = require "/lanmp/json.lua"
+
+local t = 0
+local files, cmds = {}, {}
+local function strict(name, tbl)
+  return setmetatable(tbl, { __index = function(_, k) error("nicht nachgebaut: " .. name .. "." .. tostring(k), 2) end })
+end
+
+api = strict("api", {
+  type = strict("api.type", {
+    ComponentType = setmetatable({}, { __index = function(_, k) return k end }),
+    enum = strict("enum", { RoadType = { STREET = 0, TRACK = 1 } }),
+    Vec2f = { new = function(x, y) return { x = x, y = y } end },
+    Vec3f = { new = function(x, y, z) return { x = x, y = y, z = z } end },
+  }),
+  util = strict("api.util", {
+    getApplicationTime = function() return t end,
+    getLocalTime = function() return 1700000000 + math.floor(t) end,
+  }),
+  engine = strict("api.engine", {
+    getComponent = function(id, typ)
+      if typ == "GAME_TIME" then return { gameTime = math.floor(t * 1000) } end
+      if typ == "GAME_SPEED" then return { speedup = 1 } end
+      return nil
+    end,
+    getEntitiesWithComponent = function() return {} end,
+    entityExists = function() return false end,
+    util = strict("api.engine.util", {
+      getWorld = function() return 1 end,
+      getPlayer = function() return 7 end,
+      finance = { getPlayersBalance = function() return 5000000 end },
+    }),
+    system = strict("api.engine.system", {
+      lineSystem = { getLinesForPlayer = function() return {} end },
+    }),
+  }),
+  gui = strict("api.gui", {
+    camera = { getCenter = function() return { x = 10, y = 20, z = 0 } end,
+      getHeightAboveTerrain = function() return 500 end },
+    mouse = { hasTerrainPosition = function() return false end },
+    mission = { setZoneCircle = function() end, removeZone = function() end },
+  }),
+  cmd = strict("api.cmd", {
+    makeScriptingSendEventCmd = function(src, id, name, param)
+      return { kind = "event", src = src, id = id, name = name, param = param }
+    end,
+    makeGameSetSpeedCmd = function(s) return { kind = "speed", s = s } end,
+    sendCommand = function(c, cb) cmds[#cmds + 1] = c; if cb then cb({}, true) end end,
+  }),
+})
+
+app = strict("app", {
+  saveUserdata = function(dir, name, tbl) files[dir .. "/" .. name] = json.decode(json.encode(tbl)) end,
+  loadUserdata = function(dir, name) return files[dir .. "/" .. name] end,
+  removeUserdata = function(dir, name) files[dir .. "/" .. name] = nil end,
+  getUserDataFolder = function() return "C:/Steam/userdata/1/3493540/local" end,
+  findAllSavegames = function(ns) assert(ns == "savegame"); return { { saveName = "meine_karte" } } end,
+  SaveGameNamespace = { getSavegame = function() return "savegame" end },
+})
+local logs = {}
+debugPrint = function(m) logs[#logs + 1] = tostring(m) end
+
+local script = dofile("mod/lan_multiplayer_1/content/lanmp/lan_multiplayer.script.lua")
+local gs = dofile("mod/lan_multiplayer_1/content/lanmp/lan_multiplayer.gs.lua")
+
+local failed = 0
+local function check(cond, msg)
+  if cond then print("  ok    " .. msg) else failed = failed + 1; print("  FEHLER " .. msg) end
+end
+
+-- .gs.lua verweist auf die vier Funktionen
+data = nil
+local desc = (function() gs = nil; dofile("mod/lan_multiplayer_1/content/lanmp/lan_multiplayer.gs.lua"); return data() end)()
+check(desc.guiUpdateScript.fileName == "lan_multiplayer.script@guiUpdate"
+  and desc.handleEventScript.fileName == "lan_multiplayer.script@handleEvent", ".gs.lua nennt die Script-Funktionen")
+
+-- Engine-Zustand
+local stored = nil
+local subs = {}
+local state = {
+  hasEventSubscriptions = function() return next(subs) ~= nil end,
+  subscribeToEvent = function(_, n) subs[n] = true end,
+  set = function(_, v) stored = v end,
+  get = function() return stored end,
+}
+script.update({}, state, 0.1)
+check(subs.lanmpPersist, "update abonniert das Persistenz-Ereignis")
+
+local stateRO = { get = function() return stored end }
+local v = script.guiHandleEvent({}, stateRO, {}, "", "lanmp_ui", "view", nil)
+check(type(v) == "table" and v.bridge == false, "Ansicht vor dem Start")
+
+for _ = 1, 30 do t = t + 0.1; script.guiUpdate({}, stateRO, {}) end
+local probe = files["lanmp/probe"]
+check(probe ~= nil, "probe wird mit app.saveUserdata geschrieben")
+local info = probe and json.decode(probe.json) or {}
+check(info.saveGames and info.saveGames[1] == "meine_karte", "probe enthält die Spielstandnamen")
+check(info.userDataFolder == "C:/Steam/userdata/1/3493540/local", "probe enthält den Userdata-Ordner")
+
+-- Bridge meldet sich als Gastgeber
+files["lanmp/status"] = { json = json.encode({ epoch = "e1", ts = 1700000003, role = "host", playerId = "p1",
+  players = { { id = "p1", name = "Anna", connected = true, active = true } }, inSeq = 0, lobbyStarted = true }) }
+for _ = 1, 10 do t = t + 0.1; script.guiUpdate({}, stateRO, {}) end
+local hello = false
+for name, f in pairs(files) do
+  if name:match("^lanmp/out_") then
+    for _, m in ipairs(json.decode(f.json)) do if m.t == "hello" then hello = true end end
+  end
+end
+check(hello, "hello geht als out_-Datei an die Bridge")
+v = script.guiHandleEvent({}, stateRO, {}, "", "lanmp_ui", "view", nil)
+check(v.bridge == true and v.role == "host" and v.started == true, "Ansicht nach dem Start")
+
+-- Persistenz: GUI -> Script-Event -> Engine-Zustand
+for _ = 1, 120 do t = t + 0.1; script.guiUpdate({}, stateRO, {}) end
+local ev
+for _, c in ipairs(cmds) do if c.kind == "event" and c.name == "lanmpPersist" then ev = c end end
+check(ev ~= nil and ev.id == "lanmp", "Mod-Daten gehen als Script-Event an den Engine-Teil")
+if ev then script.handleEvent({}, state, ev.src, ev.id, ev.name, ev.param) end
+check(stored and stored.lanmp and stored.lanmp.version == 2, "Engine-Teil speichert sie mit state:set")
+
+-- Bau-Ereignis ohne Session-Absturz
+script.guiHandleEvent({}, stateRO, {}, "", "trackBuilder", "builder.proposalApply", { proposal = {}, data = { costs = 100 } })
+check(true, "builder.proposalApply wird verarbeitet")
+
+local errs = {}
+for _, l in ipairs(logs) do
+  if l:find("Fehler") or l:find("fehlgeschlagen") or l:find("gestört") then errs[#errs + 1] = l end
+end
+check(#errs == 0, "keine Fehler im Protokoll" .. (#errs > 0 and (": " .. table.concat(errs, " | ")) or ""))
+
+print(failed == 0 and "\nGame-Script: alles in Ordnung" or ("\nGame-Script: " .. failed .. " Fehler"))
+os.exit(failed == 0 and 0 or 1)

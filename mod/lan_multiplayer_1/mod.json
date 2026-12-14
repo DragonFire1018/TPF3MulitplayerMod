@@ -1,0 +1,14 @@
+{
+    "modId": "lan_multiplayer_1",
+    "revision": 3,
+    "preRunScript": "",
+    "runScript": "",
+    "postRunScript": "",
+    "dependencies": null,
+    "incompatibilities": null,
+    "params": null,
+    "severityAdd": "None",
+    "severityRemove": "Warning",
+    "cosmetic": false,
+    "visible": true
+}

@@ -5,14 +5,14 @@ Gemeinsam auf **einer Karte** spielen – zwei (oder mehr) PCs im selben Netzwer
 - **Lobby wie bei Age of Empires** (im Browser): Spiel im LAN auswählen, Firmenname und Firmenfarbe wählen, „Bereit“, Chat – der Gastgeber klickt **„Spiel starten“** und die Karte wird an alle verteilt (mit Fortschrittsbalken).
 - **Spät dazukommen** (wie OpenTTD): Wer nach dem Start beitritt, bekommt die aktuelle Karte automatisch – das Spiel pausiert dafür kurz.
 - **Jeder hat seine eigene Transportfirma**: eigene LKW, Busse, Züge, Flugzeuge und Schiffe, eigene Linien (mit Linienfarbe), eigene Firmenkasse.
-- **Infrastruktur wird gemeinsam genutzt** – alles, was einer baut, erscheint beim anderen: Gleise, Straßen, Brücken, Tunnel, Bahnhöfe, Depots, Häfen, Flughäfen, **Signale, Wegpunkte, Assets** (Deko, Bäume …), **Ausbauten** (Oberleitung, Gleis-/Straßentyp – Signale bleiben erhalten), Abriss und **Geländeformung** (experimentell).
+- **Infrastruktur wird gemeinsam genutzt** – alles, was einer baut, erscheint beim anderen: Gleise, Straßen, Brücken, Tunnel, Bahnhöfe, Depots, Häfen, Flughäfen, **Signale, Wegpunkte, Assets** (Deko, Bäume …), **Ausbauten** (Oberleitung, Gleis-/Straßentyp – Signale bleiben erhalten) und Abriss. Geländeformung des Gastgebers kommt per Karten-Abgleich.
 - **Lockstep-Takt** (wie OpenTTD / AoE): Die Spielzeit des Gastgebers ist der Taktgeber, fremde Befehle werden zur selben Spielzeit ausgeführt wie beim Absender, und **der Langsamste bestimmt das Tempo**. Jeder Spieler darf pausieren oder schneller stellen – das gilt dann für alle.
 - **Desync-Erkennung** (wie OpenTTD): Alle Rechner vergleichen regelmäßig Prüfsummen der Welt (Infrastruktur, Signale, Fahrzeuge, Linien, Fahrzeugpositionen). Weichen sie ab, wird **automatisch neu synchronisiert**.
-- **Man sieht, wo der andere ist und baut**: farbige Markierung in Firmenfarbe auf der Karte, im Fenster „LAN Multiplayer“ Werkzeug, Entfernung, „Hinspringen“ und „Folgen“.
+- **Man sieht, wo der andere ist und baut**: farbige Markierung in Firmenfarbe auf der Karte, im Fenster „LAN Multiplayer“ Werkzeug, „Hinspringen“ und „Folgen“.
 - **Eigentumsschutz**: Fremde Fahrzeuge und Linien kann man nicht umstellen, umbauen oder umbenennen (wird automatisch rückgängig gemacht).
 - Chat (Lobby und im Spiel), Resync-Knopf und Diagnose im Spiel.
 
-> **Wichtig – bitte lesen:** Transport Fever 3 hat keinen eingebauten Mehrspielermodus und seine Lua-Umgebung keine Netzwerkfunktionen. Diese Mod baut Multiplayer deshalb *um* das Spiel herum (siehe [Wie es funktioniert](#wie-es-funktioniert)). Die Logik ist mit einer simulierten Spielwelt vollständig getestet; die Anbindung an die echte Spiel-API (`game_api.lua`) basiert auf der Lua-API der Transport-Fever-Reihe und muss im echten TF3 noch erprobt werden – siehe [Stand & Grenzen](#stand--grenzen).
+> **Wichtig – bitte lesen:** Transport Fever 3 hat keinen eingebauten Mehrspielermodus und seine Lua-Umgebung keine Netzwerkfunktionen. Diese Mod baut Multiplayer deshalb *um* das Spiel herum (siehe [Wie es funktioniert](#wie-es-funktioniert)). Die Mod benutzt **ausschließlich Funktionen aus der offiziellen TF3-Scripting-Referenz** (<https://tf3-docs.transportfever.net/en/reference/index.html>) – kein `io`, keine erfundenen Aufrufe. Die Logik ist mit einer simulierten Spielwelt vollständig getestet; im echten Spiel erprobt ist sie noch nicht. Wo die Referenz eine Einzelheit offenlässt, steht im Code `OFFEN:` – siehe [Stand & Grenzen](#stand--grenzen).
 
 ---
 
@@ -20,28 +20,46 @@ Gemeinsam auf **einer Karte** spielen – zwei (oder mehr) PCs im selben Netzwer
 
 ```
 mod/lan_multiplayer_1/        Die Mod (in den TF3-Mod-Ordner kopieren)
+  mod.json                    Mod-Kennung, Revision
+  _metadata/modinfo.json      Name, Beschreibung, Autor, Tags
+  content/lanmp/              Game-Script, Oberfläche (React-Plugins), Logik
 bridge/tpf3mp/                LAN-Bridge (Python, nur Standardbibliothek) inkl. Browser-Lobby
 LAN-MP Gastgeber.bat          Startet die Bridge als Gastgeber (Windows)
 LAN-MP Beitreten.bat          Startet die Bridge als Mitspieler (Windows)
 lanmp.sh                      Dasselbe für Linux/macOS
 docs/ARCHITEKTUR.md           Technische Details & Protokoll
+tools/build_release.sh        Baut die Release-Pakete nach dist/
+.github/workflows/            Tests bei jedem Push, Release nach Merge in main
 tests/                        Unit- und End-to-End-Tests
 ```
+
+## Download
+
+Fertige Pakete gibt es unter **[Releases](https://github.com/DragonFire1018/TPF3MulitplayerMod/releases)**:
+
+- `lan_multiplayer_1-<version>.zip` – nur die Mod, zum Entpacken in den TF3-Mod-Ordner.
+- `TPF3-LAN-Multiplayer-<version>.zip` – komplett: Mod, LAN-Bridge, Startdateien und Anleitung.
+
+Ein neuer Release entsteht automatisch, sobald ein Pull Request in `main` gemergt wird (GitHub Action `.github/workflows/release.yml`: Tests → Pakete bauen → Release). Die Version kommt aus `bridge/tpf3mp/__init__.py`; wird sie nicht erhöht, bekommt der Release eine Build-Nummer (`v0.3.0-build.7`). Von Hand: *Actions → Release → Run workflow*. Lokal bauen: `tools/build_release.sh`.
 
 ## Installation (auf **jedem** PC)
 
 1. **Python 3.8 oder neuer** installieren (<https://www.python.org/downloads/> – beim Installieren „Add Python to PATH“ anhaken).
-2. Den Ordner `mod/lan_multiplayer_1` in den Mod-Ordner von Transport Fever 3 kopieren, z.B.
+2. Die Mod (`lan_multiplayer_1-<version>.zip` entpacken bzw. den Ordner `mod/lan_multiplayer_1`) in den Mod-Ordner von Transport Fever 3 kopieren, z.B.
    `C:\Program Files (x86)\Steam\userdata\<DeineID>\3493540\local\mods\lan_multiplayer_1`
 3. Im Spiel beim Starten/Laden eines Spielstands die Mod **„LAN Multiplayer“** aktivieren.
 4. Windows-Firewall: Beim ersten Start der Bridge den Zugriff für **private Netzwerke** erlauben
    (TCP-Port 47800, UDP-Port 47801). Die Browser-Lobby (Port 47880) ist nur auf dem eigenen PC erreichbar.
 
-Beim ersten Start sucht die Bridge Mod- und Spielstand-Ordner selbst. Findet sie sie nicht, gibt man sie einmal an – sie werden gemerkt:
+**Reihenfolge beim ersten Mal:** erst das Spiel mit aktivierter Mod starten (Spielstand laden genügt), dann die Bridge. Die Mod legt über `app.saveUserdata` im Userdata-Ordner des Spiels den Unterordner `lanmp/` an und schreibt dort eine Datei `probe` mit dem Ordnerpfad und den Namen der vorhandenen Spielstände. Daran findet die Bridge den Austauschordner und den Spielstand-Ordner selbst.
+
+Findet sie ihn nicht (andere Steam-Installation, Linux …): Im Spiel zeigt das Fenster „LAN Multiplayer“ den Austauschordner an. Den Userdata-Ordner gibt man der Bridge einmal an – er wird gemerkt:
 
 ```bash
-python -m tpf3mp host --name Anna --mod-dir "C:\...\mods\lan_multiplayer_1" --save-dir "C:\...\local\save"
+python -m tpf3mp host --name Anna --userdata "C:\Program Files (x86)\Steam\userdata\<DeineID>\3493540\local"
 ```
+
+`--save-dir` braucht man nur, falls der Spielstand-Ordner nicht automatisch gefunden wird.
 
 ## Spielen
 
@@ -52,25 +70,27 @@ python -m tpf3mp host --name Anna --mod-dir "C:\...\mods\lan_multiplayer_1" --sa
 
 **Mitspieler (PC 2, 3 …):**
 
-1. Transport Fever 3 starten (Mod aktiviert – im Hauptmenü warten genügt).
+1. Transport Fever 3 starten, irgendeinen Spielstand mit aktivierter Mod laden (die Mod läuft nur in einem Spiel, nicht im Hauptmenü).
 2. `LAN-MP Beitreten.bat` starten (oder `./lanmp.sh join --name Ben`). In der Lobby erscheinen die Spiele im LAN → **Beitreten**. (Wird nichts gefunden: IP des Gastgebers eintippen.)
 
-**In der Lobby:** Firmenname und Farbe wählen, **Bereit** klicken, chatten. Der Gastgeber sieht, wer bereit ist, und klickt **Spiel starten** (auch im Spiel-Fenster „LAN-MP“ möglich).
+**In der Lobby:** Firmenname und Farbe wählen, **Bereit** klicken, chatten. Der Gastgeber sieht, wer bereit ist, und klickt **Spiel starten** (auch im Spielfenster „LAN Multiplayer“ möglich).
 
 **Danach läuft es automatisch:**
 
-1. Das Spiel des Gastgebers pausiert und wird als **`lanmp_sync`** gespeichert (falls das Spiel kein automatisches Speichern erlaubt, fordert die Mod dazu auf).
+1. Das Spiel des Gastgebers pausiert und wird mit `app.saveGame` als **`lanmp_sync`** gespeichert.
 2. Die Bridge überträgt den Spielstand an alle Mitspieler (Fortschrittsbalken in der Lobby).
-3. Die Mitspieler laden **`lanmp_sync`** (Hauptmenü → Spiel laden).
+3. Die Mod der Mitspieler lädt **`lanmp_sync`** mit `app.loadGame`. Klappt das nicht, steht im Fenster die Aufforderung, ihn von Hand zu laden.
 4. Sobald alle drin sind, läuft das Spiel weiter – ab jetzt im Lockstep.
 
 Wer später dazukommt, durchläuft dieselben Schritte (Drop-in); alle anderen pausieren währenddessen kurz.
 
-Im Spiel öffnet der Knopf **„LAN-MP“** unten in der Statusleiste das Fenster mit Mitspielern (Firma, Status, Kasse, Werkzeug), Takt und Tempo, Prüfsummen-Status, Chat, *Hinspringen*, *Folgen*, *Resync* und *Diagnose*.
+Im Spiel steht unten in der **Spielleiste** der Kurzstatus („LAN-MP: 2 Spieler“). Ein Klick darauf öffnet das Fenster **„LAN Multiplayer“** mit Mitspielern (Firma, Status, Kasse, Fahrzeuge, Werkzeug), Takt und Tempo, Prüfsummen-Status, Chat, *Hinspringen*, *Folgen*, *Bereit*, *Spiel starten*, *Karte neu abgleichen* und *Diagnose*.
 
 **Tempo/Pause:** Jeder stellt im Spiel wie gewohnt Pause oder 1×/2×/4× ein – der Wunsch geht an den Gastgeber und gilt für alle. Hängt ein Rechner hinterher, wartet das Spiel auf ihn („Gastgeber wartet auf …“).
 
-**Desync:** Weicht eine Welt ab, zeigt das Fenster „⚠ Prüfsumme weicht ab“; passiert das zweimal hintereinander, wird der Mitspieler automatisch neu synchronisiert (Karte kommt neu, `lanmp_sync` laden). *Resync* löst das jederzeit von Hand aus.
+**Desync:** Weicht eine Welt ab, zeigt das Fenster „Prüfsumme: Abweichung erkannt“; passiert das zweimal hintereinander, wird der Mitspieler automatisch neu synchronisiert (Karte kommt neu). *Karte neu abgleichen* löst das jederzeit von Hand aus.
+
+**Gelände:** Die Referenz enthält keinen Befehl, Geländehöhen zu setzen. Geländeformung wird deshalb erkannt, aber nicht als Einzelaktion übertragen. Formt der **Gastgeber** Gelände, bekommen die Mitspieler es mit *Karte neu abgleichen* (die Mod weist darauf hin). Mitspieler sollten Gelände nicht formen – das geht beim nächsten Abgleich verloren.
 
 Ohne Lobby (Beitritt jederzeit, Spiel läuft sofort): `python -m tpf3mp host --no-lobby`. Ohne Browser: `--no-browser` (Adresse steht im Konsolenfenster).
 
@@ -81,46 +101,55 @@ Ohne Lobby (Beitritt jederzeit, Spiel läuft sofort): `python -m tpf3mp host --n
 ┌───────────────────────┐                         ┌───────────────────────┐
 │ Transport Fever 3     │                         │ Transport Fever 3     │
 │  └ Mod (Lua)          │                         │  └ Mod (Lua)          │
-│     ▲ Dateien ▼       │                         │     ▲ Dateien ▼       │
+│   ▲ app.saveUserdata ▼│                         │   ▲ app.saveUserdata ▼│
 │ LAN-Bridge (Python) ◄─┼──── TCP im LAN ────────►┼─ LAN-Bridge (Python) │
 └───────────────────────┘                         └───────────────────────┘
 ```
 
-- **Mod ↔ Bridge über Dateien:** Die Lua-Umgebung des Spiels hat keine Sockets. Die Mod schreibt ihre Nachrichten zeilenweise in eine Datei im Ordner `exchange/`, die Bridge liest sie und schickt sie übers LAN – und umgekehrt.
+- **Mod ↔ Bridge über Userdata-Dateien:** Die Lua-Umgebung des Spiels hat keine Sockets und keinen freien Dateizugriff. Die Referenz bietet aber `app.saveUserdata` / `app.loadUserdata` / `app.removeUserdata`, die Lua-Tabellen im Userdata-Ordner des Spiels ablegen. Darüber tauschen Mod und Bridge kleine Nachrichten-Dateien aus (`lanmp/out_…`, `lanmp/in_…`, `lanmp/status`). Das genaue Dateiformat lernt die Bridge aus der Datei `probe`, die die Mod selbst geschrieben hat.
 - **Gastgeber ist die Autorität:** Er bringt alle Änderungen in eine feste Reihenfolge, prüft Eigentumsregeln und gibt Spielzeit und Geschwindigkeit vor.
 - **Änderungen statt Positionen:** Übertragen werden Aktionen (Gleis gebaut, Bahnhof ausgebaut, Fahrzeug gekauft, Linie geändert …). Beide Spiele simulieren dieselbe Welt mit denselben Fahrzeugen auf denselben Linien zur selben Spielzeit – dadurch fahren die Züge auf beiden PCs gleich.
+- **Bauen** wird am Ereignis `builder.proposalApply` der Bauwerkzeuge (`trackBuilder`, `streetBuilder`, `constructionBuilder`, `streetTerminalBuilder`, `bulldozer`) erkannt. Der betroffene Bereich wird mit `api.engine.util.octree.findEntitiesInCircle` neu eingelesen und mit dem letzten Stand verglichen. Angewendet wird beim Mitspieler über `api.cmd.makeWorldBuildProposalCmd` (Kanten, Knoten, Signale/Wegpunkte als Kantenobjekte, Konstruktionen).
 - **Infrastruktur wird über die Position erkannt**, Fahrzeuge und Linien über eine Netzwerk-ID mit Besitzer (z.B. `p2:v17` = 17. Fahrzeug von Spieler 2), weil die internen IDs auf beiden PCs verschieden sind.
-- **Lockstep:** Jede Aktion trägt die Spielzeit, zu der sie gemacht wurde; die anderen führen sie zur selben Spielzeit aus. Mitspieler melden ihre Spielzeit laufend zurück; liegt einer mehr als 1,5 s zurück, hält der Gastgeber an, bis er aufgeholt hat. Mitspieler, die voraus sind, warten kurz; liegen sie zurück, laufen sie eine Stufe schneller.
-- **Desync-Prüfung:** Alle 20 Spielsekunden schickt jede Mod eine Prüfsumme (Anzahl/Positionen/Typen aller Kanten, Konstruktionen, Signale; Fahrzeuge, Linien; Stichprobe der Fahrzeugpositionen). Der Gastgeber vergleicht nur Stände, die nachweislich dieselben Befehle enthalten (keine Fehlalarme durch Befehle, die noch unterwegs sind).
-- **Firmenkassen:** Das Spiel kennt nur eine Kasse. Die Mod teilt sie auf: Baukosten und Fahrzeugkäufe bekommt, wer gebaut/gekauft hat; das laufende Ergebnis wird nach Liniengewinn bzw. Anzahl Fahrzeugen verteilt.
+- **Lockstep:** Jede Aktion trägt die Spielzeit (`GAME_TIME`), zu der sie gemacht wurde; die anderen führen sie zur selben Spielzeit aus. Mitspieler melden ihre Spielzeit laufend zurück; liegt einer mehr als 1,5 s zurück, hält der Gastgeber an (`makeGameSetSpeedCmd`), bis er aufgeholt hat.
+- **Desync-Prüfung:** Alle 20 Spielsekunden schickt jede Mod eine Prüfsumme (Kanten, Konstruktionen, Signale, Fahrzeuge, Linien, Stichprobe der Fahrzeugpositionen). Der Gastgeber vergleicht nur Stände, die nachweislich dieselben Befehle enthalten.
+- **Firmenkassen:** Das Spiel kennt nur eine Kasse. Die Mod teilt sie auf: Baukosten (`ProposalData.costs` aus dem Bau-Ereignis) und Fahrzeugkäufe bekommt, wer gebaut/gekauft hat; das laufende Ergebnis wird nach Liniengewinn bzw. Anzahl Fahrzeugen verteilt.
+- **Mod-Zustand im Spielstand:** über das Game-Script-State-API (`state:set`, Ereignis `lanmpPersist`), damit nach dem Laden klar ist, welche Aktionen schon enthalten sind.
 
 Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 
 ## Stand & Grenzen
 
-Ehrlich gesagt, was geht und was (noch) nicht:
-
 | Bereich | Stand |
 |---|---|
 | LAN-Bridge (Verbindung, Suche, Lobby im Browser, Spielstand-Übertragung, Reihenfolge, Eigentumsprüfung, Desync-Vergleich) | fertig, getestet |
-| Mod-Logik (Bau-Abgleich inkl. Signale/Wegpunkte/Assets/Ausbau/Brücken/Tunnel, Gelände, Fuhrpark/Linien, Eigentum, Firmenkassen, Lockstep, Tempo, Prüfsummen, Anwesenheit) | fertig, mit simulierter Welt getestet |
-| Spiel-Adapter `game_api.lua` (echte TF3-API) | **ungetestet im echten Spiel** – basiert auf der API der TF-Reihe (`api.engine`, `api.cmd`, `game.interface`, `game.gui`). Einzelne Funktionsnamen können in TF3 abweichen. Das Fenster *Diagnose* zeigt, welche Aufrufe funktionieren. Alles Spielspezifische steckt nur in dieser einen Datei. |
-| Datei-Zugriff aus Lua (`io`) | Voraussetzung. Funktioniert er in TF3 nicht, meldet die Diagnose „Austauschordner-Problem“. |
-| Automatisches Speichern/Laden | Die API bietet dafür keinen dokumentierten Befehl → Gastgeber speichert `lanmp_sync`, Mitspieler lädt ihn von Hand (wird angezeigt). |
-| Fahrzeugpositionen | werden nicht direkt übertragen (das Spiel bietet kein „Fahrzeug versetzen“). Beide Spiele simulieren dasselbe im Lockstep; die Desync-Prüfung erkennt, wenn Fahrzeuge auseinanderlaufen (im Schnitt > 400 m), und synchronisiert neu. |
-| Geländeformung | **experimentell**: wird als Höhenraster übertragen und über eine Hilfs-Konstruktion angewendet; das Ergebnis kann leicht abweichen. |
-| Markierungen auf der Karte | über `game.interface.setZone` (aus TF2) – falls TF3 das nicht kennt, bleibt die Anzeige im Fenster. |
+| Mod-Logik (Bau-Abgleich inkl. Signale/Wegpunkte/Assets/Ausbau/Brücken/Tunnel, Fuhrpark/Linien, Eigentum, Firmenkassen, Lockstep, Tempo, Prüfsummen, Anwesenheit) | fertig, mit simulierter Welt getestet |
+| Spiel-Adapter `content/lanmp/game_api.lua` | nur dokumentierte Aufrufe; **im echten Spiel noch nicht erprobt**. Alles Spielspezifische steckt in dieser Datei. Der Knopf *Diagnose* zeigt, welche Aufrufe im Spiel fehlschlagen. |
+| Geländeformung | kein Befehl in der Referenz → nur über *Karte neu abgleichen* vom Gastgeber |
+| Fahrzeugpositionen | werden nicht direkt übertragen (die Referenz bietet kein „Fahrzeug versetzen“). Die Desync-Prüfung erkennt auseinanderlaufende Fahrzeuge und synchronisiert neu. |
 | Gleichzeitiges Bauen am selben Fleck | kann kollidieren → Fehlermeldung bzw. Desync → automatischer Resync |
-| Firmenkassen | Näherung (siehe oben); das Spiel blockiert Bauen nur, wenn die *gemeinsame* Kasse leer ist |
+| Firmenkassen | Näherung; das Spiel blockiert Bauen nur, wenn die *gemeinsame* Kasse leer ist |
 | Mehr als 2 Spieler | vorgesehen (bis 8 Farben), getestet ist der Ablauf mit 2 |
+
+**Was die Referenz offenlässt (im Spiel zu prüfen, im Code mit `OFFEN:` markiert):**
+
+- Einheit von `GAME_TIME.gameTime` (angenommen: Millisekunden).
+- Ob die Indizes der `old2new`-Zuordnung im Bau-Ergebnis bei 0 oder 1 beginnen (angenommen: 0).
+- Fahrtrichtung von Signalen (nur über die Kantenrichtung abgeleitet).
+- Ob vom Spieler gesetzte Assets einen Besitzer tragen (sonst werden sie nicht als „vom Spieler gebaut“ erkannt).
+- Ob `app` (Speichern/Laden, Userdata) im GUI-Teil des Game-Scripts verfügbar ist, und das genaue Dateiformat von `app.saveUserdata` (die Bridge liest es aus `probe`, statt es anzunehmen).
+- Ob `api.gui.fireGuiScriptEvent` Tabellen als Rückgabewert durchreicht (davon lebt das Fenster).
+- Ob `::ModEntryPointExtension` für Mods gedacht ist (offizielles Beispiel fehlt); falls nicht, bleibt der Status in der Spielleiste und die Browser-Lobby.
+- Ob `guiHandleEvent` die `builder.proposalApply`-Ereignisse bekommt (die Missions-Beispiele sprechen dafür).
+- Wo genau das Spiel Spielstände ablegt (die Bridge sucht sie über die Namen aus `probe`).
 
 ## Fehlerbehebung
 
-- **„Bridge nicht gestartet“** im Spielfenster → Bridge auf diesem PC starten; prüfen, ob `--mod-dir` auf genau den Mod-Ordner zeigt, den das Spiel benutzt.
+- **„LAN-MP: Bridge nicht verbunden“** in der Spielleiste → Bridge auf diesem PC starten; zeigt sie keinen Austauschordner an, `--userdata` auf den Ordner setzen, der im Fenster als „Austauschordner“ steht (ohne `/lanmp`).
 - **Mitspieler findet den Gastgeber nicht** → `--host <IP des Gastgebers>` angeben (die IP zeigt die Gastgeber-Bridge beim Start an); Firewall prüfen.
-- **„Warte auf Spielstand lanmp_sync“** → beim Gastgeber im Spiel unter genau diesem Namen speichern; `--save-dir` prüfen.
-- **„Aktion … konnte nicht angewendet werden“** → *Resync*.
-- **Diagnose** im Fenster zeigt jede Spiel-API-Funktion mit OK/FEHL und die letzten Meldungen.
+- **„Warte auf Spielstand lanmp_sync“** → beim Gastgeber im Spiel unter genau diesem Namen speichern; ggf. `--save-dir` angeben.
+- **„Aktion … konnte nicht angewendet werden“** → *Karte neu abgleichen*.
+- **Diagnose** im Fenster listet jede Spiel-API-Funktion, die einen Fehler geliefert hat, mit der Fehlermeldung. Zusätzlich schreibt die Mod über `debugPrint` ins Spiel-Log.
 
 ## Entwicklung & Tests
 
@@ -128,10 +157,14 @@ Ehrlich gesagt, was geht und was (noch) nicht:
 ./run_tests.sh
 ```
 
-- `tests/lua/test_units.lua` – Mod-Logik mit simulierter Welt (JSON, Bau-Abgleich inkl. Knoten-Verbindung, Abriss, Bahnhofsausbau, Signale/Wegpunkte auch bei umgekehrter Kantenrichtung, Oberleitungs-Ausbau mit Signalen, Assets, Fuhrpark, Fahrzeug-Umbau, Eigentumsschutz, Kassen, Lockstep, Tempo-Wunsch, Dateiaustausch)
-- `tests/python/test_core.py` – Gastgeber-Logik (Lobby, Bereit/Start, Drop-in, Reihenfolge, Ablehnungen, Rückstand, Neuladen, Desync-Erkennung ohne Fehlalarm bei laufenden Befehlen)
-- `tests/python/test_e2e.py` – **komplette Sitzung**: zwei echte Bridges über TCP + zwei simulierte Spieler mit der echten Mod-Logik: Lobby über die Browser-Schnittstelle, Start, Spielstand-Übertragung, gemeinsames Bauen (Gleise, Bahnhof, Asset, Oberleitung, Signale, Wegpunkt, Gelände), je eigene Fahrzeuge/Linien, Eigentumsschutz, Kassen, Anwesenheit, Lockstep, Tempo-Wunsch, künstlicher Desync → automatische Neusynchronisation
+- `tests/lua/test_units.lua` – Mod-Logik mit simulierter Welt (JSON, Bau-Abgleich, Abriss, Bahnhofsausbau, Signale/Wegpunkte, Oberleitung, Assets, Fuhrpark, Eigentumsschutz, Kassen, Lockstep, Tempo, Austausch über Userdata).
+- `tests/lua/test_gamescript.lua` – lädt das echte Game-Script (`.gs.lua` / `.script.lua`) gegen strenge Stubs der dokumentierten API: Ereignis-Abo, Zustand im Spielstand, `probe`, Bau-Ereignis, Fensterdaten.
+- `tests/lua/test_ui.lua` – rendert Spielleiste und Fenster (React-Rezepte) gegen Attrappen: Öffnen/Schließen, Knöpfe, Chat, Diagnose.
+- `tests/python/test_core.py` – Gastgeber-Logik (Lobby, Bereit/Start, Drop-in, Reihenfolge, Ablehnungen, Rückstand, Neuladen, Desync-Erkennung).
+- `tests/python/test_exchange.py` – Lesen/Schreiben der Userdata-Tabellen (Lua-Tabellen-Parser, Format aus `probe`, halb geschriebene Dateien, Spielstand-Suche).
+- `tests/python/test_mod_rules.py` – Mod-Regeln: Längen in `modinfo.json`, Dateinamen klein, UTF-8 ohne BOM, keine Skripte im Mod-Ordner, Lua-Syntax, keine globalen Variablen.
+- `tests/python/test_e2e.py` – **komplette Sitzung**: zwei echte Bridges über TCP + zwei simulierte Spieler mit der echten Mod-Logik: Lobby, Start, Spielstand-Übertragung, gemeinsames Bauen, eigene Fahrzeuge/Linien, Eigentumsschutz, Kassen, Anwesenheit, Lockstep, Tempo-Wunsch, Gelände → Hinweis auf Abgleich, künstlicher Desync → automatische Neusynchronisation.
 
 Benötigt: Python 3.8+, Lua 5.1 (oder LuaJIT).
 
-**Anpassen an die echte TF3-API:** Nur `mod/lan_multiplayer_1/res/scripts/lanmp/game_api.lua` ändern. Die Schnittstelle steht oben in der Datei; `tests/lua/fake_world.lua` ist eine Referenz-Implementierung derselben Schnittstelle.
+**Anpassen an Abweichungen im echten Spiel:** nur `mod/lan_multiplayer_1/content/lanmp/game_api.lua` ändern. Die Schnittstelle steht oben in der Datei; `tests/lua/fake_world.lua` ist eine Referenz-Implementierung derselben Schnittstelle.

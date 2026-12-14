@@ -18,16 +18,16 @@ from .net import DEFAULT_WEB_PORT, ClientRuntime, HostRuntime
 
 
 def resolve_dirs(args, cfg):
-    mod_dir = args.mod_dir or cfg.get("mod_dir") or paths.find_mod_dir()
-    save_dir = args.save_dir or cfg.get("save_dir") or paths.find_save_dir()
+    userdata = args.userdata or paths.find_userdata_dir() or cfg.get("userdata")
+    save_dir = args.save_dir or cfg.get("save_dir")
     problems = []
-    if not mod_dir or not os.path.isfile(os.path.join(mod_dir, "mod.lua")):
-        problems.append("Mod-Ordner nicht gefunden. Bitte mit --mod-dir angeben, z.B.\n"
-                        r'   --mod-dir "C:\Program Files (x86)\Steam\userdata\<ID>\3493540\local\mods\lan_multiplayer_1"')
-    if not save_dir or not os.path.isdir(save_dir):
-        problems.append("Spielstand-Ordner nicht gefunden. Bitte mit --save-dir angeben, z.B.\n"
-                        r'   --save-dir "C:\Program Files (x86)\Steam\userdata\<ID>\3493540\local\save"')
-    return mod_dir, save_dir, problems
+    if not userdata or not os.path.isdir(userdata):
+        problems.append("TF3-Userdata-Ordner nicht gefunden. Bitte mit --userdata angeben, z.B.\n"
+                        r'   --userdata "C:\Program Files (x86)\Steam\userdata\<ID>\3493540\local"' "\n"
+                        "   (Die Mod zeigt den Ordner im Fenster \"LAN Multiplayer\" an.)")
+    if save_dir and not os.path.isdir(save_dir):
+        problems.append(f"Spielstand-Ordner {save_dir} existiert nicht.")
+    return userdata, save_dir, problems
 
 
 def main(argv=None):
@@ -37,8 +37,8 @@ def main(argv=None):
     for name, helptext in (("host", "Sitzung eröffnen (Gastgeber)"), ("join", "Sitzung beitreten")):
         p = sub.add_parser(name, help=helptext)
         p.add_argument("--name", help="Dein Spielername (bestimmt deine Firma)")
-        p.add_argument("--mod-dir", help="Ordner der Mod (…/mods/lan_multiplayer_1)")
-        p.add_argument("--save-dir", help="Spielstand-Ordner von Transport Fever 3")
+        p.add_argument("--userdata", help="Userdata-Ordner von Transport Fever 3 (app.getUserDataFolder())")
+        p.add_argument("--save-dir", help="Spielstand-Ordner (sonst automatisch über die Spielstandnamen gesucht)")
         p.add_argument("--port", type=int, default=DEFAULT_PORT)
         p.add_argument("--web-port", type=int, default=DEFAULT_WEB_PORT,
                        help="Port der Browser-Lobby auf diesem Rechner (0 = keine Browser-Lobby)")
@@ -51,20 +51,22 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     cfg = paths.load_config()
-    mod_dir, save_dir, problems = resolve_dirs(args, cfg)
+    userdata, save_dir, problems = resolve_dirs(args, cfg)
     if problems:
         for pr in problems:
             print("FEHLER: " + pr)
         return 2
     name = args.name or cfg.get("name") or os.environ.get("USERNAME") or os.environ.get("USER") or "Spieler"
-    cfg.update(mod_dir=mod_dir, save_dir=save_dir, name=name)
+    cfg.update(userdata=userdata, name=name)
+    if args.save_dir:
+        cfg["save_dir"] = args.save_dir
     paths.save_config(cfg)
 
-    exchange_dir = os.path.join(mod_dir, "exchange")
+    exchange_dir = paths.exchange_dir(userdata)
     print(f"TPF3 LAN-Multiplayer Bridge {__version__}")
     print(f"  Spieler:      {name}")
-    print(f"  Mod:          {mod_dir}")
-    print(f"  Spielstände:  {save_dir}")
+    print(f"  Austausch:    {exchange_dir}")
+    print(f"  Spielstände:  {save_dir or 'automatisch (über die Spielstandnamen der Mod)'}")
     print("  Beenden mit Strg+C\n")
 
     web_port = args.web_port or None

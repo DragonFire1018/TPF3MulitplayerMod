@@ -10,7 +10,7 @@ import time
 from collections import deque
 
 from . import DEFAULT_PORT, PROTOCOL_VERSION, __version__
-from . import discovery, protocol
+from . import discovery, paths, protocol
 from .core import COLORS, HOST_PID, SAVE_NAME, HostCore
 from .exchange import Exchange
 
@@ -30,6 +30,20 @@ def local_ip():
         return ip
     except OSError:
         return "127.0.0.1"
+
+
+def resolve_save_dir(rt):
+    """Spielstand-Ordner: angegeben, oder über die Spielstandnamen aus der
+    probe-Datei der Mod im Userdata-Ordner gesucht (siehe paths.py)."""
+    if rt.save_dir:
+        return rt.save_dir
+    rt.exchange.load_template()           # probe neu lesen (Spielstandnamen)
+    names = list((rt.exchange.probe or {}).get("saveGames") or []) + [SAVE_NAME]
+    found = paths.find_save_dir(os.path.dirname(rt.exchange.dir), names)
+    if found:
+        rt.save_dir = found
+        rt.out(f"Spielstand-Ordner gefunden: {found}")
+    return found
 
 
 def save_files(save_dir, name=SAVE_NAME):
@@ -315,11 +329,12 @@ class HostRuntime:
             if not self.core.waiting_for_save():
                 self._save_seen = None
                 continue
-            files = save_files(self.save_dir)
+            files = save_files(resolve_save_dir(self))
             if not files:
                 if time.time() - self._last_save_hint > 30:
                     self._last_save_hint = time.time()
-                    self.out(f"Warte auf Spielstand '{SAVE_NAME}' in {self.save_dir} – "
+                    where = self.save_dir or "dem Spielstand-Ordner (noch unbekannt)"
+                    self.out(f"Warte auf Spielstand '{SAVE_NAME}' in {where} – "
                              f"bitte im Spiel unter diesem Namen speichern.")
                 continue
             sig = tuple((f, os.path.getsize(f), os.path.getmtime(f)) for f in files)
@@ -582,9 +597,14 @@ class ClientRuntime:
             self.chat.append({"from": msg.get("fromName") or msg.get("from"), "text": msg.get("text"),
                               "ts": time.time()})
         if t == "file_begin":
-            os.makedirs(self.save_dir, exist_ok=True)
+            save_dir = resolve_save_dir(self)
+            if not save_dir:
+                self.out("Spielstand-Ordner unbekannt – bitte einmal im Spiel speichern "
+                         "oder die Bridge mit --save-dir starten.")
+                return
+            os.makedirs(save_dir, exist_ok=True)
             name = os.path.basename(msg["name"])
-            tmp = os.path.join(self.save_dir, name + ".lanmp_part")
+            tmp = os.path.join(save_dir, name + ".lanmp_part")
             self.incoming[name] = {"f": open(tmp, "wb"), "tmp": tmp, "h": hashlib.sha256(),
                                    "size": msg.get("size", 0), "got": 0}
             if self.transfer is None or self.transfer.get("done"):
@@ -610,7 +630,7 @@ class ClientRuntime:
                     self.out(f"Prüfsumme von {name} falsch – Datei verworfen.")
                     os.remove(inc["tmp"])
                 else:
-                    os.replace(inc["tmp"], os.path.join(self.save_dir, name))
+                    os.replace(inc["tmp"], os.path.join(os.path.dirname(inc["tmp"]), name))
             return
         if t == "sync_ready":
             if self.transfer:

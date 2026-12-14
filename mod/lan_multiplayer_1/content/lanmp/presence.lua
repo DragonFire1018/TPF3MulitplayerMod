@@ -2,20 +2,19 @@
 -- Kamera, Mausposition im Gelände und aktives Werkzeug werden ~5x pro
 -- Sekunde übertragen (nur bei Änderung).
 
-local util = require "lanmp/util"
+local util = require "/lanmp/util.lua"
 
 local Presence = {}
 Presence.__index = Presence
 
+-- Werkzeug-IDs aus den builder.proposal*-Ereignissen (laut TF3-Referenz);
+-- andere IDs werden unverändert angezeigt.
 Presence.TOOL_NAMES = {
   trackBuilder = "baut Gleise",
   streetBuilder = "baut Straßen",
-  streetTrackModifier = "ändert Straßen/Gleise",
   constructionBuilder = "baut Gebäude/Bahnhof",
+  streetTerminalBuilder = "baut Haltestelle",
   bulldozer = "reißt ab",
-  terrainBuilder = "formt Gelände",
-  lineManager = "plant Linien",
-  vehicleManager = "verwaltet Fahrzeuge",
 }
 
 function Presence.new()

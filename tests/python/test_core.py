@@ -268,9 +268,10 @@ class DesyncTest(unittest.TestCase):
         self.assertEqual(to(out, HOST_PID)[0]["fromName"], "Ben")
         self.assertEqual(self.core.handle(HOST_PID, {"t": "ack", "gt": 1}), [])
 
-    def test_terrain_op_and_vehicle_config_owner(self):
+    def test_unknown_op_and_vehicle_config_owner(self):
+        # Gelände ist keine Operation: TF3 dokumentiert keinen Befehl, der Höhen setzt
         out = self.core.handle(self.pid, {"t": "op", "lseq": 1, "kind": "terrain", "data": {}})
-        self.assertEqual(types(out, HOST_PID), ["op"])
+        self.assertEqual(types(out, self.pid), ["reject"])
         out = self.core.handle(self.pid, {"t": "op", "lseq": 2, "kind": "fleet",
                                           "data": {"op": "vehicle.config", "nid": "p1:v1"}})
         self.assertEqual(types(out, self.pid), ["reject"])

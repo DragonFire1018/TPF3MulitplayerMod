@@ -6,7 +6,7 @@
 --     aufgeteilt, wenn das Spiel ihn liefert, sonst nach Anzahl Fahrzeugen.
 -- Nur der Gastgeber rechnet; die anderen zeigen seine Zahlen an.
 
-local util = require "lanmp/util"
+local util = require "/lanmp/util.lua"
 
 local Ledger = {}
 Ledger.__index = Ledger

@@ -1,43 +1,90 @@
 # Architektur
 
+Grundlage ist ausschließlich die offizielle Scripting-Referenz von Transport Fever 3
+(<https://tf3-docs.transportfever.net/en/reference/index.html>) und das Modding-Wiki
+(<https://wiki.transportfever3.com/doku.php?id=modding:start>). Kein `io`, keine globalen
+Variablen (außer `data` in Ressourcen-Dateien), Dateinamen klein, UTF-8 ohne BOM.
+
+## Mod-Aufbau
+
+```
+lan_multiplayer_1/
+  mod.json                               modId, revision, severity
+  _metadata/modinfo.json                 Name (≤32), Kurzbeschreibung (≤100), Beschreibung, Autor, Tags
+  content/lanmp/
+    lan_multiplayer.gs.lua               Game-Script-Ressource: data() mit den vier Skript-Verweisen
+    lan_multiplayer.script.lua           update / handleEvent / guiUpdate / guiHandleEvent
+    lanmp_gamebar.res.lua                react-plugin ::GameBarInfoDisplayExtension
+    lanmp_window.res.lua                 react-plugin ::ModEntryPointExtension
+    lanmp_ui.script.lua                  die beiden React-Rezepte (Spielleiste, Fenster)
+    session.lua … util.lua               Logik (siehe unten)
+```
+
+Module werden mit `require "/lanmp/x.lua"` geladen (Pfad relativ zum `content`-Ordner der Mod).
+
 ## Bausteine
 
 | Datei | Aufgabe |
 |---|---|
-| `mod/.../game_script/lan_multiplayer.lua` | Einstieg ins Spiel. Engine-Zustand speichert die Mod-Daten im Spielstand; im GUI-Zustand läuft die Session (dort gibt es Befehle mit Rückmeldung und die Ereignisse der Bauwerkzeuge). |
-| `lanmp/session.lua` | Hauptschleife (`tick` pro Frame): Status lesen, Nachrichten verarbeiten, Fremd-Aktionen anwenden, lokale Änderungen erfassen, Zeit/Kasse/Anwesenheit. |
-| `lanmp/game_api.lua` | **Einzige** Datei mit Spiel-API-Aufrufen (Adapter). |
-| `lanmp/infra.lua` | Cache der Spieler-Infrastruktur; Bereichs-Abgleich → Bau-Operation; Positions-Identifikation. |
-| `lanmp/fleet.lua` | Fahrzeuge & Linien, Netzwerk-IDs (NID) mit Besitzer, Eigentumsschutz. |
-| `lanmp/ledger.lua` | Firmenkassen (nur beim Gastgeber gerechnet). |
-| `lanmp/timesync.lua` | Lockstep: Taktgeber beim Gastgeber (`Pacer`: wartet auf den Langsamsten, Tempo-Wünsche), Nachlauf-Regelung bei Mitspielern (`TimeSync`). |
-| `lanmp/presence.lua` | Kamera, Mausposition, Werkzeug der Mitspieler. |
-| `lanmp/exchange.lua` | Datei-Austausch mit der Bridge. |
-| `lanmp/ui.lua` | Fenster im Spiel. |
+| `lan_multiplayer.script.lua` | Einstieg. **Engine-Teil** (`update`/`handleEvent`): abonniert `lanmpPersist` und legt den Mod-Zustand mit `state:set` in den Spielstand. **GUI-Teil** (`guiUpdate`): erzeugt nach 2 s die Session und ruft je Frame `tick`; `guiHandleEvent` bekommt die Bau-Ereignisse und die Anfragen der Oberfläche (`lanmp_ui`) und gibt ihnen den Rückgabewert. |
+| `lanmp_ui.script.lua` | Spielleiste (Kurzstatus, öffnet das Fenster per `api.gui.fireReactEvent`) und Fenster (`builtin.Window`). Daten holt es alle 0,5 s per `api.gui.fireGuiScriptEvent("lanmp_ui","view")`. |
+| `session.lua` | Hauptschleife (`tick`): Status lesen, Nachrichten verarbeiten, Fremd-Aktionen anwenden, lokale Änderungen erfassen, Zeit/Kasse/Anwesenheit. |
+| `game_api.lua` | **Einzige** Datei mit Spiel-API-Aufrufen (Adapter). Jeder Aufruf läuft über `pcall` und wird für die Diagnose gezählt. |
+| `infra.lua` | Cache der Spieler-Infrastruktur; Bereichs-Abgleich → Bau-Operation; Positions-Identifikation. |
+| `fleet.lua` | Fahrzeuge & Linien, Netzwerk-IDs (NID) mit Besitzer, Eigentumsschutz. |
+| `ledger.lua` | Firmenkassen (nur beim Gastgeber gerechnet). |
+| `timesync.lua` | Lockstep: Taktgeber beim Gastgeber (`Pacer`), Nachlauf-Regelung bei Mitspielern (`TimeSync`). |
+| `presence.lua` | Kamera, Mausposition, Werkzeug der Mitspieler. |
+| `exchange.lua` | Austausch mit der Bridge über `app.saveUserdata`/`loadUserdata`/`removeUserdata`. |
 | `bridge/tpf3mp/core.py` | Gastgeber-Logik (ohne Netzwerk, testbar). |
 | `bridge/tpf3mp/net.py` | TCP-Server/-Client, Spielstand-Übertragung, Browser-Lobby (HTTP auf 127.0.0.1:47880). |
-| `bridge/tpf3mp/lobby.html` | Lobby-Oberfläche im Browser. |
-| `mod/.../construction/lanmp/terrain_patch.con` | Hilfs-Konstruktion zum Übertragen von Geländeformung. |
+| `bridge/tpf3mp/exchange.py` | Gegenstück zu `exchange.lua`. |
+| `bridge/tpf3mp/luatable.py` | Liest/schreibt die Lua-Tabellen-Dateien von `app.saveUserdata`. |
+| `bridge/tpf3mp/paths.py` | Sucht Userdata-Ordner (über `lanmp/probe`) und Spielstand-Ordner. |
 | `bridge/tpf3mp/discovery.py` | UDP-Suche im LAN. |
-| `bridge/tpf3mp/exchange.py` | Datei-Austausch mit der Mod. |
+| `bridge/tpf3mp/lobby.html` | Lobby-Oberfläche im Browser. |
+
+## Verwendete API (laut Referenz)
+
+| Zweck | Aufrufe |
+|---|---|
+| Zeit, Tempo, Geld | `api.engine.getComponent(…, GAME_TIME / GAME_SPEED)`, `api.cmd.makeGameSetSpeedCmd`, `api.engine.util.finance.getPlayersBalance`, `api.engine.util.getPlayer`, `api.util.getApplicationTime` |
+| Kamera, Maus | `api.gui.camera.getCenter/getHeightAboveTerrain/focusPosition`, `api.gui.mouse.hasTerrainPosition/getTerrainPosition` |
+| Welt lesen | `api.engine.util.octree.findEntitiesInCircle`, `api.engine.system.*.getEntitiesWithComponent`, Komponenten `BASE_EDGE`, `BASE_EDGE_TRACK/STREET`, `EDGE_OBJECT`, `SIGNAL_LIST`, `CONSTRUCTION`, `PLAYER_OWNED`, `streetConnectorSystem` |
+| Bauen | `api.type.SimpleProposal` + `SimpleStreetProposal` (Knoten, Kanten, Kantenobjekte, Konstruktionen), `api.cmd.makeWorldBuildProposalCmd(proposal, context, true, false)` |
+| Fuhrpark, Linien | `makeVehicleBuy/Replace/Sell/SetLineCmd`, `lineSystem.getLinesForPlayer`, `makeLineCreate/Update/DestroyCmd`, `makeEntitySetNameCmd`, `api.engine.util.vehicle.getPosition` |
+| Markierungen | `api.gui.mission.setZoneCircle`, `removeZone` |
+| Spielstand | `app.saveGame`, `app.loadGame` (`SavegameId`), `app.findAllSavegames`, `app.SaveGameNamespace.getSavegame` |
+| Austausch | `app.saveUserdata`, `app.loadUserdata`, `app.removeUserdata`, `app.getUserDataFolder` |
+| Zustand im Spielstand | `state:subscribeToEvent`, `state:set/get`, `api.cmd.makeScriptingSendEventCmd` |
+| Oberfläche | `ug_require "::/gui/main/react.lua"`, `builtin.lua`, `game_bar_widgets.tl`, `mod_entry_point.tl`, `react.RegisterPluginRecipe/useState/onStepTimer/onEvent`, `api.gui.fireReactEvent`, `api.gui.fireGuiScriptEvent` |
+
+**Nicht in der Referenz – deshalb nicht benutzt:** Geländehöhen setzen, Fahrzeuge versetzen,
+freier Dateizugriff. Geländeformung wird nur erkannt (`proposal.terrain.baseHeightMod`) und kommt
+über den Karten-Abgleich des Gastgebers zu den Mitspielern.
 
 ## Datei-Austausch Mod ↔ Bridge
 
-Im Ordner `<mod>/exchange/`:
+Ordner `<Userdata>/lanmp/`, jede Datei eine Lua-Tabelle (von `app.saveUserdata` geschrieben bzw.
+im selben Format von der Bridge), Nutzlast im Feld `json`:
 
-- `status.json` – von der Bridge, ~1×/s, atomar ersetzt: `epoch`, `role` (`host`/`client`), `playerId`, `players[]` (mit `company`, `color`, `ready`, `state`), `connected`, `sessionToken`, `lobbyStarted`, `ts`.
-- `inbox_<epoch>.jsonl` – Bridge → Mod, nur Anhängen.
-- `outbox_<epoch>.jsonl` – Mod → Bridge, nur Anhängen.
+- `probe` – Mod → Bridge: Mod-Version, `userDataFolder`, Spielstandnamen. Dient der Bridge zugleich
+  als **Formatvorlage**: Text vor/nach der Tabelle und Dateiendung übernimmt sie von hier, statt sie anzunehmen.
+- `status` – Bridge → Mod, atomar ersetzt: `epoch`, `ts`, `inSeq`, `role`, `playerId`, `players[]`, `connected`, `sessionToken`, `lobbyStarted`.
+- `in_<epoch>_<n>` – Bridge → Mod, fortlaufend; die Mod liest bis `status.inSeq` und löscht gelesene Dateien.
+- `out_<instanz>_<n>` – Mod → Bridge, fortlaufend; die Bridge löscht gelesene Dateien. Eine halb
+  geschriebene Datei blockiert ihre Instanz höchstens 5 s.
 
-Jeder Bridge-Start erzeugt eine neue Epoche (neue Dateien) – es gibt nie zwei Schreiber auf einer Datei und nie Abschneiden während des Lesens. Beide Seiten lesen nur vollständige Zeilen. Startet die Mod neu, während die Bridge läuft (Spielstand geladen), beginnt sie am Ende der Inbox; die Bridge schickt nach dem `hello` der Mod alles Nötige neu.
+Jede Bridge-Sitzung ist eine neue Epoche, jeder Mod-Start eine neue Instanz – nie zwei Schreiber
+auf einer Datei. Die Mod liest den Status 4×/s und schreibt höchstens 10×/s.
 
 ## Netzwerkprotokoll (TCP, eine JSON-Nachricht pro Zeile)
 
-Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":2}`; Gastgeber → `welcome` oder `error`.
+Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":3}`; Gastgeber → `welcome` oder `error`.
 
 | Nachricht | Richtung | Inhalt |
 |---|---|---|
-| `op` | Mod → Gastgeber → alle synchronen | `kind` = `build` (Kanten inkl. Brücke/Tunnel, Konstruktionen inkl. Assets, Signale/Wegpunkte: hinzu/weg/ausbau), `terrain` (Höhenraster) oder `fleet` (`line.add/update/remove`, `vehicle.add/setLine/config/rename/remove`); `lseq`, `inst`, `gt` (Spielzeit) vom Absender, `gseq`, `from` vom Gastgeber |
+| `op` | Mod → Gastgeber → alle synchronen | `kind` = `build` (Kanten inkl. Brücke/Tunnel, Konstruktionen inkl. Assets, Signale/Wegpunkte: hinzu/weg/ausbau) oder `fleet` (`line.add/update/remove`, `vehicle.add/setLine/config/rename/remove`); `lseq`, `inst`, `gt` (Spielzeit) vom Absender, `gseq`, `from` vom Gastgeber |
 | `reject` | Gastgeber → Absender | Aktion abgelehnt (Eigentum, nicht synchron) |
 | `applyResult` | Mod → Gastgeber | Anwenden einer Aktion fehlgeschlagen → Hinweis an alle |
 | `time` | Gastgeber-Mod → alle | Spielzeit, Geschwindigkeit, Tempo-Wunsch, auf wen gewartet wird (5×/s) |
@@ -56,14 +103,14 @@ Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":2}`; Gastgeber →
 
 ## Lobby
 
-Der Gastgeber startet im Lobby-Modus (`started = false`). Mitspieler verbinden sich, wählen Firma/Farbe (dauerhaft in `exchange/players.json`) und melden sich bereit. `start_game` startet für alle Verbundenen den Ablauf unten. Wer danach beitritt, durchläuft ihn sofort (Drop-in). Die Browser-Lobby ist ein kleiner HTTP-Server der Bridge (`GET /`, `GET /api/state`, `POST /api/settings|chat|start|resync|connect`), nur an 127.0.0.1 gebunden.
+Der Gastgeber startet im Lobby-Modus (`started = false`). Mitspieler verbinden sich, wählen Firma/Farbe (dauerhaft in `<Userdata>/lanmp/players.json`) und melden sich bereit. `start_game` startet für alle Verbundenen den Ablauf unten. Wer danach beitritt, durchläuft ihn sofort (Drop-in). Die Browser-Lobby ist ein kleiner HTTP-Server der Bridge (`GET /`, `GET /api/state`, `POST /api/settings|chat|start|resync|connect`), nur an 127.0.0.1 gebunden.
 
 ## Beitreten / Resync
 
-1. Client verbindet → Gastgeber vergibt dauerhafte ID pro Name (`p2`, `p3`, …; gespeichert in `exchange/players.json`), erzeugt ein Sitzungs-Token.
-2. Gastgeber-Mod bekommt `pause` + `save_request(token)`: Token in den Mod-Zustand, alle noch offenen lokalen Änderungen erfassen und senden, Zustand sichern (inkl. `sync = {inst, lseq, gseq}`), speichern (automatisch, falls das Spiel es erlaubt, sonst Aufforderung).
+1. Client verbindet → Gastgeber vergibt dauerhafte ID pro Name (`p2`, `p3`, …; gespeichert in `<Userdata>/lanmp/players.json`), erzeugt ein Sitzungs-Token.
+2. Gastgeber-Mod bekommt `pause` + `save_request(token)`: Token in den Mod-Zustand, alle noch offenen lokalen Änderungen erfassen und senden, Zustand sichern (inkl. `sync = {inst, lseq, gseq}`), speichern mit `app.saveGame("lanmp_sync")`.
 3. Bridge erkennt die fertige Datei `lanmp_sync.*` im Spielstand-Ordner (Größe/Zeit stabil), überträgt sie, schickt `sync_ready(token)`.
-4. Client-Bridge legt die Dateien in den Spielstand-Ordner, setzt das Token im Status. Der Spieler lädt den Spielstand.
+4. Client-Bridge legt die Dateien in den Spielstand-Ordner, setzt das Token im Status. Die Mod lädt den Spielstand mit `app.loadGame` (sonst Aufforderung, ihn von Hand zu laden).
 5. Die Mod des Clients ist **aktiv**, sobald das Token im geladenen Spielstand dem Token im Status entspricht – vorher sendet und empfängt sie keine Weltänderungen.
 6. `hello(saved)` → der Gastgeber liefert genau die Aktionen nach, die nicht im Spielstand stecken (eigene Aktionen des Gastgebers mit `lseq` > gespeichert, fremde mit `gseq` > gespeichert), und hebt die Pause auf.
 
@@ -71,7 +118,7 @@ Lädt der Gastgeber neu, oder lädt ein Mitspieler neu, oder bricht die Verbindu
 
 ## Erfassen lokaler Änderungen
 
-- **Bauen:** Nach `builder.apply` (Gleis-, Straßen-, Konstruktionswerkzeug, Abriss) wird der betroffene Bereich 0,3 s später neu eingelesen und mit dem Cache verglichen. Zusätzlich alle 5 s der Bereich um die Kamera (Sicherheitsnetz, falls ein Ereignis anders heißt). Nur vom Spieler gebaute Objekte (`PLAYER_OWNED`) zählen – Stadtstraßen nicht. Kanten, die zu einer Konstruktion gehören (Bahnhofsgleise), gehören zur Konstruktion.
+- **Bauen:** Nach `builder.proposalApply` (`trackBuilder`, `streetBuilder`, `constructionBuilder`, `streetTerminalBuilder`, `bulldozer`) wird der betroffene Bereich 0,3 s später neu eingelesen und mit dem Cache verglichen. Zusätzlich alle 5 s der Bereich um die Kamera (Sicherheitsnetz, falls ein Ereignis anders heißt). Nur vom Spieler gebaute Objekte (`PLAYER_OWNED`) zählen – Stadtstraßen nicht. Kanten, die zu einer Konstruktion gehören (Bahnhofsgleise), gehören zur Konstruktion.
 - **Fuhrpark/Linien:** 1×/s Vergleich aller Fahrzeuge und Linien mit dem letzten Stand.
 - **Kein Echo:** Nach dem Anwenden einer Fremd-Aktion wird der Bereich still eingelesen; während Fremd-Aktionen laufen, wird nicht verglichen.
 

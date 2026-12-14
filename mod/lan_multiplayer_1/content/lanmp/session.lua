@@ -9,32 +9,31 @@
 --   * Regelmäßige Prüfsummen erkennen Abweichungen (Desync) -> automatische
 --     Neusynchronisation.
 
-local json = require "lanmp/json"
-local util = require "lanmp/util"
-local Exchange = require "lanmp/exchange"
-local Infra = require "lanmp/infra"
-local Fleet = require "lanmp/fleet"
-local Ledger = require "lanmp/ledger"
-local TimeSync = require "lanmp/timesync"
-local Presence = require "lanmp/presence"
+local json = require "/lanmp/json.lua"
+local util = require "/lanmp/util.lua"
+local Exchange = require "/lanmp/exchange.lua"
+local Infra = require "/lanmp/infra.lua"
+local Fleet = require "/lanmp/fleet.lua"
+local Ledger = require "/lanmp/ledger.lua"
+local TimeSync = require "/lanmp/timesync.lua"
+local Presence = require "/lanmp/presence.lua"
 
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.2.0"
+Session.VERSION = "0.3.0"
 Session.MAX_OUT_QUEUE = 5000
 
-local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.apply", bis neu eingelesen wird
+local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
 local APPLY_TIMEOUT = 8           -- s für eine Fremd-Operation
 local HOLD_MAX = 3                -- s: so lange wird höchstens auf die Ausführungszeit gewartet
 local MARKER_TTL = 8              -- s: Baubereich eines Mitspielers bleibt markiert
 
--- opts: api (Adapter), ui (optional), fs (io), dir (Austauschordner),
---       store (persistente Tabelle), config
+-- opts: api (Adapter), backend (Userdata-Zugriff für den Austausch, siehe
+--       exchange.lua), store (persistente Tabelle aus dem Spielstand), config
 function Session.new(opts)
   local self = setmetatable({}, Session)
   self.api = opts.api
-  self.ui = opts.ui
   self.config = opts.config or {}
   self.syncPeriod = self.config.syncPeriod or 20
   self.store = opts.store or {}
@@ -44,10 +43,10 @@ function Session.new(opts)
   -- Was steckt in diesem Spielstand? (eigene Aktionen bis lseq, fremde bis gseq)
   self.store.sync = self.store.sync or {}
   self.savedSync = { inst = self.store.sync.inst, lseq = self.store.sync.lseq, gseq = self.store.sync.gseq }
-  self.instance = string.format("%x%04x", os.time and os.time() or 0, math.random(0, 65535))
+  self.instance = string.format("%x%04x", math.floor(self.api.wallClock() or 0), math.random(0, 65535))
   self.logLines = {}
   local log = function(m) self:log(m) end
-  self.ex = Exchange.new(opts.dir, opts.fs)
+  self.ex = Exchange.new(opts.backend, self.instance)
   self.infra = Infra.new(self.api, log)
   self.fleet = Fleet.new(self.api, log, self.store.fleet)
   self.ledger = Ledger.new(self.store.ledger, self.config.startCapital)
@@ -59,7 +58,7 @@ function Session.new(opts)
   self.lseq = 0
   self.applyQueue = {}
   self.current = nil              -- gerade angewendete Fremd-Operation
-  self.dirtyAreas = {}            -- { area, at, cost, terrain } nach lokalen Bauaktionen
+  self.dirtyAreas = {}            -- { area, at, cost } nach lokalen Bauaktionen
   self.timers = {}
   self.lastFrameMoney = nil
   self.remoteLedger = nil
@@ -187,7 +186,9 @@ function Session:handle(msg, now)
   elseif t == "load_notice" then
     self.notice = "Karte empfangen – bitte jetzt '" .. tostring(msg.name) .. "' laden (Hauptmenü > Spiel laden)."
     self:log(self.notice)
-    if self.api.loadGame then self.api.loadGame(msg.name) end
+    if self.api.loadGame and not self.api.loadGame(msg.name) then
+      self:log("Automatisches Laden nicht möglich – bitte von Hand laden.")
+    end
   elseif t == "pause" then
     if self:isHost() then
       self.pacer.holdJoin = msg.on and true or false
@@ -227,15 +228,17 @@ function Session:doPendingSave(now)
     return
   end
   self.pendingSave = nil
-  local ok = self.api.saveGame and self.api.saveGame(ps.name)
-  if ok then
-    self:log("Karte '" .. ps.name .. "' für Mitspieler gespeichert.")
-    self.ex:send({ t = "saved", name = ps.name, ok = true })
-  else
-    self.notice = "Bitte jetzt speichern (Menü > Speichern) unter dem Namen: " .. ps.name
-    self:log(self.notice)
-    self.ex:send({ t = "saved", name = ps.name, ok = false, manual = true })
-  end
+  self.api.saveGame(ps.name, function(ok)
+    if ok then
+      self:log("Karte '" .. ps.name .. "' für Mitspieler gespeichert.")
+      self.ex:send({ t = "saved", name = ps.name, ok = true })
+      self:writeProbe()          -- Spielstandnamen aktualisieren
+    else
+      self.notice = "Bitte jetzt speichern (Menü > Speichern) unter dem Namen: " .. ps.name
+      self:log(self.notice)
+      self.ex:send({ t = "saved", name = ps.name, ok = false, manual = true })
+    end
+  end)
 end
 
 -- Fremd-Operationen anwenden ------------------------------------------------
@@ -267,10 +270,6 @@ function Session:processApplyQueue(now)
         if area then self.infra:scanArea(area, true) end
         done(success, e)
       end)
-    elseif msg.kind == "terrain" then
-      local a = msg.data.area
-      if a and msg.from then self.buildMarks[msg.from] = { area = a, ["until"] = now + MARKER_TTL } end
-      self.api.applyTerrain(msg.data, done)
     else
       self.fleet:apply(msg.data, done)
     end
@@ -311,11 +310,11 @@ end
 
 function Session:onGuiEvent(id, name, param, now)
   if not self.started then return end
-  if name == "builder.proposalCreate" or name == "builder.apply" or name == "idAdded"
-      or name == "visibilityChange" or name == "select" then
+  local isBuild = self.api.isBuildEvent and self.api.isBuildEvent(id, name) or name == "builder.proposalApply"
+  if name == "builder.proposalCreate" or isBuild then
     self.presence:setLocalTool(id, now)
   end
-  if name == "builder.apply" then
+  if isBuild then
     local area = self.api.eventArea(id, name, param)
     if not area then
       local c = self.api.getCursorPos() or self.api.getCamera()
@@ -326,8 +325,19 @@ function Session:onGuiEvent(id, name, param, now)
       local money = self.api.getMoney()
       if self.lastFrameMoney then cost = self.lastFrameMoney - money end
       self.lastFrameMoney = money   -- dieser Abgang ist damit erklärt
-      local terrain = self.api.isTerrainTool and self.api.isTerrainTool(id, name, param) or false
-      self.dirtyAreas[#self.dirtyAreas + 1] = { area = area, at = now, cost = cost, terrain = terrain }
+      -- Genauer: die Kosten aus dem Bauvorschlag (ProposalData.costs)
+      local exact = self.api.eventCost and self.api.eventCost(param)
+      if exact then cost = exact end
+      self.dirtyAreas[#self.dirtyAreas + 1] = { area = area, at = now, cost = cost }
+    end
+    -- Gelände kann nur über den Kartenabgleich übertragen werden (die
+    -- TF3-Referenz dokumentiert keinen Befehl, der Geländehöhen setzt).
+    if self.api.isTerrainChange and self.api.isTerrainChange(param) then
+      self.stats.terrain = (self.stats.terrain or 0) + 1
+      self.notice = self:isHost()
+        and "Gelände geändert – Mitspieler erhalten es mit \"Karte neu abgleichen\"."
+        or "Geländeänderungen von Mitspielern werden nicht übertragen (nur der Gastgeber, per Kartenabgleich)."
+      self:log(self.notice)
     end
   end
 end
@@ -342,19 +352,11 @@ function Session:captureLocal(now, force)
   local keep = {}
   for _, d in ipairs(self.dirtyAreas) do
     if now - d.at >= BUILD_EVENT_DELAY and (force or not self:busy()) then
-      local charged = false
-      if d.terrain and self.api.captureTerrain then
-        local data = self.api.captureTerrain(d.area)
-        if data then
-          self:sendOp("terrain", data)
-          self:chargeLocal(d.cost); charged = true
-        end
-      end
       local op = self.infra:scanArea(d.area, false)
-      if op then
-        self:sendOp("build", op)
-        if not charged then self:chargeLocal(d.cost) end
-      end
+      if op then self:sendOp("build", op) end
+      -- Baukosten gehören dem Spieler, der gebaut hat – auch wenn nichts
+      -- Übertragbares entstand (z.B. Gelände)
+      self:chargeLocal(d.cost)
     else
       keep[#keep + 1] = d
     end
@@ -486,7 +488,17 @@ end
 
 -- Hauptschleife -------------------------------------------------------------
 
+function Session:writeProbe()
+  self.userDataFolder = self.api.userDataFolder and self.api.userDataFolder() or nil
+  self.ex:writeProbe({
+    modVersion = Session.VERSION,
+    userDataFolder = self.userDataFolder,
+    saveGames = self.api.saveGameNames and self.api.saveGameNames() or {},
+  })
+end
+
 function Session:tick(now, wallClock)
+  if self:every("probe", 30.0, now) then self:writeProbe() end
   if self.started and self:isHost() then self:trackMoney(now) end
   local newEpoch = self.ex:refreshStatus(now)
   if newEpoch and self.started then self:sendHello() end
@@ -538,12 +550,8 @@ function Session:tick(now, wallClock)
   end
 
   self.lastFrameMoney = self.api.getMoney()
-  self.ex:flush()
+  self.ex:flush(now)
 
-  if self.ui and self:every("ui", 0.5, now) then
-    local ok, err = pcall(self.ui.update, self.ui, self:viewModel(now))
-    if not ok then self:log("UI-Fehler: " .. tostring(err)) end
-  end
 end
 
 -- Gewichte für die Aufteilung des laufenden Ergebnisses
@@ -640,6 +648,8 @@ function Session:viewModel(now)
   end
   return {
     bridge = self.ex.status ~= nil,
+    exchangeErrors = self.ex.errors, exchangeError = self.ex.lastError,
+    userDataFolder = self.userDataFolder,
     role = st.role, me = me, active = self:isActive(), started = self.started,
     connected = st.connected, host = st.hostAddress, players = players,
     sync = sync, speed = self:isHost() and self.pacer.userSpeed or self.timesync.hostSpeed,

@@ -3,7 +3,8 @@ und zwei simulierte Spieler (echte Mod-Logik in Lua mit simulierter Welt).
 
 Geprüft wird der komplette Ablauf: Lobby im Browser (Firma, Farbe, Bereit,
 Start), Beitreten (Pause, Speichern, Übertragung, Laden), gemeinsames Bauen
-(Gleise, Bahnhof, Asset, Oberleitung, Signale, Wegpunkt, Gelände), eigene
+(Gleise, Bahnhof, Asset, Oberleitung, Signale, Wegpunkt), Gelände per
+Kartenabgleich, eigene
 Fahrzeuge/Linien je Firma, Eigentumsschutz, Firmenkassen, Anwesenheit,
 Lockstep-Takt, Tempo-Wunsch und Desync-Erkennung mit Neusynchronisation.
 """
@@ -135,8 +136,11 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("TRACK:0,0-1000,0+Oberleitung", c["summary"]["edges"], dump())
         self.assertEqual(len(h["summary"]["objects"]), 3, dump())
         self.assertEqual(h["summary"]["objects"], c["summary"]["objects"], dump())
+        # Gelände des Gastgebers kam mit der Karte (Neusynchronisation) zum Mitspieler
         self.assertGreater(h["summary"]["terrainCells"], 0, dump())
         self.assertEqual(h["summary"]["terrainHash"], c["summary"]["terrainHash"], dump())
+        self.assertEqual(h["terrainEvents"], 1, dump())
+        self.assertTrue(any("Karte neu abgleichen" in line for line in h["logs"]), dump())
         # Eigene Firmen: je ein Fahrzeug auf der eigenen Linie
         self.assertEqual(sorted(h["summary"]["vehicles"]),
                          ["client_bus.mdl/Client-Linie", "host_lok.mdl/Host-Linie"], dump())
@@ -146,10 +150,10 @@ class EndToEndTest(unittest.TestCase):
         self.assertTrue(any("gehört p2" in w for w in h["warnings"]), dump())
         # Firmenkassen: Mitspieler hat für seinen Bau bezahlt, Anzeige beim Mitspieler
         self.assertGreater(h["ledger"]["p2"]["built"], 0, dump())
-        # Gastgeber: Gleis 20.000 + Lok 200.000 + Asset 500 + Oberleitung 5.000;
-        # Mitspieler: Bahnhof+Gleis+Bus (beim Gastgeber angewendet) + 3 Signale/Wegpunkt je 2.000 + Gelände 3.000
-        self.assertEqual(h["ledger"]["p1"]["built"], 225500, dump())
-        self.assertEqual(h["ledger"]["p2"]["built"], 169000, dump())
+        # Gastgeber: Gleis 20.000 + Lok 200.000 + Asset 500 + Oberleitung 5.000 + Gelände 3.000;
+        # Mitspieler: Bahnhof+Gleis+Bus (beim Gastgeber angewendet) + 3 Signale/Wegpunkt je 2.000
+        self.assertEqual(h["ledger"]["p1"]["built"], 228500, dump())
+        self.assertEqual(h["ledger"]["p2"]["built"], 166000, dump())
         self.assertEqual(sorted(c["ledger"].keys()), ["p1", "p2"])
         # Anwesenheit: Gastgeber sieht den Mauszeiger des Mitspielers
         self.assertEqual(h["presence"]["p2"]["cursor"]["x"], 1200)

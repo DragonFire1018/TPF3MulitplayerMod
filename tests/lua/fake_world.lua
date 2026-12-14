@@ -2,7 +2,7 @@
 -- Damit lassen sich Mod-Logik und der komplette Ablauf (zwei Spieler + Bridge)
 -- ohne das echte Spiel testen.
 
-local json = require "lanmp/json"
+local json = require "/lanmp/json.lua"
 
 local W = {}
 W.__index = W
@@ -129,7 +129,8 @@ function W:terraform(center, r, h)
     end
   end
   self.money = self.money - 3000
-  return { proposal = { a = { x = center.x - r, y = center.y - r }, b = { x = center.x + r, y = center.y + r } } }
+  return { terrain = true,
+    proposal = { a = { x = center.x - r, y = center.y - r }, b = { x = center.x + r, y = center.y + r } } }
 end
 
 function W:buildConstruction(fileName, pos, cost, params)
@@ -473,32 +474,8 @@ function W:api()
     return { x = cx, y = cy, r = r + 150 }
   end
 
-  function A.isTerrainTool(id) return id == "terrainBuilder" end
-
-  function A.captureTerrain(area)
-    local x0, x1 = math.floor((area.x - area.r) / TSTEP), math.ceil((area.x + area.r) / TSTEP)
-    local y0, y1 = math.floor((area.y - area.r) / TSTEP), math.ceil((area.y + area.r) / TSTEP)
-    local heights = {}
-    for x = x0, x1 do
-      for y = y0, y1 do heights[#heights + 1] = w.terrain[x .. "," .. y] or 0 end
-    end
-    return { area = area, step = TSTEP, x0 = x0, y0 = y0, nx = x1 - x0 + 1, ny = y1 - y0 + 1, heights = heights }
-  end
-
-  function A.applyTerrain(data, cb)
-    w:defer(function()
-      local i = 0
-      for x = data.x0, data.x0 + data.nx - 1 do
-        for y = data.y0, data.y0 + data.ny - 1 do
-          i = i + 1
-          local h = data.heights[i]
-          if h ~= 0 then w.terrain[x .. "," .. y] = h else w.terrain[x .. "," .. y] = nil end
-        end
-      end
-      w.money = w.money - 3000
-      cb(true)
-    end)
-  end
+  -- Gelände: wie im Spiel nur erkennbar, nicht per Befehl übertragbar
+  function A.isTerrainChange(param) return type(param) == "table" and param.terrain == true end
 
   function A.setMarker(id, pos, r, color, filled)
     w.markers[id] = { pos = { x = pos.x, y = pos.y }, r = r, color = color, filled = filled }
@@ -507,16 +484,18 @@ function W:api()
 
   function A.persist(tbl) w.persisted = json.decode(json.encode(tbl)) end
 
-  function A.saveGame(name)
-    if not w.saveDir then return false end
-    local f = io.open(w.saveDir .. "/" .. name .. ".sav", "wb")
-    if not f then return false end
+  -- wie app.saveGame(name, callBack): Rückmeldung erst später
+  function A.saveGame(name, cb)
+    local f = w.saveDir and io.open(w.saveDir .. "/" .. name .. ".sav", "wb")
+    if not f then return cb(false) end
     f:write(w:serialize())
     f:close()
-    return true
+    w:defer(function() cb(true) end)
   end
 
-  function A.loadGame(name) w.reloadRequested = name end
+  function A.loadGame(name) w.reloadRequested = name; return true end
+  function A.saveGameNames() return {} end
+  function A.userDataFolder() return "(Test)" end
 
   function A.log(msg) w.logs[#w.logs + 1] = msg end
   function A.diagnose() return {} end

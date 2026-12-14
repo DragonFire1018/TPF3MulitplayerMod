@@ -1,0 +1,22 @@
+{
+    "name": "LAN Multiplayer",
+    "summary": "Play one map together on two or more PCs in the same network.",
+    "description": "Each player runs an own transport company (vehicles, lines, money). Tracks, streets, stations, signals, waypoints and assets are shared and kept in sync. A lobby, lockstep timing and desync detection work like in classic RTS games. Requires the LAN-MP bridge (included in the download) on every PC.",
+    "localization": {
+        "de": {
+            "name": "LAN Multiplayer",
+            "summary": "Gemeinsam auf einer Karte spielen: zwei oder mehr PCs im selben Netzwerk.",
+            "description": "Jeder Spieler führt seine eigene Transportfirma (Fahrzeuge, Linien, Kasse). Gleise, Straßen, Bahnhöfe, Signale, Wegpunkte und Assets werden gemeinsam genutzt und synchron gehalten. Lobby, Lockstep-Takt und Desync-Erkennung wie bei klassischen Echtzeitstrategiespielen. Benötigt die LAN-MP-Bridge (liegt dem Download bei) auf jedem PC."
+        }
+    },
+    "authors": [
+        {
+            "name": "DragonFire",
+            "role": "CREATOR"
+        }
+    ],
+    "tags": [
+        "Script Mod"
+    ],
+    "url": ""
+}

@@ -1,0 +1,107 @@
+-- Rendert die React-Rezepte aus lanmp_ui.script.lua gegen einfache Attrappen
+-- von react.lua / builtin.lua (Hook-Zustand bleibt über Renderdurchläufe erhalten).
+local hookIndex, states, handlers, timers = 0, {}, {}, {}
+
+local react = {
+  RegisterPluginRecipe = function(_, _, fn) return fn end,
+  useState = function(init)
+    hookIndex = hookIndex + 1
+    local s = states[hookIndex]
+    if not s then
+      s = { v = init }
+      function s:old() return self.v end
+      function s:set(v) self.v = v end
+      states[hookIndex] = s
+    end
+    return s
+  end,
+  onStepTimer = function(fn) timers[hookIndex] = fn end,
+  onEvent = function(name, fn) handlers[name] = fn end,
+}
+local function widget(kind) return function(t) t._kind = kind; return t end end
+local builtin = {
+  Window = widget "Window", Button = widget "Button", TextView = widget "TextView",
+  BoxLayout = widget "BoxLayout", TextInputField = widget "TextInputField",
+  type = { Orientation = { Horizontal = 1, Vertical = 2 } },
+}
+ug_require = function(p)
+  if p:find("react", 1, true) then return react end
+  if p:find("builtin", 1, true) then return builtin end
+  return { GameBarInfoDisplayExtension = {}, ModEntryPointExtension = {} }
+end
+
+local view = {
+  bridge = true, started = true, lobbyStarted = true, active = true, role = "host", sync = 3, speed = 1,
+  players = { { id = "p1", name = "Anna", isMe = true }, { id = "p2", name = "Ben", account = { balance = 5 } } },
+  chat = { { from = "Ben", text = "hallo" } },
+}
+local asked = {}
+api = {
+  util = { formatMoney = function(v) return v .. " $" end },
+  gui = {
+    fireReactEvent = function(name) handlers[name]() end,
+    fireGuiScriptEvent = function(id, name, param)
+      assert(id == "lanmp_ui")
+      asked[#asked + 1] = name
+      if name == "view" then return view end
+      if name == "diagnose" then
+        return { { name = "getMoney", ok = true }, { name = "loadGame", ok = false, info = "nope" } }
+      end
+    end,
+  },
+}
+
+local function render(fn) hookIndex = 0; return fn() end
+local function find(node, pred, acc)
+  acc = acc or {}
+  if type(node) ~= "table" then return acc end
+  if pred(node) then acc[#acc + 1] = node end
+  for k, v in pairs(node) do
+    if k ~= "_kind" and type(v) == "table" then find(v, pred, acc) end
+  end
+  return acc
+end
+local function buttons(root, label)
+  return find(root, function(n) return n._kind == "Button" and n.content.text == label end)
+end
+local function texts(root)
+  local r = {}
+  for _, t in ipairs(find(root, function(n) return n._kind == "TextView" end)) do r[#r + 1] = t.text end
+  return table.concat(r, "\n")
+end
+
+local ui = dofile("mod/lan_multiplayer_1/content/lanmp/lanmp_ui.script.lua")
+local passed = 0
+local function ok(cond, msg) assert(cond, msg); passed = passed + 1 end
+
+local bar = ui.LanmpGameBarPlugin()
+ok(bar.children[1].content.text == "LAN-MP: 2 Spieler", "Kurzstatus in der Spielleiste")
+
+states = {}
+ok(render(ui.LanmpWindowPlugin) == nil, "Fenster startet geschlossen")
+bar.children[1].onClick()
+local win = render(ui.LanmpWindowPlugin)
+ok(win and win._kind == "Window", "Klick in der Spielleiste öffnet das Fenster")
+ok(#buttons(win, "Hinspringen") == 1 and #buttons(win, "Folgen") == 1, "Knöpfe nur beim Mitspieler")
+ok(texts(win):find("Ben: hallo", 1, true), "Chat wird angezeigt")
+
+buttons(win, "Diagnose")[1].onClick()
+win = render(ui.LanmpWindowPlugin)
+local t = texts(win)
+ok(t:find("Diagnose: 2 Spiel-Aufrufe, 1 mit Fehler", 1, true), "Diagnose-Zusammenfassung")
+ok(t:find("FEHL loadGame: nope", 1, true), "fehlgeschlagener Aufruf wird genannt")
+
+buttons(win, "Karte neu abgleichen")[1].onClick()
+ok(asked[#asked] == "resync", "Abgleich-Knopf schickt resync")
+
+view = { bridge = false, userDataFolder = "C:/ud" }
+for _, fn in pairs(timers) do fn() end -- Zeitgeber holt die neue Ansicht
+win = render(ui.LanmpWindowPlugin)
+t = texts(win)
+ok(t:find("Bridge nicht verbunden", 1, true) and t:find("C:/ud/lanmp", 1, true), "ohne Bridge: Austauschordner")
+ok(#buttons(win, "Diagnose") == 1, "Diagnose auch ohne Bridge")
+
+win.onClose()
+ok(render(ui.LanmpWindowPlugin) == nil, "Schließen")
+
+print(("test_ui: %d Prüfungen OK"):format(passed))

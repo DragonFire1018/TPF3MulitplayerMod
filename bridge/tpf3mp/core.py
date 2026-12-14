@@ -32,7 +32,7 @@ SAVE_NAME = "lanmp_sync"
 OWNER_ONLY = {"vehicle.add", "vehicle.setLine", "vehicle.rename", "vehicle.config", "line.add", "line.update"}
 # Nachrichten, die nur die Mod des Gastgebers senden darf
 HOST_ONLY = {"time", "ledger"}
-KNOWN_OPS = {"build", "fleet", "terrain"}
+KNOWN_OPS = {"build", "fleet"}
 
 COLORS = [
     [0.90, 0.20, 0.20], [0.15, 0.45, 0.90], [0.20, 0.70, 0.30], [0.95, 0.70, 0.10],

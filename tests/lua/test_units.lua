@@ -1,13 +1,13 @@
 -- Unit-Tests der Mod-Logik. Aufruf aus dem Repo-Wurzelverzeichnis:
 --   lua5.1 tests/lua/test_units.lua
-package.path = "mod/lan_multiplayer_1/res/scripts/?.lua;tests/lua/?.lua;" .. package.path
+dofile("tests/lua/setup.lua")
 
-local json = require "lanmp/json"
-local Infra = require "lanmp/infra"
-local Fleet = require "lanmp/fleet"
-local Ledger = require "lanmp/ledger"
-local TimeSync = require "lanmp/timesync"
-local Exchange = require "lanmp/exchange"
+local json = require "/lanmp/json.lua"
+local Infra = require "/lanmp/infra.lua"
+local Fleet = require "/lanmp/fleet.lua"
+local Ledger = require "/lanmp/ledger.lua"
+local TimeSync = require "/lanmp/timesync.lua"
+local Exchange = require "/lanmp/exchange.lua"
 local W = require "fake_world"
 
 local passed, failed = 0, 0
@@ -61,7 +61,7 @@ test("Gleisbau wird erkannt und auf anderem Rechner nachgebaut", function()
   local ia, ib = Infra.new(a:api()), Infra.new(b:api())
   ia:fullScan(); ib:fullScan()
   local _, param = a:buildTrack({ x = 0, y = 0, z = 0 }, { x = 100, y = 0, z = 0 })
-  local area = a:api().eventArea("trackBuilder", "builder.apply", param)
+  local area = a:api().eventArea("trackBuilder", "builder.proposalApply", param)
   local op = ia:scanArea(area)
   truthy(op and #op.edgesAdd == 1, "eine neue Kante erwartet")
   local done
@@ -291,19 +291,63 @@ test("Mitspieler: eigener Tempo-Wunsch wird erkannt", function()
 end)
 
 print("Austausch")
-test("Teilzeilen werden erst nach Zeilenende gelesen", function()
-  local dir = os.getenv("TMPDIR_LANMP") or "/tmp"
-  local ex = Exchange.new(dir, io)
-  local f = io.open(dir .. "/status.json", "wb"); f:write('{"epoch":"t1","role":"host","playerId":"p1"}'); f:close()
-  ex:refreshStatus(0)
-  local inbox = dir .. "/inbox_t1.jsonl"
-  f = io.open(inbox, "wb"); f:write('{"t":"a"}\n{"t":"b'); f:close()
-  local m = ex:receive()
-  eq(#m, 1)
-  f = io.open(inbox, "ab"); f:write('"}\n'); f:close()
+-- Speicher-Backend wie app.saveUserdata/loadUserdata/removeUserdata
+local function memBackend()
+  local files = {}
+  return {
+    files = files,
+    save = function(name, t) files[name] = json.decode(json.encode(t)) end,
+    load = function(name) return files[name] end,
+    remove = function(name) files[name] = nil end,
+  }
+end
+
+test("Nachrichten der Bridge werden in Reihenfolge gelesen und gelöscht", function()
+  local b = memBackend()
+  local ex = Exchange.new(b, "abc")
+  b.files.status = { json = '{"epoch":"e1","role":"host","playerId":"p1","inSeq":0}' }
+  eq(ex:refreshStatus(0), true)
+  b.files.in_e1_1 = { json = '[{"t":"a"}]' }
+  b.files.status = { json = '{"epoch":"e1","inSeq":2}' }
+  ex:refreshStatus(1)
+  local m = ex:receive()                 -- in_e1_2 fehlt noch: nur die erste
+  eq(#m, 1); eq(m[1].t, "a"); eq(b.files.in_e1_1, nil)
+  b.files.in_e1_2 = { json = '[{"t":"b"},{"t":"c"}]' }
   m = ex:receive()
-  eq(m[1].t, "b")
-  os.remove(inbox); os.remove(dir .. "/status.json")
+  eq(#m, 2); eq(m[2].t, "c")
+end)
+
+test("Neustart der Mod: alte Nachrichten werden übersprungen", function()
+  local b = memBackend()
+  b.files.status = { json = '{"epoch":"e2","inSeq":3}' }
+  b.files.in_e2_3 = { json = '[{"t":"alt"}]' }
+  local ex = Exchange.new(b, "abc")
+  ex:refreshStatus(0)
+  eq(#ex:receive(), 0)
+  eq(b.files.in_e2_3, nil)
+  -- neue Epoche (Bridge neu gestartet): von vorn
+  b.files.status = { json = '{"epoch":"e3","inSeq":1}' }
+  b.files.in_e3_1 = { json = '[{"t":"neu"}]' }
+  ex:refreshStatus(1)
+  eq(ex:receive()[1].t, "neu")
+end)
+
+test("Ausgang: eine Datei pro Flush, ohne Bridge nur Weltänderungen behalten", function()
+  local b = memBackend()
+  local ex = Exchange.new(b, "abc")
+  ex:send({ t = "presence" }); ex:send({ t = "op", lseq = 1 })
+  eq(ex:flush(0), false)                  -- noch keine Bridge
+  eq(#ex.outQueue, 1)
+  b.files.status = { json = '{"epoch":"e1","inSeq":0}' }
+  ex:refreshStatus(0)
+  ex:send({ t = "ack" })
+  eq(ex:flush(1), true)
+  local out = json.decode(b.files.out_abc_1.json)
+  eq(out[1].t, "op"); eq(out[2].t, "ack")
+  ex:send({ t = "x" }); ex:flush(1.05)    -- zu früh: gepuffert
+  eq(b.files.out_abc_2, nil)
+  ex:flush(1.2)
+  eq(json.decode(b.files.out_abc_2.json)[1].t, "x")
 end)
 
 print(string.format("\n%d bestanden, %d fehlgeschlagen", passed, failed))
