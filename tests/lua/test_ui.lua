@@ -29,7 +29,8 @@ local builtin = {
 ug_require = function(p)
   if p:find("react", 1, true) then return react end
   if p:find("builtin", 1, true) then return builtin end
-  return { GameBarInfoDisplayExtension = {}, ModEntryPointExtension = {} }
+  if p:find("mod_entry_point", 1, true) then error("mod_entry_point wird nicht mehr gebraucht") end
+  return { GameBarInfoDisplayExtension = {} }
 end
 
 local view = {
@@ -80,24 +81,27 @@ local ui = data()
 local passed = 0
 local function ok(cond, msg) assert(cond, msg); passed = passed + 1 end
 
-local bar = ui.LanmpGameBarPlugin()
-ok(bar.children[1].content.text == "LAN-MP: 2 Spieler", "Kurzstatus in der Spielleiste")
+ok(ui.LanmpWindowPlugin == nil, "kein Plugin am ModEntryPointExtension mehr (Absturz in v0.5.2)")
 
--- Am ModEntryPointExtension muss immer ein Layout zurückkommen (kein nil, kein Window)
-local LAYOUTS = { BoxLayout = true, FloatingLayout = true }
+-- Spielleiste: immer ein BoxLayout, nur Bausteine, die die Spielleisten-Plugins
+-- des Spiels auch benutzen (kein Window, kein FloatingLayout)
+local ALLOWED = { BoxLayout = true, Component = true, TextView = true, Button = true, TextInputField = true }
 local function entry()
-  local root = render(ui.LanmpWindowPlugin)
-  assert(root and LAYOUTS[root._kind], "Recipe child must be a layout")
-  assert(#find(root, function(n) return n._kind == "Window" end) == 0, "kein builtin.Window ohne Fenster-Container")
+  local root = render(ui.LanmpGameBarPlugin)
+  assert(root and root._kind == "BoxLayout", "Spielleiste liefert ein BoxLayout")
+  local bad = find(root, function(n) return n._kind and not ALLOWED[n._kind] end)
+  assert(#bad == 0, "unerwarteter Baustein: " .. tostring(bad[1] and bad[1]._kind))
   return root
 end
+local function toggle(root) return root.children[1] end
+
 states = {}
 local closed = entry()
-ok(#closed.children == 0, "Fenster startet geschlossen (leeres Layout)")
-bar.children[1].onClick()
+ok(#closed.children == 1 and toggle(closed).content.text == "LAN-MP: 2 Spieler", "zu: nur Kurzstatus")
+toggle(closed).onClick()
 local win = entry()
-ok(#win.children == 1 and win.children[1]._kind == "FloatingLayoutChild"
-  and win.children[1].item._kind == "Component", "Klick in der Spielleiste öffnet das Fenster")
+ok(#win.children == 2 and win.children[2]._kind == "Component"
+  and win.children[2].layout._kind == "BoxLayout", "Klick auf den Kurzstatus klappt die Tafel auf")
 ok(#buttons(win, "Hinspringen") == 1 and #buttons(win, "Folgen") == 1, "Knöpfe nur beim Mitspieler")
 ok(texts(win):find("Ben: hallo", 1, true), "Chat wird angezeigt")
 
@@ -137,7 +141,7 @@ t = texts(win)
 ok(t:find("Bridge nicht verbunden", 1, true) and t:find("C:/ud/lanmp", 1, true), "ohne Bridge: Austauschordner")
 ok(#buttons(win, "Diagnose") == 1, "Diagnose auch ohne Bridge")
 
-buttons(win, "Schließen")[1].onClick()
-ok(#entry().children == 0, "Schließen")
+toggle(win).onClick()
+ok(#entry().children == 1, "zweiter Klick klappt die Tafel zu")
 
 print(("test_ui: %d Prüfungen OK"):format(passed))

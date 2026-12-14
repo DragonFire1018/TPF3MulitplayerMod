@@ -1,6 +1,19 @@
 {
+    "dependencies": null,
+    "incompatibilities": null,
     "modId": "lan_multiplayer_1",
+    "options": null,
+    "params": null,
+    "postRunScript": {
+        "fileName": ""
+    },
+    "preRunScript": {
+        "fileName": ""
+    },
     "revision": 5,
+    "runScript": {
+        "fileName": ""
+    },
     "severityAdd": "None",
     "severityRemove": "Warning",
     "cosmetic": false,

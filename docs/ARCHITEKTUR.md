@@ -9,14 +9,13 @@ Variablen (außer `data` in Ressourcen-Dateien), Dateinamen klein, UTF-8 ohne BO
 
 ```
 lan_multiplayer_1/
-  mod.json                               modId, revision, severity
+  mod.json                               modId, revision, severity, Skript-Felder als Objekte
   _metadata/modinfo.json                 Name (≤32), Kurzbeschreibung (≤100), Beschreibung, Autor, Tags
   content/lanmp/
     lan_multiplayer.gs.lua               Game-Script-Ressource: data() mit den vier Skript-Verweisen
     lan_multiplayer.script.lua           update / handleEvent / guiUpdate / guiHandleEvent
     lanmp_gamebar.res.lua                react-plugin ::GameBarInfoDisplayExtension
-    lanmp_window.res.lua                 react-plugin ::ModEntryPointExtension
-    lanmp_ui.script.lua                  die beiden React-Rezepte (Spielleiste, Fenster)
+    lanmp_ui.script.lua                  React-Rezept der Spielleiste mit aufklappbarer Tafel
     session.lua … util.lua               Logik (siehe unten)
 ```
 
@@ -27,7 +26,7 @@ Module werden mit `require "/lanmp/x.lua"` geladen (Pfad relativ zum `content`-O
 | Datei | Aufgabe |
 |---|---|
 | `lan_multiplayer.script.lua` | Einstieg. **Engine-Teil** (`update`/`handleEvent`): abonniert `lanmpPersist` und legt den Mod-Zustand mit `state:set` in den Spielstand. **GUI-Teil** (`guiUpdate`): erzeugt nach 2 s die Session und ruft je Frame `tick`; `guiHandleEvent` bekommt die Bau-Ereignisse und die Anfragen der Oberfläche (`lanmp_ui`) und gibt ihnen den Rückgabewert. |
-| `lanmp_ui.script.lua` | Spielleiste (Kurzstatus, öffnet das Fenster per `api.gui.fireReactEvent`) und Fenster (`builtin.Window`). Daten holt es alle 0,5 s per `api.gui.fireGuiScriptEvent("lanmp_ui","view")`. |
+| `lanmp_ui.script.lua` | Spielleiste: Kurzstatus als Knopf, ein Klick klappt darunter die Tafel auf (nur `BoxLayout`, `Component`, `TextView`, `Button`, `TextInputField` – kein `Window`, kein `ModEntryPointExtension`). Daten holt es alle 0,5 s per `api.gui.fireGuiScriptEvent("lanmp_ui","view")`. |
 | `session.lua` | Hauptschleife (`tick`): Status lesen, Nachrichten verarbeiten, Fremd-Aktionen anwenden, lokale Änderungen erfassen, Zeit, Anwesenheit, Gelände → Karten-Abgleich. |
 | `game_api.lua` | **Einzige** Datei mit Spiel-API-Aufrufen (Adapter). Jeder Aufruf läuft über `pcall` und wird für die Diagnose gezählt. |
 | `infra.lua` | Cache der Spieler-Infrastruktur; Bereichs-Abgleich → Bau-Operation; Positions-Identifikation. |

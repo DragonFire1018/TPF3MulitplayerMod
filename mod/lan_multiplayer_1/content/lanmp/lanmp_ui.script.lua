@@ -1,10 +1,15 @@
 -- Oberfläche der LAN-Multiplayer-Mod im React-Stil der TF3-GUI.
 --
 --   LanmpGameBarPlugin  Plugin für "::GameBarInfoDisplayExtension" (Spielleiste):
---                       Kurzstatus und Knopf zum Öffnen des Fensters.
---   LanmpWindowPlugin   Plugin für "::ModEntryPointExtension" (Spielansicht):
---                       Fenster (fensterartige Tafel) mit Mitspielern, Status,
---                       Lobby-Knöpfen und Chat.
+--                       Kurzstatus als Knopf; ein Klick klappt darunter die
+--                       Tafel mit Mitspielern, Status, Lobby-Knöpfen und Chat
+--                       auf, ein weiterer Klick schließt sie.
+--
+-- Kein Plugin am "::ModEntryPointExtension" mehr: v0.5.1 scheiterte dort an
+-- "Recipe child must be a layout", v0.5.2 (leeres FloatingLayout) ließ das
+-- Spiel beim ersten Zeichnen abstürzen. Die Spielleiste verwendet nur
+-- Bausteine, die auch die Plugins des Spiels dort benutzen (BoxLayout,
+-- Component, TextView, Button).
 --
 -- Die Daten kommen vom Game-Script (lan_multiplayer.script), abgefragt mit
 -- api.gui.fireGuiScriptEvent("lanmp_ui", "view") – laut Referenz kann ein
@@ -15,9 +20,6 @@
 local react = ug_require "::/gui/main/react.lua"
 local builtin = ug_require "::/gui/main/builtin.lua"
 local game_bar_widgets = ug_require "::/gui/game_bar/game_bar_widgets.tl"
-local mod_entry_point = ug_require "::/gui/main/mod_entry_point.tl"
-
-local TOGGLE_EVENT = "lanmpToggleWindow"
 
 local function ask(name, param)
 	local ok, res = pcall(api.gui.fireGuiScriptEvent, "lanmp_ui", name, param)
@@ -67,20 +69,7 @@ local function statusLine(v)
 	return "LAN-MP: " .. tostring(#(v.players or {})) .. " Spieler" .. (ok == false and " · Abweichung!" or "")
 end
 
--- Spielleiste ---------------------------------------------------------------------
-
-local LanmpGameBarPlugin = react.RegisterPluginRecipe(game_bar_widgets.GameBarInfoDisplayExtension,
-	"LanmpGameBarPlugin", function()
-		local v = useView()
-		return builtin.BoxLayout{
-			orientation = builtin.type.Orientation.Horizontal,
-			children = {
-				button(statusLine(v), function() api.gui.fireReactEvent(TOGGLE_EVENT, nil) end, "lanmpOpen"),
-			},
-		}
-	end)
-
--- Fenster -------------------------------------------------------------------------
+-- Tafel ---------------------------------------------------------------------------
 
 local function playerRows(v)
 	local rows = {}
@@ -180,42 +169,30 @@ local function windowContent(v, diag, onDiag)
 	}
 end
 
--- Ein Plugin am "::ModEntryPointExtension" wird als bildschirmfüllendes
--- FloatingLayoutChild in die Spieloberfläche gesetzt und muss deshalb immer
--- ein Layout liefern (nicht nil, kein Window: "Recipe child must be a
--- layout"). Echte Fenster öffnet das Spiel über den Fenster-Container
--- (gameCtx.windowContainer), den ein Plugin ohne Parameter nicht erreicht.
--- Das Fenster ist deshalb ein Component mit der Stilklasse
--- "fake-builtin-window" – so zeigt auch das Spiel selbst die Legende der
--- Kartenansichten fensterartig an (layer_react_util.LayerLegendFakeWindow).
-local function panel(v, diag, onDiag, onClose)
-	return builtin.Component{
-		meta = { class = "fake-builtin-window" },
-		layout = builtin.BoxLayout{
-			orientation = builtin.type.Orientation.Vertical,
-			children = {
-				row({ text("LAN Multiplayer", "title"), button("Schließen", onClose, "close") }, "titlebar"),
-				windowContent(v, diag, onDiag),
-			},
-		},
-	}
-end
+-- Spielleiste ---------------------------------------------------------------------
 
-local LanmpWindowPlugin = react.RegisterPluginRecipe(mod_entry_point.ModEntryPointExtension,
-	"LanmpWindowPlugin", function()
+local LanmpGameBarPlugin = react.RegisterPluginRecipe(game_bar_widgets.GameBarInfoDisplayExtension,
+	"LanmpGameBarPlugin", function()
 		local open = react.useState(false)
 		local diag = react.useState(nil)
-		react.onEvent(TOGGLE_EVENT, function() open:set(not open:old()) end)
 		local v = useView()
-		local children = {}
-		if open:old() then
-			children[1] = builtin.FloatingLayoutChild{
-				h = 1, v = 0.2, localKey = "lanmpPanel",
-				item = panel(v, diag:old(), function() diag:set(ask("diagnose")) end,
-					function() open:set(false) end),
+		local toggle = button(statusLine(v), function() open:set(not open:old()) end, "lanmpOpen")
+		if not open:old() then
+			return builtin.BoxLayout{
+				orientation = builtin.type.Orientation.Horizontal,
+				children = { toggle },
 			}
 		end
-		return builtin.FloatingLayout{ id = "lanmp.window", children = children }
+		return builtin.BoxLayout{
+			orientation = builtin.type.Orientation.Vertical,
+			children = {
+				toggle,
+				builtin.Component{
+					meta = { localKey = "lanmpPanel" },
+					layout = windowContent(v, diag:old(), function() diag:set(ask("diagnose")) end),
+				},
+			},
+		}
 	end)
 
 -- Eine Lua-Datei, auf die mit "datei.script@funktion" verwiesen wird, muss
@@ -224,6 +201,5 @@ local LanmpWindowPlugin = react.RegisterPluginRecipe(mod_entry_point.ModEntryPoi
 function data()
 	return {
 		LanmpGameBarPlugin = LanmpGameBarPlugin,
-		LanmpWindowPlugin = LanmpWindowPlugin,
 	}
 end

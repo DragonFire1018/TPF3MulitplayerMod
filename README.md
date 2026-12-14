@@ -9,7 +9,7 @@ Gemeinsam auf **einer Karte** spielen – zwei (oder mehr) PCs im selben Netzwer
 - **Gelände und Simulation per Welt-Abgleich**: Formt der Gastgeber Gelände, bekommen alle automatisch seine Karte. Zusätzlich gleicht der Gastgeber regelmäßig (Standard: alle 30 Minuten) die ganze Welt ab – danach sind Gelände, Einwohner, Städte, Industrie und Fracht auf allen PCs wieder exakt gleich.
 - **Lockstep-Takt** (wie OpenTTD / AoE): Die Spielzeit des Gastgebers ist der Taktgeber, fremde Befehle werden zur selben Spielzeit ausgeführt wie beim Absender, und **der Langsamste bestimmt das Tempo**. Jeder Spieler darf pausieren oder schneller stellen – das gilt dann für alle.
 - **Desync-Erkennung** (wie OpenTTD): Alle Rechner vergleichen regelmäßig Prüfsummen der Welt (Infrastruktur, Signale, Fahrzeuge, Linien, Fahrzeugpositionen). Weichen sie ab, wird **automatisch neu synchronisiert**.
-- **Man sieht, wo der andere ist und baut**: farbige Markierung in seiner Spielerfarbe auf der Karte, im Fenster „LAN Multiplayer“ Werkzeug, „Hinspringen“ und „Folgen“.
+- **Man sieht, wo der andere ist und baut**: farbige Markierung in seiner Spielerfarbe auf der Karte, in der Tafel „LAN Multiplayer“ Werkzeug, „Hinspringen“ und „Folgen“.
 - Chat (Lobby und im Spiel), Resync-Knopf und Diagnose im Spiel.
 - **Determinismus-Test (experimentell)**: prüft, ob TF3 auf beiden PCs exakt gleich rechnet – die Voraussetzung für einen echten Lockstep wie bei OpenTTD (siehe [unten](#determinismus-test-experimentell)).
 
@@ -54,7 +54,7 @@ Ein neuer Release entsteht automatisch, sobald ein Pull Request in `main` gemerg
 
 **Reihenfolge beim ersten Mal:** erst das Spiel mit aktivierter Mod starten (Spielstand laden genügt), dann die Bridge. Die Mod legt über `app.saveUserdata` im Userdata-Ordner des Spiels den Unterordner `lanmp/` an und schreibt dort eine Datei `probe` mit dem Ordnerpfad und den Namen der vorhandenen Spielstände. Daran findet die Bridge den Austauschordner und den Spielstand-Ordner selbst.
 
-Findet sie ihn nicht (andere Steam-Installation, Linux …): Im Spiel zeigt das Fenster „LAN Multiplayer“ den Austauschordner an. Den Userdata-Ordner gibt man der Bridge einmal an – er wird gemerkt:
+Findet sie ihn nicht (andere Steam-Installation, Linux …): Im Spiel zeigt die Tafel „LAN Multiplayer“ den Austauschordner an. Den Userdata-Ordner gibt man der Bridge einmal an – er wird gemerkt:
 
 ```bash
 python -m tpf3mp host --name Anna --userdata "C:\Program Files (x86)\Steam\userdata\<DeineID>\3493540\local"
@@ -80,16 +80,16 @@ python -m tpf3mp host --name Anna --userdata "C:\Program Files (x86)\Steam\userd
 
 1. Das Spiel des Gastgebers pausiert und wird mit `app.saveGame` als **`lanmp_sync`** gespeichert.
 2. Die Bridge überträgt den Spielstand an alle Mitspieler (Fortschrittsbalken in der Lobby).
-3. Die Mod der Mitspieler lädt **`lanmp_sync`** mit `app.loadGame`. Klappt das nicht, steht im Fenster die Aufforderung, ihn von Hand zu laden.
+3. Die Mod der Mitspieler lädt **`lanmp_sync`** mit `app.loadGame`. Klappt das nicht, steht in der Tafel die Aufforderung, ihn von Hand zu laden.
 4. Sobald alle drin sind, läuft das Spiel weiter – ab jetzt im Lockstep.
 
 Wer später dazukommt, durchläuft dieselben Schritte (Drop-in); alle anderen pausieren währenddessen kurz.
 
-Im Spiel steht unten in der **Spielleiste** der Kurzstatus („LAN-MP: 2 Spieler“). Ein Klick darauf öffnet das Fenster **„LAN Multiplayer“** mit Unternehmen, Kasse und Fahrzeugzahl, Mitspielern (Status, Werkzeug), Takt und Tempo, Prüfsummen-Status, Chat, *Hinspringen*, *Folgen*, *Bereit*, *Spiel starten*, *Karte neu abgleichen*, *Determinismus-Test* (nur Gastgeber) und *Diagnose*.
+Im Spiel steht unten in der **Spielleiste** der Kurzstatus („LAN-MP: 2 Spieler“). Ein Klick darauf klappt die Tafel **„LAN Multiplayer“** auf (ein zweiter Klick klappt sie zu), mit Unternehmen, Kasse und Fahrzeugzahl, Mitspielern (Status, Werkzeug), Takt und Tempo, Prüfsummen-Status, Chat, *Hinspringen*, *Folgen*, *Bereit*, *Spiel starten*, *Karte neu abgleichen*, *Determinismus-Test* (nur Gastgeber) und *Diagnose*.
 
 **Tempo/Pause:** Jeder stellt im Spiel wie gewohnt Pause oder 1×/2×/4× ein – der Wunsch geht an den Gastgeber und gilt für alle. Hängt ein Rechner hinterher, wartet das Spiel auf ihn („Gastgeber wartet auf …“).
 
-**Desync:** Weicht eine Welt ab, zeigt das Fenster „Prüfsumme: Abweichung erkannt“; passiert das zweimal hintereinander, wird der Mitspieler automatisch neu synchronisiert (Karte kommt neu). *Karte neu abgleichen* löst das jederzeit von Hand aus.
+**Desync:** Weicht eine Welt ab, zeigt die Tafel „Prüfsumme: Abweichung erkannt“; passiert das zweimal hintereinander, wird der Mitspieler automatisch neu synchronisiert (Karte kommt neu). *Karte neu abgleichen* löst das jederzeit von Hand aus.
 
 **Gelände:** Die Referenz enthält keinen Befehl, einzelne Geländehöhen zu setzen (das Höhenraster eines Bauvorschlags, `GridVec2f`, lässt sich nur lesen; `makeWorldReplaceTerrainCmd` ersetzt das ganze Gelände wie im Karteneditor). Gelände kommt deshalb mit der Karte:
 - Formt der **Gastgeber** Gelände, verteilt die Mod 10 s nach dem letzten Pinselstrich automatisch seine Karte an alle (mehrere Striche werden gebündelt).
@@ -102,10 +102,10 @@ Im Spiel steht unten in der **Spielleiste** der Kurzstatus („LAN-MP: 2 Spieler
 
 OpenTTD und Age of Empires übertragen nur die Befehle der Spieler – jeder PC rechnet die ganze Welt selbst und kommt bitgenau zum selben Ergebnis. Das geht nur, wenn die Simulation **deterministisch** ist. Ob TF3 das ist, sagt die Referenz nicht. Der Test findet es heraus:
 
-1. Gastgeber klickt im Fenster „LAN Multiplayer“ (oder in der Browser-Lobby) auf **Determinismus-Test** – mindestens ein Mitspieler muss im Spiel sein.
+1. Gastgeber klickt in der Tafel „LAN Multiplayer“ (oder in der Browser-Lobby) auf **Determinismus-Test** – mindestens ein Mitspieler muss im Spiel sein.
 2. Die Karte wird wie beim Abgleich verteilt; der Spielstand trägt den Test-Auftrag, deshalb hält jedes Spiel nach dem Laden sofort an. Dann lädt **auch der Gastgeber** genau diesen Spielstand – alle starten aus derselben Datei.
 3. Alle PCs messen den Startzustand, rechnen mit dem Debug-Befehl `api.cmd.debug.makeGamePerformSimulationStepsCmd` 10, dann 100, dann 1000 Simulationsschritte und messen nach jeder Runde: Spielzeit, Kasse, Position jedes Fahrzeugs (auf 1 cm), Einwohner (Ziel, Zufriedenheit), Stadtgebäude (Stufe), Industrien (Stufe, Fortschritt, Lager).
-4. Der Gastgeber vergleicht und zeigt das Ergebnis bei allen an (Fenster, Lobby, Konsole):
+4. Der Gastgeber vergleicht und zeigt das Ergebnis bei allen an (Tafel, Lobby, Konsole):
    - **BESTANDEN** – alles gleich: ein echter Lockstep ist vermutlich machbar (dann könnte z.B. jeder Gelände formen, ohne Karten-Abgleich).
    - **NICHT gleich** – nennt, was ab welcher Runde abweicht: mit dieser Spielversion ist kein exakter Lockstep möglich.
    - **Debug-Befehl hat nicht gerechnet / abgebrochen** – der Befehl ist im normalen Spiel nicht nutzbar.
@@ -162,19 +162,20 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 - Fahrtrichtung von Signalen (nur über die Kantenrichtung abgeleitet).
 - Ob vom Spieler gesetzte Assets einen Besitzer tragen (sonst werden sie nicht als „vom Spieler gebaut“ erkannt).
 - Ob `app` (Speichern/Laden, Userdata) im GUI-Teil des Game-Scripts verfügbar ist, und das genaue Dateiformat von `app.saveUserdata` (die Bridge liest es aus `probe`, statt es anzunehmen).
-- Ob `api.gui.fireGuiScriptEvent` Tabellen als Rückgabewert durchreicht (davon lebt das Fenster).
-- `::ModEntryPointExtension`: Das Plugin muss immer ein Layout liefern (im Spiel bestätigt: „Recipe child must be a layout“). Das Fenster ist deshalb eine fensterartige Tafel (`Component` mit Stilklasse `fake-builtin-window`) in einem `FloatingLayout`; offen ist, ob die leere Ebene Mausklicks auf die Karte durchlässt.
+- Ob `api.gui.fireGuiScriptEvent` Tabellen als Rückgabewert durchreicht (davon lebt die Tafel).
+- Eigene Fenster: Ein Plugin am `::ModEntryPointExtension` muss ein Layout liefern („Recipe child must be a layout“, v0.5.1), und ein leeres `FloatingLayout` dort ließ das Spiel abstürzen (v0.5.2). Die Tafel „LAN Multiplayer“ klappt deshalb direkt in der Spielleiste auf; offen ist, wie viel Platz die Spielleiste ihr lässt.
+- `mod.json`: Ohne die Felder `preRunScript`/`runScript`/`postRunScript` oder mit `""` darin meldet das Spiel „Failed to parse mod.json: Value is not an object“. Die Datei hat deshalb genau den Aufbau der mitgelieferten `urbangames_no_costs`-Mod (Skript-Felder als `{ "fileName": "" }`).
 - Ob `guiHandleEvent` die `builder.proposalApply`-Ereignisse bekommt (die Missions-Beispiele sprechen dafür).
 - Wo genau das Spiel Spielstände ablegt (die Bridge sucht sie über die Namen aus `probe`).
 - Ob Debug-Befehle (`api.cmd.debug.*`) im normalen Spiel ausgeführt werden und bei Pause rechnen, und ob ein geladener Spielstand pausiert startet (der Determinismus-Test prüft die Spielzeit und meldet, wenn der Startzustand schon verschieden ist).
 
 ## Fehlerbehebung
 
-- **„LAN-MP: Bridge nicht verbunden“** in der Spielleiste → Bridge auf diesem PC starten; zeigt sie keinen Austauschordner an, `--userdata` auf den Ordner setzen, der im Fenster als „Austauschordner“ steht (ohne `/lanmp`).
+- **„LAN-MP: Bridge nicht verbunden“** in der Spielleiste → Bridge auf diesem PC starten; zeigt sie keinen Austauschordner an, `--userdata` auf den Ordner setzen, der in der Tafel als „Austauschordner“ steht (ohne `/lanmp`).
 - **Mitspieler findet den Gastgeber nicht** → `--host <IP des Gastgebers>` angeben (die IP zeigt die Gastgeber-Bridge beim Start an); Firewall prüfen.
 - **„Warte auf Spielstand lanmp_sync“** → beim Gastgeber im Spiel unter genau diesem Namen speichern; ggf. `--save-dir` angeben.
 - **„Aktion … konnte nicht angewendet werden“** → *Karte neu abgleichen*.
-- **Diagnose** im Fenster listet jede Spiel-API-Funktion, die einen Fehler geliefert hat, mit der Fehlermeldung. Zusätzlich schreibt die Mod über `debugPrint` ins Spiel-Log.
+- **Diagnose** in der Tafel listet jede Spiel-API-Funktion, die einen Fehler geliefert hat, mit der Fehlermeldung. Zusätzlich schreibt die Mod über `debugPrint` ins Spiel-Log.
 
 ## Entwicklung & Tests
 
@@ -183,8 +184,8 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 ```
 
 - `tests/lua/test_units.lua` – Mod-Logik mit simulierter Welt (JSON, Bau-Abgleich, Abriss, Bahnhofsausbau, Signale/Wegpunkte, Oberleitung, Assets, Fuhrpark des gemeinsamen Unternehmens, Netzwerk-IDs, gleichzeitiges Bauen, Gelände → Abgleich, Lockstep, Tempo, Austausch über Userdata, Determinismus-Test: Auftrag im Spielstand, sofortige Pause, Runden, fehlender Debug-Befehl).
-- `tests/lua/test_gamescript.lua` – lädt das echte Game-Script (`.gs.lua` / `.script.lua`) gegen strenge Stubs der dokumentierten API: Ereignis-Abo, Zustand im Spielstand, `probe`, Bau-Ereignis, Fensterdaten, Erkennung reiner Geländeformung, Debug-Befehl und Messwerte des Determinismus-Tests.
-- `tests/lua/test_ui.lua` – rendert Spielleiste und Fenster (React-Rezepte) gegen Attrappen: Öffnen/Schließen, Knöpfe, Chat, Diagnose, Determinismus-Test.
+- `tests/lua/test_gamescript.lua` – lädt das echte Game-Script (`.gs.lua` / `.script.lua`) gegen strenge Stubs der dokumentierten API: Ereignis-Abo, Zustand im Spielstand, `probe`, Bau-Ereignis, Daten der Tafel, Erkennung reiner Geländeformung, Debug-Befehl und Messwerte des Determinismus-Tests.
+- `tests/lua/test_ui.lua` – rendert die Spielleiste mit Tafel (React-Rezept) gegen Attrappen: nur erlaubte Bausteine, Auf-/Zuklappen, Knöpfe, Chat, Diagnose, Determinismus-Test.
 - `tests/python/test_core.py` – Gastgeber-Logik (Lobby, gemeinsames Unternehmen, Bereit/Start, Drop-in, Reihenfolge, Rückstand inkl. eigener Aktionen nach dem Speichern, Welt-Abgleich, Neuladen, Desync-Erkennung, Determinismus-Test: bestanden, Abweichung, Befehl ohne Wirkung, Fehler, Zeitüberschreitung).
 - `tests/python/test_exchange.py` – Lesen/Schreiben der Userdata-Tabellen (Lua-Tabellen-Parser, Format aus `probe`, halb geschriebene Dateien, Spielstand-Suche).
 - `tests/python/test_mod_rules.py` – Mod-Regeln: Längen in `modinfo.json`, Dateinamen klein, UTF-8 ohne BOM, keine Skripte im Mod-Ordner, Lua-Syntax, keine globalen Variablen.

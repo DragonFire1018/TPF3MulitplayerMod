@@ -28,10 +28,20 @@ class ModRulesTest(unittest.TestCase):
         self.assertEqual(mod["modId"], os.path.basename(MOD))
         self.assertRegex(mod["modId"], r"^[a-z0-9_]+$")
         self.assertIn(mod["severityRemove"], ("None", "Warning", "Critical"))
-        # null-Werte und leere Skript-Felder lädt das Spiel nicht
-        self.assertEqual(sorted(mod), sorted(["modId", "revision", "severityAdd", "severityRemove",
-                                              "cosmetic", "visible"]))
-        self.assertFalse([k for k, v in mod.items() if v is None or v == ""])
+        # Aufbau wie die mitgelieferte mods/release/urbangames_no_costs/mod.json.
+        # Im Spiel bestätigt: ohne die Skript-Felder (v0.5.2) und mit "" als
+        # Skript-Feld (v0.5.0) meldet es "Failed to parse mod.json: Value is
+        # not an object" – die drei Felder müssen Objekte mit fileName sein.
+        self.assertEqual(sorted(mod), sorted([
+            "dependencies", "incompatibilities", "modId", "options", "params",
+            "postRunScript", "preRunScript", "revision", "runScript",
+            "severityAdd", "severityRemove", "cosmetic", "visible"]))
+        for hook in ("preRunScript", "runScript", "postRunScript"):
+            self.assertIsInstance(mod[hook], dict, hook)
+            self.assertEqual(sorted(mod[hook]), ["fileName"], hook)
+        for key in ("dependencies", "incompatibilities", "options", "params"):
+            self.assertIsNone(mod[key], key)
+        self.assertIsInstance(mod["revision"], int)
         with open(os.path.join(MOD, "_metadata", "modinfo.json"), encoding="utf-8") as f:
             info = json.load(f)
         for loc in [info] + list(info.get("localization", {}).values()):
