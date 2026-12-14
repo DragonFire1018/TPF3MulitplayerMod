@@ -89,9 +89,15 @@ while world.clockValue < duration do
   end
 
   if session:isActive() and session.started and not activeAt then activeAt = t end
-  if role == "client" and session:isActive() and session.started and activeAt and t > activeAt + 2 then
+  -- Anteil "synchron", solange das Spiel läuft. Gewollte Pausen (Gastgeber
+  -- pausiert für einen Karten-Abgleich oder wartet auf den Langsamsten)
+  -- zählen nicht mit – dort steht der Mitspieler zu Recht still.
+  local tsState = session.timesync.state or ""
+  local hostPaused = tsState:find("^pausiert") or tsState:find("^Gastgeber wartet")
+  if role == "client" and session:isActive() and session.started and activeAt and t > activeAt + 2
+      and not hostPaused then
     activeFrames = activeFrames + 1
-    if session.timesync.state:find("^synchron") then syncFrames = syncFrames + 1 end
+    if tsState:find("^synchron") then syncFrames = syncFrames + 1 end
   end
   local others = 0
   for _, p in ipairs((session:status() or {}).players or {}) do
