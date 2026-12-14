@@ -486,6 +486,24 @@ local function dettestSession(w, role, store)
   return s, run, of
 end
 
+test("bei stehendem Spiel kommt der aktuelle Mod-Zustand in den Spielstand", function()
+  -- Befehle wirken erst im nächsten Simulationsschritt: ohne Schritt bliebe der
+  -- gesicherte Zustand alt und schon enthaltene Aktionen würden nachgeholt.
+  local dir = os.tmpname(); os.remove(dir); os.execute("mkdir -p " .. dir)
+  local w = W.new({ saveDir = dir })
+  local s, run, of = dettestSession(w, "host", { sessionToken = "tok" })
+  run(1.0)
+  w.speed = 0
+  s.store.sync.gseq = 42
+  s:handle({ t = "save_request", name = "lanmp_sync", token = "tok", stepMode = true }, w.clockValue)
+  run(4.0)
+  eq(#of("saved"), 1, "gespeichert")
+  local w2 = W.load(dir .. "/lanmp_sync.sav", { saveDir = dir })
+  eq(w2.persisted and w2.persisted.sync.gseq, 42, "aktueller Stand im Spielstand")
+  eq(w2.persisted.stepMode, true)
+  os.execute("rm -rf " .. dir)
+end)
+
 test("Auftrag steht im Spielstand, wer ihn lädt hält sofort an; Runden werden gemessen", function()
   local dir = os.tmpname(); os.remove(dir); os.execute("mkdir -p " .. dir)
   local w = W.new({ saveDir = dir })
@@ -515,7 +533,8 @@ test("Auftrag steht im Spielstand, wer ihn lädt hält sofort an; Runden werden 
   eq({ res[1].round, res[2].round, res[3].round }, { 0, 1, 2 })
   eq({ res[1].steps, res[2].steps, res[3].steps }, { 0, 2, 5 })
   eq(tonumber(res[3].fp.gt) - tonumber(res[1].fp.gt), 5 * W.STEP, "genau 5 Schritte gerechnet")
-  eq(res[3].fp.vehicles:match(":(%d+)"), "5", "Fahrzeug ist 5 Schritte gefahren")
+  eq(tonumber(res[3].fp.vehicles:match(":(%d+)")) - tonumber(res[1].fp.vehicles:match(":(%d+)")), 5,
+    "Fahrzeug ist 5 Schritte gefahren")
   eq(w2.speed, 0, "zwischen den Runden bleibt das Spiel angehalten")
   truthy(s2:viewModel(w2.clockValue).dettest, "Oberfläche zeigt den laufenden Test")
   -- Ergebnis: normal weiterspielen, Auftrag verschwindet aus dem Spielstand

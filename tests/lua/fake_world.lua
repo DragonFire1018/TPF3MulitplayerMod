@@ -22,6 +22,7 @@ function W.new(opts)
   self.cam = { x = 0, y = 0, dist = 500 }
   self.cursor = nil
   self.pending = {}
+  self.commands = {}         -- Befehle, die erst im nächsten Simulationsschritt wirken
   self.persisted = nil
   self.saveDir = opts.saveDir
   self.clockValue = 0
@@ -37,8 +38,15 @@ end
 
 -- Ein Simulationsschritt (wie api.cmd.debug.makeGamePerformSimulationStepsCmd)
 W.STEP = 0.2
+function W:runCommands()
+  local c = self.commands
+  self.commands = {}
+  for _, fn in ipairs(c) do fn() end
+end
+
 function W:simulate(n)
   for _ = 1, n do
+    self:runCommands()
     self.gt = self.gt + W.STEP
     self.money = self.money + 3
     self.sims = (self.sims * 31 + 7) % 1000003
@@ -60,6 +68,7 @@ function W:defer(fn) self.pending[#self.pending + 1] = fn end
 function W:step(dt)
   self.clockValue = self.clockValue + dt
   self.gt = self.gt + dt * self.speed
+  if self.speed > 0 then self:runCommands() end
   local p = self.pending
   self.pending = {}
   for _, fn in ipairs(p) do fn() end
@@ -516,7 +525,15 @@ function W:api()
   end
   function A.clearMarker(id) w.markers[id] = nil end
 
-  function A.persist(tbl) w.persisted = json.decode(json.encode(tbl)) end
+  -- wie im Spiel: ein Befehl wirkt erst im nächsten Simulationsschritt (bei
+  -- stehendem Spiel erst bei einem Schritt-Befehl), der Rückruf danach
+  function A.persist(tbl, cb)
+    local data = json.decode(json.encode(tbl))
+    w.commands[#w.commands + 1] = function()
+      w.persisted = data
+      if cb then w:defer(function() cb(true) end) end
+    end
+  end
 
   -- wie app.saveGame(name, callBack): Rückmeldung erst später
   function A.saveGame(name, cb)

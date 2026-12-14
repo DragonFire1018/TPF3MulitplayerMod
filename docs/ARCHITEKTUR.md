@@ -210,10 +210,12 @@ Umschaltbar (Lobby, `--lockstep`, `lockstep = ja`). Grundlage: Der Determinismus
 **Epoche** (`core.py`: `_step_sync` → `_step_after_sync` → `_step_begin`):
 
 1. `sync`: alle verbundenen Mitspieler bekommen die Karte, mit **einem** gemeinsamen Token; `save_request.stepMode` sorgt dafür, dass jedes Spiel nach dem Laden sofort anhält (schon im ersten `guiUpdate`). Aktionen von Mitspielern werden in dieser Zeit abgelehnt, weil der Spielstand schon verteilt ist.
-2. `hostload`: sind alle aktiv, lädt auch der Gastgeber den Spielstand (`step_load`). Sein `hello` mit dem Token beendet den Abgleich. Ohne Mitspieler beginnt die Epoche sofort, ohne Neuladen.
+2. Der Gastgeber lädt den Spielstand ebenfalls (`step_load`), und zwar sofort, wenn er fertig geschrieben ist (`step_host_load`, aufgerufen nach `on_save_ready`). Er lädt also gleichzeitig mit den Mitspielern. Sein `hello` mit dem Token setzt `step_host.loaded` (samt `saved`). Die Runden beginnen, wenn beides vorliegt. Sind die Mitspieler zuerst fertig, heißt die Phase `hostload` (Warten auf den Gastgeber; ohne vorheriges Signal geht `step_load` erst dann raus). Ein doppelter `step_load` mit dem Token des schon geladenen Spielstands (`loadedToken`) lädt nicht noch einmal. Ohne Mitspieler beginnt die Epoche sofort, ohne Neuladen.
+
+   Speichern: Befehle wirken erst im nächsten Simulationsschritt, auch das Sichern des Mod-Zustands (`lanmpPersist`). Steht das Spiel, wartet `doPendingSave` auf den Rückruf dieses Befehls und lässt dafür einen Schritt rechnen. Erst dann wird gespeichert. Ohne das stand ein veralteter `sync`-Zustand im Spielstand, und schon enthaltene Aktionen wurden ein zweites Mal nachgeholt (im Spiel 0.5.8: „Bauvorschlag abgelehnt“, „Fahrzeug konnte nicht gekauft werden“). Bei `step_start` lesen alle Infrastruktur und Fuhrpark neu ein.
 3. `run`: Aktionen, die nicht im Spielstand stecken (`_in_save` mit dem `saved` des Gastgebers), gehen an **alle**, auch an den Absender, mit `at = 0`. Dann `step_start` und die Runden.
 
-Jeder Beitritt, jeder Desync, ein Neuladen des Gastgebers und der regelmäßige Welt-Abgleich starten eine neue Epoche für alle.
+Jeder Beitritt, jeder Desync, ein Neuladen des Gastgebers und eine Geländeformung starten eine neue Epoche für alle. Der regelmäßige Welt-Abgleich ist im Schritt-Lockstep aus.
 
 **Runden** (`_step_tick`, alle 0,05 s): neue Runde, wenn (a) kein `step_hold` offen ist (höchstens 2 s), (b) alle Teilnehmer die letzte Runde gemeldet haben (`STEP_WINDOW = 1`), (c) 0,2 s seit der letzten vergangen sind, (d) das Tempo nicht 0 ist. Schritte je Runde = Tempo × tatsächlicher Rundenabstand / Schrittlänge. Die Schrittlänge misst die Bridge aus den `turn_done` des Gastgebers (Spielzeit gegen Schrittzahl), bis dahin gelten 200 ms.
 

@@ -298,6 +298,33 @@ GameApi.applyBuild({ edgesAdd = { { p0 = { x = 0, y = 9, z = 0 }, p1 = { x = 9, 
 check(res == false and tostring(resErr):find("Straßenvorlage auf diesem PC nicht vorhanden: mod_strasse.lua", 1, true),
   "fehlende Straßenvorlage wird mit Namen gemeldet")
 
+-- Bauwerk (z.B. Bahnhof mit Modulen): Parameter kamen über JSON mit
+-- Text-Schlüsseln an; ein Spiel, das einen Kontext ablehnt, bekommt nil
+api.type.SimpleProposal.ConstructionEntity = { new = function() return {} end }
+api.type.Vec4f = { new = function(a, b, c, d) return { a, b, c, d } end }
+api.type.Mat4f = { new = function(a, b, c, d) return { a, b, c, d } end }
+local gotCon, gotCtx
+api.cmd.makeWorldBuildProposalCmd = function(proposal, ctx)
+  if ctx ~= nil then error("Unknown exception") end
+  gotCon, gotCtx = proposal.constructionsToAdd[1], ctx
+  return { kind = "build", proposal = proposal }
+end
+local tf = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 50, 60, 0, 1 }
+res, resErr = nil, nil
+GameApi.applyBuild({ consAdd = { { fileName = "station/rail/modular_station.con", transf = tf, pos = { x = 50, y = 60, z = 0 },
+  params = { length = 2, modules = { ["1004001"] = { name = "platform.module" } } } } } },
+  function(ok, e) res, resErr = ok, e end)
+check(res == true and gotCon and gotCon.params.modules[1004001] ~= nil and gotCon.params.modules["1004001"] == nil
+  and gotCon.params.length == 2 and gotCon.fileName == "station/rail/modular_station.con",
+  "Bauwerk: Zahlenschlüssel wiederhergestellt, ohne Kontext versucht" .. (resErr and (" – " .. resErr) or ""))
+api.cmd.makeWorldBuildProposalCmd = function() error("Unknown exception\nstack traceback: …") end
+res, resErr = nil, nil
+GameApi.applyBuild({ consAdd = { { fileName = "depot/x.con", transf = tf, pos = { x = 1, y = 2, z = 0 }, params = { a = 1 } } } },
+  function(ok, e) res, resErr = ok, e end)
+check(res == false and tostring(resErr):find("depot/x.con(a)", 1, true) ~= nil
+  and not tostring(resErr):find("stack traceback", 1, true),
+  "Fehlermeldung nennt Bauwerk und Parameter, ohne Stacktrace: " .. tostring(resErr))
+
 pushes = {}
 script.guiHandleEvent({}, stateRO, {}, "", "lanmp_ui", "diagnose", nil)
 check(pushes[1] and pushes[1].name == "lanmpDiag" and type(pushes[1].param) == "table",

@@ -514,11 +514,15 @@ class StepLockstepTest(unittest.TestCase):
         self.assertNotIn("pause", types(out, HOST_PID))     # im Schritt-Lockstep steht das Spiel ohnehin
         self.clock.t += 5
         self.assertEqual(sorted(self.core.on_save_ready(self.clock.t)), sorted(pids))
-        last = []
+        # Gastgeber lädt sofort mit – nicht erst, wenn alle fertig sind
+        self.assertEqual(self.core.step_host_load(), [(HOST_PID, {"t": "step_load", "name": SAVE_NAME,
+                                                                  "token": token})])
+        self.assertEqual(self.core.step_host_load(), [], "nur einmal")
+        out = []
         for pid in pids:
             self.core.sync_files_sent(pid)
-            last = self.core.handle(pid, {"t": "hello", "active": True, "token": token})
-        self.assertEqual(to(last, HOST_PID)[-1], {"t": "step_load", "name": SAVE_NAME, "token": token})
+            out = self.core.handle(pid, {"t": "hello", "active": True, "token": token})
+        self.assertNotIn("step_load", types(out, HOST_PID))
         self.assertEqual(self.core.step_phase, "hostload")
         out = self.core.handle(HOST_PID, {"t": "hello", "active": True, "token": token,
                                           "saved": {"inst": "h0", "lseq": 0, "gseq": 0}})
@@ -547,6 +551,48 @@ class StepLockstepTest(unittest.TestCase):
         self.assertEqual(self.core.step_state()["waiting"], "Ben")
         self.done(ben, e, 1)
         self.assertEqual(self.turn()[0]["n"], 2)
+
+    def test_host_loading_first_waits_for_the_others(self):
+        ben = self.core.join("Ben")[0]
+        out = self.core.start_game()
+        token = [m for m in to(out, HOST_PID) if m["t"] == "save_request"][0]["token"]
+        self.clock.t += 5
+        self.core.on_save_ready(self.clock.t)
+        self.core.step_host_load()
+        # Gastgeber ist schneller fertig: wartet, keine Runden
+        out = self.core.handle(HOST_PID, {"t": "hello", "active": True, "token": token,
+                                          "saved": {"inst": "h0", "lseq": 0, "gseq": 0}})
+        self.assertEqual(self.core.step_phase, "sync")
+        self.assertNotIn("step_start", types(out, HOST_PID))
+        self.assertNotIn("save_request", types(out, HOST_PID), "kein neues Speichern")
+        self.core.sync_files_sent(ben)
+        out = self.core.handle(ben, {"t": "hello", "active": True, "token": token})
+        self.assertEqual(self.core.step_phase, "run")
+        self.assertIn("step_start", types(out, ben))
+        self.assertNotIn("step_load", types(out, HOST_PID))
+
+    def test_without_save_signal_host_loads_after_the_others(self):
+        ben = self.core.join("Ben")[0]
+        out = self.core.start_game()
+        token = [m for m in to(out, HOST_PID) if m["t"] == "save_request"][0]["token"]
+        self.clock.t += 5
+        self.core.on_save_ready(self.clock.t)
+        self.core.sync_files_sent(ben)
+        out = self.core.handle(ben, {"t": "hello", "active": True, "token": token})
+        self.assertIn("step_load", types(out, HOST_PID))
+        self.assertEqual(self.core.step_phase, "hostload")
+        out = self.core.handle(HOST_PID, {"t": "hello", "active": True, "token": token, "saved": None})
+        self.assertEqual(self.core.step_phase, "run")
+
+    def test_no_periodic_world_sync_in_step_mode(self):
+        core = HostCore("Anna", players_file=os.path.join(self.tmp, "p2.json"), clock=self.clock,
+                        lobby=True, step_mode=True, world_sync_minutes=1)
+        self.core = core
+        (ben,), _e = self.start_with("Ben")
+        self.clock.t += 3600
+        out = core.tick()
+        self.assertNotIn("save_request", types(out, HOST_PID))
+        self.assertEqual(core.step_phase, "run")
 
     def test_host_alone_starts_without_reload(self):
         out = self.core.start_game()

@@ -33,7 +33,7 @@
 --   isBuildEvent(id, name) / eventArea(id, name, param) / eventCost(param)
 --   isTerrainChange(param)
 --   setMarker(id, pos, r, color, filled) / clearMarker(id)
---   persist(tbl) / saveGame(name, cb(ok)) / loadGame(name) / saveGameNames()
+--   persist(tbl, cb(ok)) / saveGame(name, cb(ok)) / loadGame(name) / saveGameNames()
 --   userDataFolder() / log(msg) / diagnose() / pushUi(name, param)
 --   performSimulationSteps(n, cb(ok, err)) / simFingerprint(opts)   (Determinismus-Test,
 --   Schritt-Lockstep)
@@ -453,6 +453,38 @@ end
 local ID_MODES = { "perList", "shared" }
 local idMode = nil
 
+-- Kontext des Bauvorschlags. Alle Beispiele des Spiels für Bauwerke
+-- (SimpleProposal.constructionsToAdd) übergeben nil, bridge_and_tunnel.tl
+-- einen api.type.Context. Im Spiel (v0.5.8) scheiterte ein Bauwerk mit
+-- "Unknown exception" schon beim Erstellen des Befehls – mit Kontext.
+-- Versucht werden beide; die angenommene Variante wird gemerkt.
+-- OFFEN: welche das Spiel verlangt.
+local CTX_MODES = { "context", "nil" }
+local ctxMode = nil
+
+-- Die Parameter eines Bauwerks gehen als JSON über das Netz. Zahlen als
+-- Tabellenschlüssel (z.B. Modul-Slots) kommen dabei als Text an ("1004001")
+-- und werden hier wieder zu Zahlen.
+local function restoreKeys(v, depth)
+  if type(v) ~= "table" or (depth or 0) > 8 then return v end
+  local r = {}
+  for k, x in pairs(v) do
+    local nk = k
+    if type(k) == "string" and k:match("^%-?%d+$") then nk = tonumber(k) end
+    r[nk] = restoreKeys(x, (depth or 0) + 1)
+  end
+  return r
+end
+
+-- Kurzbeschreibung eines Bauwerks für Fehlermeldungen: Datei und Parameter-Namen
+local function describeCon(c)
+  local keys = {}
+  for k in pairs(c.params or {}) do keys[#keys + 1] = tostring(k) end
+  table.sort(keys)
+  if #keys > 12 then keys = { table.concat(keys, ",", 1, 12) .. ",…" } end
+  return tostring(c.fileName) .. "(" .. table.concat(keys, ",") .. ")"
+end
+
 local function buildProposal(op, mode)
     local proposal = api.type.SimpleProposal.new()
     local sp = proposal.streetProposal
@@ -588,8 +620,7 @@ local function buildProposal(op, mode)
     local function conEntity(c)
       local ce = api.type.SimpleProposal.ConstructionEntity.new()
       ce.fileName = c.fileName
-      local params = {}
-      for k, v in pairs(c.params or {}) do params[k] = v end
+      local params = restoreKeys(c.params or {})
       -- Parameter "seed" verlangen manche Konstruktionen; aus der Position ableiten
       if params.seed == nil then params.seed = math.floor(math.abs(c.pos.x * 31 + c.pos.y * 17)) % 100000 end
       ce.params = params
@@ -628,31 +659,44 @@ local function buildProposal(op, mode)
     for _, e in ipairs(op.edgesAdd or {}) do
       templates[#templates + 1] = tostring(e.data and e.data.template) .. (e.data and e.data.style and ("/" .. e.data.style) or "")
     end
-    return proposal, string.format("%d Knoten, %d Kanten neu, %d weg, %d Objekte, %d Bauwerke; Vorlagen: %s",
-      #nodesToAdd, #edgesToAdd, #edgesToRemove, #objToAdd, #consAdd, table.concat(templates, ", "))
+    local cons = {}
+    for _, c in ipairs(op.consAdd or {}) do cons[#cons + 1] = describeCon(c) end
+    for _, u in ipairs(op.consUpdate or {}) do cons[#cons + 1] = "Ausbau " .. describeCon(u) end
+    return proposal, string.format("%d Knoten, %d Kanten neu, %d weg, %d Objekte, %d Bauwerke%s; Vorlagen: %s",
+      #nodesToAdd, #edgesToAdd, #edgesToRemove, #objToAdd, #consAdd,
+      #cons > 0 and (" [" .. table.concat(cons, "; ") .. "]") or "", table.concat(templates, ", "))
 end
 
 function A.applyBuild(op, cb)
   local ok, err = pcall(function()
-    local order = {}
-    if idMode then order[1] = idMode end
-    for _, m in ipairs(ID_MODES) do if m ~= idMode then order[#order + 1] = m end end
+    local function ordered(list, remembered)
+      local r = {}
+      if remembered then r[1] = remembered end
+      for _, m in ipairs(list) do if m ~= remembered then r[#r + 1] = m end end
+      return r
+    end
     local errors = {}
-    for _, mode in ipairs(order) do
-      local proposal, info = buildProposal(op, mode)
-      if proposal == nil then return cb(true) end
-      -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated)
-      local okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, newContext(), true, false)
-      if okCmd then
-        if idMode ~= mode then note("buildIdMode:" .. mode, true) end
-        idMode = mode
-        api.cmd.sendCommand(cmd, function(_, success)
-          if success then cb(true) else cb(false, "Bauvorschlag abgelehnt") end
-        end)
-        return
+    for _, cm in ipairs(ordered(CTX_MODES, ctxMode)) do
+      for _, mode in ipairs(ordered(ID_MODES, idMode)) do
+        local proposal, info = buildProposal(op, mode)
+        if proposal == nil then return cb(true) end
+        -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated)
+        local ctx = nil
+        if cm == "context" then ctx = newContext() end
+        local okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, ctx, true, false)
+        if okCmd then
+          if idMode ~= mode then note("buildIdMode:" .. mode, true) end
+          if ctxMode ~= cm then note("buildContext:" .. cm, true) end
+          idMode, ctxMode = mode, cm
+          api.cmd.sendCommand(cmd, function(_, success)
+            if success then cb(true) else cb(false, "Bauvorschlag abgelehnt") end
+          end)
+          return
+        end
+        -- nur die erste Zeile des Fehlers (ohne Stacktrace)
+        errors[#errors + 1] = cm .. "/" .. mode .. ": " .. tostring(cmd):match("^[^\n]*")
+        if #errors == 1 then errors[1] = "(" .. info .. ") " .. errors[1] end
       end
-      errors[#errors + 1] = mode .. ": " .. tostring(cmd)
-      if #errors == 1 then errors[1] = "(" .. info .. ") " .. errors[1] end
     end
     error("Bauvorschlag nicht annehmbar " .. table.concat(errors, " | "), 0)
   end)
@@ -971,11 +1015,16 @@ end
 -- Persistenz / Spielstand ------------------------------------------------------------
 
 -- An den Engine-Teil des eigenen Game-Scripts schicken, der es mit
--- state:set() im Spielstand ablegt.
-function A.persist(tbl)
-  try("persist", function()
-    api.cmd.sendCommand(api.cmd.makeScriptingSendEventCmd("lanmp", "lanmp", "lanmpPersist", tbl))
+-- state:set() im Spielstand ablegt. Laut Referenz wird ein Befehl im nächsten
+-- Simulationsschritt ausgeführt, der Rückruf ein Bild danach: cb(ok) kommt also
+-- erst, wenn der Zustand wirklich übernommen ist (bei stehendem Spiel nie).
+function A.persist(tbl, cb)
+  local ok = try("persist", function()
+    api.cmd.sendCommand(api.cmd.makeScriptingSendEventCmd("lanmp", "lanmp", "lanmpPersist", tbl),
+      function(_, success) if cb then cb(success and true or false) end end)
+    return true
   end)
+  if not ok and cb then cb(false) end
 end
 
 -- app.saveGame(name, callBack, isMapEditor)

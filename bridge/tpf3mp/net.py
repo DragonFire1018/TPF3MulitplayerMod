@@ -370,6 +370,8 @@ class HostRuntime:
             mtime = max(s[2] for s in sig)
             for pid in self.core.on_save_ready(mtime):
                 asyncio.ensure_future(self.send_save(pid, files))
+            # Schritt-Lockstep: der Gastgeber lädt gleichzeitig mit den Mitspielern
+            self.dispatch(self.core.step_host_load())
 
     async def send_save(self, pid, files):
         writer = self.writers.get(pid)

@@ -23,7 +23,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.8"
+Session.VERSION = "0.5.9"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -35,6 +35,7 @@ local DETTEST_SETTLE = 0.5        -- s nach den Simulationsschritten, bis gemess
 local DETTEST_STEP_TIMEOUT = 300  -- s für einen Debug-Befehl "Simulationsschritte"
 local DETTEST_WAIT_TIMEOUT = 1800 -- s ohne Startsignal: Test vergessen, normal weiterspielen
 local STEP_TIMEOUT = 60           -- s für die Schritte einer Runde
+local SAVE_PERSIST_TIMEOUT = 5    -- s: so lange auf die Bestätigung des gesicherten Mod-Zustands warten
 local STEP_SPEED_REPEAT = 1.0     -- s: Tempo-Wunsch höchstens so oft wiederholen
 local STEP_EXCHANGE = 0.05        -- s: Austausch im Schritt-Lockstep (sonst 0,25 / 0,1)
 
@@ -53,6 +54,7 @@ function Session.new(opts)
   -- Was steckt in diesem Spielstand? (eigene Aktionen bis lseq, fremde bis gseq)
   self.store.sync = self.store.sync or {}
   self.savedSync = { inst = self.store.sync.inst, lseq = self.store.sync.lseq, gseq = self.store.sync.gseq }
+  self.loadedToken = self.store.sessionToken   -- Abgleich, aus dessen Spielstand dieser Zustand stammt
   self.instance = string.format("%x%04x", math.floor(self.api.wallClock() or 0), math.random(0, 65535))
   self.logLines = {}
   local log = function(m) self:log(m) end
@@ -234,7 +236,10 @@ function Session:handle(msg, now)
     self.step = nil
     self.notice = "Karten-Abgleich (" .. tostring(msg.reason) .. ") – bitte nicht bauen, gleich geht es weiter."
   elseif t == "step_load" then
-    if self:isHost() then
+    if self:isHost() and msg.token ~= nil and msg.token == self.loadedToken then
+      -- läuft schon auf genau diesem Spielstand (Auftrag kam doppelt)
+      self:sendHello()
+    elseif self:isHost() then
       self.notice = "Schritt-Lockstep: lade dieselbe Karte wie die Mitspieler ('" .. tostring(msg.name) .. "') …"
       self:log(self.notice)
       if not self.api.loadGame(msg.name) then
@@ -281,9 +286,31 @@ function Session:doPendingSave(now)
   local before = self.lseq
   self:captureLocal(now, true)
   if ps.stage == "capture" or self.lseq ~= before then
-    self:persist(true)
-    ps.stage, ps.at = "save", now + 0.5
+    -- Befehle (auch der zum Sichern des Mod-Zustands und eben angewendete
+    -- Bauaktionen) führt das Spiel erst im nächsten Simulationsschritt aus. Steht
+    -- das Spiel (Schritt-Lockstep, Pause), käme sonst ein veralteter Mod-Zustand
+    -- in den Spielstand und der Server hielte schon enthaltene Aktionen für
+    -- fehlend (doppelt nachgeholt -> "Bauvorschlag abgelehnt"). Darum auf die
+    -- Rückmeldung warten und bei stehendem Spiel einen Schritt rechnen lassen –
+    -- alle laden danach ohnehin diesen Spielstand.
+    ps.persisted = false
+    self:persist(true, function()
+      if self.pendingSave == ps then ps.persisted = true end
+    end)
+    ps.stage, ps.at, ps.deadline, ps.stepAsked = "save", now + 0.5, now + SAVE_PERSIST_TIMEOUT, false
     return
+  end
+  if not ps.persisted then
+    if not ps.stepAsked and (self.api.getGameSpeed() or 0) == 0 then
+      ps.stepAsked = true
+      self.api.performSimulationSteps(1, function(ok, err)
+        if not ok and self.pendingSave == ps then
+          self:log("Hinweis: Schritt vor dem Speichern nicht möglich (" .. tostring(err) .. ")")
+        end
+      end)
+    end
+    if now < ps.deadline then return end
+    self:log("Hinweis: Sichern des Mod-Zustands wurde nicht bestätigt – speichere trotzdem.")
   end
   self.pendingSave = nil
   self.api.saveGame(ps.name, function(ok)
@@ -627,12 +654,17 @@ function Session:tick(now, wallClock)
 
 end
 
-function Session:persist(force)
+function Session:persist(force, cb)
   local ok, s = pcall(json.encode, self.store)
-  if not ok then return end
+  if not ok then
+    if cb then cb(false) end
+    return
+  end
   if force or s ~= self.lastPersisted then
     self.lastPersisted = s
-    self.api.persist(self.store)
+    self.api.persist(self.store, cb)
+  elseif cb then
+    cb(true)
   end
 end
 
@@ -842,6 +874,17 @@ function Session:onStepModeChange(on, now)
 end
 
 function Session:onStepStart(msg, now)
+  if not (self.step and self.step.epoch == msg.e) then
+    -- Alle Rechner stehen jetzt auf demselben Spielstand: Infrastruktur und
+    -- Fuhrpark neu einlesen. Der Stand vom Sitzungsstart kann leer oder veraltet
+    -- sein (im Spiel: Mitspieler meldete "Gleise/Straßen: 0 statt 15"); ein
+    -- Vergleich mit so einem Stand würde die ganze Umgebung als "neu gebaut"
+    -- melden. Was seit dem Laden gebaut wurde, gilt damit als Teil der Karte
+    -- (während des Abgleichs werden Aktionen ohnehin abgewiesen).
+    self.dirtyAreas = {}
+    self.infra:fullScan()
+    self.fleet:baseline()
+  end
   self.step = { epoch = msg.e, done = 0, issued = 0, turns = {}, total = 0, stepping = false,
     measure = true, gt = nil, oob = 0, checkEvery = math.max(1, tonumber(msg.checkEvery) or 25),
     stepsPerTurn = tonumber(msg.steps) }
