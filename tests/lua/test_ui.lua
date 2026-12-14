@@ -70,7 +70,11 @@ local function texts(root)
   return table.concat(r, "\n")
 end
 
-local ui = dofile("mod/lan_multiplayer_1/content/lanmp/lanmp_ui.script.lua")
+-- wie das Spiel "lanmp_ui.script@LanmpGameBarPlugin" auflöst: Datei ausführen, data() aufrufen
+data = nil
+dofile("mod/lan_multiplayer_1/content/lanmp/lanmp_ui.script.lua")
+assert(type(data) == "function", "lanmp_ui.script.lua: function data() not defined")
+local ui = data()
 local passed = 0
 local function ok(cond, msg) assert(cond, msg); passed = passed + 1 end
 

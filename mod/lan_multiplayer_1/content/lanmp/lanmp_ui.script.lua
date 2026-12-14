@@ -195,7 +195,12 @@ local LanmpWindowPlugin = react.RegisterPluginRecipe(mod_entry_point.ModEntryPoi
 		}
 	end)
 
-return {
-	LanmpGameBarPlugin = LanmpGameBarPlugin,
-	LanmpWindowPlugin = LanmpWindowPlugin,
-}
+-- Eine Lua-Datei, auf die mit "datei.script@funktion" verwiesen wird, muss
+-- data() definieren und die Tabelle daraus zurückgeben (Teal-Dateien geben
+-- sie direkt zurück).
+function data()
+	return {
+		LanmpGameBarPlugin = LanmpGameBarPlugin,
+		LanmpWindowPlugin = LanmpWindowPlugin,
+	}
+end

@@ -61,8 +61,11 @@ class ModRulesTest(unittest.TestCase):
             res = subprocess.run([LUAC, "-p", "-l", path], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, rel + res.stderr)
             globals_set = set(re.findall(r"SETGLOBAL\s+\S+\s+\S+\s*;\s*(\S+)", res.stdout))
-            allowed = {"data"} if rel.endswith((".gs.lua", ".res.lua")) else set()
+            allowed = {"data"} if rel.endswith((".gs.lua", ".res.lua", ".script.lua")) else set()
             self.assertEqual(globals_set - allowed, set(), rel)
+            if rel.endswith(".script.lua"):
+                # Verweise "datei.script@funktion" rufen data() der Lua-Datei auf
+                self.assertIn("data", globals_set, rel + ": data() fehlt")
 
 
 if __name__ == "__main__":

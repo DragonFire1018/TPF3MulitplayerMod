@@ -111,4 +111,8 @@ function script.guiHandleEvent(userParams, stateRO, guiState, src, id, name, par
 	end
 end
 
-return script
+-- Verweis aus der .gs.lua: "lan_multiplayer.script@guiUpdate" usw. Eine
+-- Lua-Datei muss dafür data() definieren und die Tabelle daraus zurückgeben.
+function data()
+	return script
+end

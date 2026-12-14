@@ -65,7 +65,16 @@ app = strict("app", {
 local logs = {}
 debugPrint = function(m) logs[#logs + 1] = tostring(m) end
 
-local script = dofile("mod/lan_multiplayer_1/content/lanmp/lan_multiplayer.script.lua")
+-- wie das Spiel "datei.script@funktion" auflöst: Datei ausführen, data() aufrufen
+local function loadScript(path)
+  data = nil
+  dofile(path)
+  assert(type(data) == "function", path .. ": function data() not defined")
+  local t = data()
+  data = nil
+  return t
+end
+local script = loadScript("mod/lan_multiplayer_1/content/lanmp/lan_multiplayer.script.lua")
 local gs = dofile("mod/lan_multiplayer_1/content/lanmp/lan_multiplayer.gs.lua")
 
 local failed = 0
@@ -193,7 +202,7 @@ GameApi.performSimulationSteps(5, function(ok, err) stepped, errText = ok, err e
 check(stepped == false and errText ~= nil, "fehlender Debug-Befehl wird als Fehler gemeldet")
 
 -- Spielstand mit Test-Auftrag: das Game-Script hält sofort beim ersten Bild an
-local script2 = dofile("mod/lan_multiplayer_1/content/lanmp/lan_multiplayer.script.lua")
+local script2 = loadScript("mod/lan_multiplayer_1/content/lanmp/lan_multiplayer.script.lua")
 local before = #cmds
 script2.guiUpdate({}, { get = function() return { lanmp = { dettest = { id = "x" } } } end }, {})
 local paused = false
