@@ -182,7 +182,10 @@ while world.clockValue < duration do
         localEvent("trackBuilder", world:placeObject(e, 0.7, "railroad/signal_path_new.mdl", false, "SIGNAL", true))
         localEvent("trackBuilder", world:placeObject(e, 0.5, "railroad/waypoint.mdl", true, "WAYPOINT"))
       end)
-      once("speed", t > activeAt + 6.0, function()
+      -- erst, wenn der Mitspieler synchron spielt (nicht während er eine Karte lädt –
+      -- ein Tempo-Wunsch beim Laden geht mit dem alten Spiel verloren)
+      once("speed", t > activeAt + 6.0 and session:isActive() and not session:busy()
+          and tsState:find("^synchron") ~= nil, function()
         world.speed = 2        -- Spieler klickt auf "schneller" -> Wunsch an den Gastgeber
       end)
       -- Künstlicher Desync: ein Gleis verschwindet nur hier, ohne Meldung
