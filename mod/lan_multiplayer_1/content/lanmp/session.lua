@@ -14,20 +14,20 @@ local util = require "/lanmp/util.lua"
 local Exchange = require "/lanmp/exchange.lua"
 local Infra = require "/lanmp/infra.lua"
 local Fleet = require "/lanmp/fleet.lua"
-local Ledger = require "/lanmp/ledger.lua"
 local TimeSync = require "/lanmp/timesync.lua"
 local Presence = require "/lanmp/presence.lua"
 
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.3.0"
+Session.VERSION = "0.4.0"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
 local APPLY_TIMEOUT = 8           -- s für eine Fremd-Operation
 local HOLD_MAX = 3                -- s: so lange wird höchstens auf die Ausführungszeit gewartet
 local MARKER_TTL = 8              -- s: Baubereich eines Mitspielers bleibt markiert
+local TERRAIN_SYNC_DELAY = 10     -- s nach der letzten Geländeformung bis zum Karten-Abgleich
 
 -- opts: api (Adapter), backend (Userdata-Zugriff für den Austausch, siehe
 --       exchange.lua), store (persistente Tabelle aus dem Spielstand), config
@@ -36,10 +36,11 @@ function Session.new(opts)
   self.api = opts.api
   self.config = opts.config or {}
   self.syncPeriod = self.config.syncPeriod or 20
+  self.terrainSyncDelay = self.config.terrainSyncDelay or TERRAIN_SYNC_DELAY
   self.store = opts.store or {}
   self.store.version = 2
   self.store.fleet = self.store.fleet or {}
-  self.store.ledger = self.store.ledger or {}
+  self.store.ledger = nil          -- (bis 0.3: getrennte Firmenkassen)
   -- Was steckt in diesem Spielstand? (eigene Aktionen bis lseq, fremde bis gseq)
   self.store.sync = self.store.sync or {}
   self.savedSync = { inst = self.store.sync.inst, lseq = self.store.sync.lseq, gseq = self.store.sync.gseq }
@@ -49,7 +50,6 @@ function Session.new(opts)
   self.ex = Exchange.new(opts.backend, self.instance)
   self.infra = Infra.new(self.api, log)
   self.fleet = Fleet.new(self.api, log, self.store.fleet)
-  self.ledger = Ledger.new(self.store.ledger, self.config.startCapital)
   self.timesync = TimeSync.new(self.config.timesync)
   self.pacer = TimeSync.Pacer.new(self.config.lockstep)
   self.presence = Presence.new()
@@ -60,13 +60,11 @@ function Session.new(opts)
   self.current = nil              -- gerade angewendete Fremd-Operation
   self.dirtyAreas = {}            -- { area, at, cost } nach lokalen Bauaktionen
   self.timers = {}
-  self.lastFrameMoney = nil
-  self.remoteLedger = nil
+  self.terrainSyncAt = nil         -- Zeitpunkt des Karten-Abgleichs nach Geländeformung
   self.chat = {}
   self.stats = { sent = 0, applied = 0, failed = 0, rejected = 0, resyncs = 0 }
   self.followPid = nil
   self.notice = nil
-  self.recentDrops = {}           -- ungeklärte Geldabgänge (für Fahrzeugkäufe)
   self.markers = {}               -- aktive Markierungs-IDs
   self.buildMarks = {}            -- pid -> { area, until }
   self.lastSyncSlot = nil
@@ -137,10 +135,6 @@ function Session:start(now)
   self.fleet:setPlayer(st.playerId)
   self.infra:fullScan()
   self.fleet:baseline()
-  self.lastFrameMoney = self.api.getMoney()
-  if self:isHost() then
-    for _, p in ipairs(st.players or {}) do self.ledger:ensure(p.id, p.company or p.name) end
-  end
   self.lastSyncSlot = math.floor(self.api.getGameTime() / self.syncPeriod)
   self.started = true
   self:log(string.format("Sitzung aktiv als %s (%s)", st.playerId, st.role))
@@ -173,8 +167,6 @@ function Session:handle(msg, now)
       self:log(string.format("%s setzt das Tempo auf %s", tostring(msg.fromName or msg.from),
         msg.speed == 0 and "Pause" or (tostring(msg.speed) .. "x")))
     end
-  elseif t == "ledger" then
-    self.remoteLedger = msg.accounts
   elseif t == "reject" then
     self.stats.rejected = self.stats.rejected + 1
     self:log("Gastgeber hat Aktion #" .. tostring(msg.lseq) .. " abgelehnt: " .. tostring(msg.reason))
@@ -260,7 +252,7 @@ function Session:processApplyQueue(now)
   -- Anwenden wird der Bereich still eingelesen und würde sie sonst schlucken.
   if msg.kind == "build" and #self.dirtyAreas > 0 then return end
   table.remove(self.applyQueue, 1)
-  local cur = { msg = msg, startedAt = now, moneyBefore = self.api.getMoney() }
+  local cur = { msg = msg, startedAt = now }
   self.current = cur
   local done = function(ok, err)
     if self.current == cur then self:finishApply(ok, err) end
@@ -291,12 +283,6 @@ function Session:finishApply(ok, err)
     self:log(string.format("Aktion von %s (%s) fehlgeschlagen: %s", tostring(msg.from),
       tostring(msg.kind), tostring(err)))
   end
-  if self:isHost() then
-    local cost = cur.moneyBefore - self.api.getMoney()
-    if cost > 0 and msg.from then self.ledger:charge(msg.from, cost) end
-    -- Damit die Geld-Differenz nicht dem nächsten lokalen Bau angerechnet wird
-    self.lastFrameMoney = self.api.getMoney()
-  end
   if msg.gseq then
     self.appliedGseq = msg.gseq
     self.store.sync.gseq = msg.gseq
@@ -324,29 +310,36 @@ function Session:onGuiEvent(id, name, param, now)
       if c then area = { x = c.x, y = c.y, r = 600 } end
     end
     if area then
-      local cost = 0
-      local money = self.api.getMoney()
-      if self.lastFrameMoney then cost = self.lastFrameMoney - money end
-      self.lastFrameMoney = money   -- dieser Abgang ist damit erklärt
-      -- Genauer: die Kosten aus dem Bauvorschlag (ProposalData.costs)
-      local exact = self.api.eventCost and self.api.eventCost(param)
-      if exact then cost = exact end
-      self.dirtyAreas[#self.dirtyAreas + 1] = { area = area, at = now, cost = cost }
+      self.dirtyAreas[#self.dirtyAreas + 1] = { area = area, at = now }
     end
-    -- Gelände kann nur über den Kartenabgleich übertragen werden (die
-    -- TF3-Referenz dokumentiert keinen Befehl, der Geländehöhen setzt).
+    -- Gelände lässt sich nur über den Karten-Abgleich übertragen (die
+    -- TF3-Referenz hat keinen Befehl, der einzelne Geländehöhen setzt).
     if self.api.isTerrainChange and self.api.isTerrainChange(param) then
-      self.stats.terrain = (self.stats.terrain or 0) + 1
-      self.notice = self:isHost()
-        and "Gelände geändert – Mitspieler erhalten es mit \"Karte neu abgleichen\"."
-        or "Geländeänderungen von Mitspielern werden nicht übertragen (nur der Gastgeber, per Kartenabgleich)."
-      self:log(self.notice)
+      self:onTerrainChange(now)
     end
   end
 end
 
-function Session:chargeLocal(cost)
-  if self:isHost() and cost and cost > 0 then self.ledger:charge(self:playerId(), cost) end
+-- Geländeformung: Der Gastgeber verteilt danach automatisch seine Karte an
+-- alle. Formt ein Mitspieler Gelände, holt er sich die Karte des Gastgebers
+-- neu (seine Änderung wird zurückgesetzt) – so sehen alle dieselbe Landschaft.
+-- Mehrere Pinselstriche hintereinander werden zu einem Abgleich gebündelt.
+function Session:onTerrainChange(now)
+  self.stats.terrain = (self.stats.terrain or 0) + 1
+  self.terrainSyncAt = now + self.terrainSyncDelay
+  if self:isHost() then
+    self.notice = "Gelände geändert – die Karte wird gleich an alle Mitspieler verteilt."
+  else
+    self.notice = "Gelände formen kann nur der Gastgeber übertragen – deine Änderung wird mit dem nächsten Karten-Abgleich zurückgesetzt."
+  end
+  self:log(self.notice)
+end
+
+function Session:checkTerrainSync(now)
+  if not self.terrainSyncAt or now < self.terrainSyncAt then return end
+  if self:busy() or #self.dirtyAreas > 0 or self.pendingSave then return end
+  self.terrainSyncAt = nil
+  self:requestResync("Gelände")
 end
 
 function Session:captureLocal(now, force)
@@ -359,9 +352,6 @@ function Session:captureLocal(now, force)
     if now - d.at >= BUILD_EVENT_DELAY and (force or not self.current) then
       local op = self.infra:scanArea(d.area, false)
       if op then self:sendOp("build", op) end
-      -- Baukosten gehören dem Spieler, der gebaut hat – auch wenn nichts
-      -- Übertragbares entstand (z.B. Gelände)
-      self:chargeLocal(d.cost)
     else
       keep[#keep + 1] = d
     end
@@ -370,12 +360,7 @@ function Session:captureLocal(now, force)
 
   -- 2) Fahrzeuge/Linien (1x pro Sekunde, nicht während Fremd-Operationen)
   if (force or not self:busy()) and (force or self:every("fleet", 1.0, now)) then
-    for _, op in ipairs(self.fleet:scan()) do
-      self:sendOp("fleet", op)
-      if op.op == "vehicle.add" or op.op == "vehicle.config" then
-        self:chargeLocal(self:takeRecentDrops(now))
-      end
-    end
+    for _, op in ipairs(self.fleet:scan()) do self:sendOp("fleet", op) end
   end
 
   -- 3) Sicherheitsnetz: Bereich um die Kamera regelmäßig prüfen
@@ -387,26 +372,6 @@ function Session:captureLocal(now, force)
       if op then self:sendOp("build", op) end
     end
   end
-end
-
--- Geldabgänge der letzten Sekunden, die keiner Bauaktion/Fremd-Operation
--- zugeordnet sind (z.B. ein Fahrzeugkauf), einsammeln.
-function Session:takeRecentDrops(now)
-  local sum = 0
-  for _, d in ipairs(self.recentDrops) do
-    if now - d.at <= 2.0 then sum = sum + d.amount end
-  end
-  self.recentDrops = {}
-  return sum
-end
-
-function Session:trackMoney(now)
-  local money = self.api.getMoney()
-  if self.lastFrameMoney and not self.current then
-    local drop = self.lastFrameMoney - money
-    if drop > 0 then self.recentDrops[#self.recentDrops + 1] = { amount = drop, at = now } end
-  end
-  while self.recentDrops[1] and now - self.recentDrops[1].at > 5 do table.remove(self.recentDrops, 1) end
 end
 
 -- Lockstep ------------------------------------------------------------------------
@@ -504,7 +469,6 @@ end
 
 function Session:tick(now, wallClock)
   if self:every("probe", 30.0, now) then self:writeProbe() end
-  if self.started and self:isHost() then self:trackMoney(now) end
   local newEpoch = self.ex:refreshStatus(now)
   if newEpoch and self.started then self:sendHello() end
   -- Spieler-ID kann sich ändern (z.B. Bridge neu gestartet): neu beginnen
@@ -540,12 +504,7 @@ function Session:tick(now, wallClock)
       if p and p.cam then self.api.setCamera(p.cam) end
     end
 
-    if self:isHost() and self:every("ledger", 2.0, now) then
-      local st = self.ex.status
-      for _, p in ipairs(st.players or {}) do self.ledger:ensure(p.id, p.company or p.name) end
-      self.ledger:settle(self.api.getMoney(), self:operatingShares())
-      self.ex:send({ t = "ledger", accounts = self.ledger:snapshot() })
-    end
+    self:checkTerrainSync(now)
 
     if self:every("persist", 10.0, now) or (self.persistDirty and self:every("persistDirty", 0.5, now)) then
       self.persistDirty = false
@@ -554,25 +513,8 @@ function Session:tick(now, wallClock)
     self:doPendingSave(now)
   end
 
-  self.lastFrameMoney = self.api.getMoney()
   self.ex:flush(now)
 
-end
-
--- Gewichte für die Aufteilung des laufenden Ergebnisses
-function Session:operatingShares()
-  if self.api.lineProfits then
-    local profits = self.api.lineProfits()
-    if profits and next(profits) then
-      local shares = {}
-      for lineId, profit in pairs(profits) do
-        local owner = self.fleet:lineOwner(lineId)
-        if owner then shares[owner] = (shares[owner] or 0) + math.max(profit, 0) end
-      end
-      if next(shares) then return shares end
-    end
-  end
-  return self.fleet:countByOwner()
 end
 
 function Session:persist(force)
@@ -586,9 +528,15 @@ end
 
 -- Aktionen aus der Oberfläche ---------------------------------------------------
 
-function Session:requestResync()
-  self.ex:send({ t = "resync_request" })
-  self.notice = "Resync angefordert – der Gastgeber speichert, danach Karte laden."
+-- Karte neu abgleichen. Vom Gastgeber: alle Mitspieler bekommen seine Karte;
+-- von einem Mitspieler: nur er selbst.
+function Session:requestResync(reason)
+  self.ex:send({ t = "resync_request", reason = reason })
+  if self:isHost() then
+    self.notice = "Karte wird an alle Mitspieler verteilt" .. (reason and (" (" .. reason .. ")") or "") .. "."
+  else
+    self.notice = "Karten-Abgleich angefordert – der Gastgeber speichert, danach wird die Karte geladen."
+  end
 end
 
 -- Lobby: Gastgeber startet das Spiel, Spieler melden sich bereit
@@ -627,21 +575,18 @@ end
 function Session:viewModel(now)
   local st = self.ex.status or {}
   local me = self:playerId()
-  local accounts = self:isHost() and self.ledger:snapshot() or (self.remoteLedger or {})
-  local counts = self.fleet:countByOwner()
   local myCam = self.api.getCamera()
   local players = {}
   for _, p in ipairs(st.players or {}) do
     local pres = self.presence.remote[p.id]
     local focus = Presence.focus(pres)
     players[#players + 1] = {
-      id = p.id, name = p.name, company = p.company, color = p.color, state = p.state,
+      id = p.id, name = p.name, color = p.color, state = p.state,
       connected = p.connected, isMe = p.id == me,
       tool = pres and Presence.describeTool(pres.tool) or (p.id == me and "du" or "–"),
       focus = focus,
       distance = (focus and myCam) and util.dist2d(focus, myCam) or nil,
-      account = accounts[p.id],
-      vehicles = counts[p.id] or 0, ready = p.ready, drift = p.drift,
+      ready = p.ready, drift = p.drift,
       following = self.followPid == p.id,
     }
   end
@@ -656,10 +601,11 @@ function Session:viewModel(now)
     exchangeErrors = self.ex.errors, exchangeError = self.ex.lastError,
     userDataFolder = self.userDataFolder,
     role = st.role, me = me, active = self:isActive(), started = self.started,
+    company = st.company, money = self.api.getMoney(), vehicles = self.fleet:count(),
     connected = st.connected, host = st.hostAddress, players = players,
     sync = sync, speed = self:isHost() and self.pacer.userSpeed or self.timesync.hostSpeed,
     queue = #self.applyQueue, stats = self.stats, notice = self.notice,
-    warnings = self.fleet.warnings, chat = self.chat, log = self.logLines,
+    chat = self.chat, log = self.logLines,
     syncInfo = self.syncInfo, lobbyStarted = st.lobbyStarted ~= false,
   }
 end

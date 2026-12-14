@@ -1,16 +1,21 @@
 """Spiellogik des Gastgebers – ohne Netzwerk, damit sie testbar ist.
 
 Der Gastgeber ist die Autorität (wie der Server bei OpenTTD):
-  * Lobby wie bei Age of Empires: Spieler treten bei, wählen Farbe und
-    Firmennamen, melden sich bereit; der Gastgeber startet das Spiel.
-    Nach dem Start kann man jederzeit dazukommen (Drop-in wie OpenTTD).
+  * Lobby wie bei Age of Empires: Spieler treten bei, wählen Farbe (für ihre
+    Markierung auf der Karte), melden sich bereit; der Gastgeber benennt das
+    gemeinsame Unternehmen und startet das Spiel. Nach dem Start kann man
+    jederzeit dazukommen (Drop-in wie OpenTTD).
+  * Alle Spieler steuern EIN gemeinsames Unternehmen: jeder darf alles bauen,
+    kaufen, ändern und verkaufen.
   * Spieler-IDs (p1 = Gastgeber, p2, p3 …) sind pro Name dauerhaft, weil sie
-    als Besitzer-Präfix im Spielstand stehen.
+    als Präfix der Netzwerk-IDs im Spielstand stehen.
   * Alle Weltänderungen bekommen eine feste Reihenfolge (gseq) und gehen an
     alle synchronen Spieler.
-  * Eigentumsregeln: niemand ändert fremde Fahrzeuge/Linien.
   * Beitreten/Neusynchronisieren: Spiel pausieren, speichern, Karte
     übertragen, Rückstand nachliefern, weiterspielen.
+  * Welt-Abgleich: Gelände und alles, was jedes Spiel selbst simuliert
+    (Einwohner, Städte, Industrie, Fracht), kommt regelmäßig per Karte vom
+    Gastgeber zu allen.
   * Desync-Erkennung: alle Rechner melden regelmäßig Prüfsummen; weichen sie
     zweimal hintereinander ab, wird der Spieler automatisch neu synchronisiert.
 
@@ -28,10 +33,8 @@ from collections import deque
 HOST_PID = "p1"
 SAVE_NAME = "lanmp_sync"
 
-# Fuhrpark-Operationen, die nur der Besitzer ausführen darf
-OWNER_ONLY = {"vehicle.add", "vehicle.setLine", "vehicle.rename", "vehicle.config", "line.add", "line.update"}
 # Nachrichten, die nur die Mod des Gastgebers senden darf
-HOST_ONLY = {"time", "ledger"}
+HOST_ONLY = {"time"}
 KNOWN_OPS = {"build", "fleet"}
 
 COLORS = [
@@ -43,12 +46,6 @@ COLORS = [
 POS_TOLERANCE = 0.5          # m je Objekt (Fließkomma beim Übertragen)
 VEHICLE_DRIFT_LIMIT = 400.0  # m durchschnittliche Abweichung der Fahrzeugpositionen
 MISMATCH_LIMIT = 2           # so oft hintereinander, bevor neu synchronisiert wird
-
-
-def owner_of(nid):
-    if isinstance(nid, str) and ":" in nid:
-        return nid.split(":", 1)[0]
-    return None
 
 
 def compare_fingerprints(a, b):
@@ -87,7 +84,6 @@ class Player:
         self.pid = pid
         self.name = name
         self.color = color
-        self.company = f"{name} Transport"
         self.ready = False
         self.connected = False
         self.active = False          # hat den aktuellen Sitzungs-Spielstand geladen
@@ -116,22 +112,26 @@ class Player:
 
     def to_dict(self):
         return {"id": self.pid, "name": self.name, "connected": self.connected, "active": self.active,
-                "color": self.color, "company": self.company, "ready": self.ready,
+                "color": self.color, "ready": self.ready,
                 "state": self.state(), "drift": self.drift}
 
 
 class HostCore:
-    def __init__(self, host_name="Gastgeber", players_file=None, clock=time.time, on_log=None, lobby=False):
+    def __init__(self, host_name="Gastgeber", players_file=None, clock=time.time, on_log=None, lobby=False,
+                 world_sync_minutes=0):
         self.clock = clock
         self.on_log = on_log
         self.players_file = players_file
         self.names = {}              # name -> pid (dauerhaft)
-        self.settings = {}           # pid -> {color, company}
+        self.settings = {}           # pid -> {color}
+        self.company = f"{host_name} & Co."
         self._load_names()
+        # Regelmäßiger Welt-Abgleich (0 = aus)
+        self.world_sync_interval = max(0.0, float(world_sync_minutes or 0)) * 60.0
+        self.last_world_sync = self.clock()
         self.players = {}
         saved = self.settings.get(HOST_PID, {})
         host = Player(HOST_PID, host_name, saved.get("color") or COLORS[0])
-        host.company = saved.get("company") or host.company
         host.connected = True
         host.active = True
         host.ready = True
@@ -156,6 +156,8 @@ class HostCore:
                 if isinstance(data, dict) and "names" in data:
                     self.names = dict(data.get("names") or {})
                     self.settings = dict(data.get("settings") or {})
+                    if isinstance(data.get("company"), str) and data["company"].strip():
+                        self.company = data["company"]
                 elif isinstance(data, dict):
                     self.names = dict(data)
             except (OSError, ValueError):
@@ -165,10 +167,11 @@ class HostCore:
         if not self.players_file:
             return
         for p in self.players.values():
-            self.settings[p.pid] = {"color": p.color, "company": p.company}
+            self.settings[p.pid] = {"color": p.color}
         tmp = self.players_file + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"names": self.names, "settings": self.settings}, f, ensure_ascii=False, indent=1)
+            json.dump({"names": self.names, "settings": self.settings, "company": self.company},
+                      f, ensure_ascii=False, indent=1)
         os.replace(tmp, self.players_file)
 
     def _pid_for(self, name):
@@ -204,7 +207,7 @@ class HostCore:
         return res
 
     def _broadcast_players(self):
-        msg = {"t": "players", "players": self.player_list(), "started": self.started}
+        msg = {"t": "players", "players": self.player_list(), "started": self.started, "company": self.company}
         return [(pid, msg) for pid, p in self.players.items() if pid != HOST_PID and p.connected]
 
     def _others(self, sender, active_only=False):
@@ -222,7 +225,7 @@ class HostCore:
                 if p.connected and pid != exclude]
 
     # Lobby ----------------------------------------------------------------------
-    def set_settings(self, pid, color=None, company=None, ready=None):
+    def set_settings(self, pid, color=None, ready=None):
         p = self.players.get(pid)
         if not p:
             return []
@@ -231,11 +234,16 @@ class HostCore:
                 p.color = [max(0.0, min(1.0, float(c))) for c in color]
             except (TypeError, ValueError):
                 pass
-        if isinstance(company, str) and company.strip():
-            p.company = company.strip()[:40]
         if ready is not None:
             p.ready = bool(ready)
         self._save_names()
+        return self._broadcast_players()
+
+    def set_company(self, name):
+        """Name des gemeinsamen Unternehmens (legt der Gastgeber fest)."""
+        if isinstance(name, str) and name.strip():
+            self.company = name.strip()[:40]
+            self._save_names()
         return self._broadcast_players()
 
     def all_ready(self):
@@ -262,8 +270,6 @@ class HostCore:
             return None, [], "Ein Spieler mit diesem Namen ist bereits verbunden."
         saved = self.settings.get(pid, {})
         p = existing or Player(pid, name, saved.get("color") or self._free_color())
-        if not existing and saved.get("company"):
-            p.company = saved["company"]
         p.connected = True
         p.active = False
         p.ready = False
@@ -272,7 +278,8 @@ class HostCore:
         self._save_names()
         self.log(f"{name} ({pid}) ist beigetreten")
         out = [(pid, {"t": "welcome", "playerId": pid, "players": self.player_list(),
-                      "hostName": self.players[HOST_PID].name, "started": self.started})]
+                      "hostName": self.players[HOST_PID].name, "started": self.started,
+                      "company": self.company})]
         out += self._broadcast_players()
         out += self._info_all(f"{name} ist beigetreten.", exclude=pid)
         if self.started:
@@ -356,11 +363,11 @@ class HostCore:
         p.base_gseq = self.gseq
         self.log(f"{p.name} ist synchron")
         out = []
-        # Rückstand: alles, was nicht im Spielstand steckt
+        # Rückstand: alles, was nicht im Spielstand steckt – auch eigene Aktionen
+        # des Spielers, die der Gastgeber erst nach dem Speichern ausgeführt hat
+        # (seine Welt wurde durch den Spielstand ersetzt).
         since = p.save_mtime or p.sync_requested_at or 0
         for gseq, ts, sender, msg, inst, lseq in self.oplog:
-            if sender == p.pid:
-                continue
             if isinstance(saved, dict) and saved.get("inst"):
                 missing = not self._in_save(saved, sender, inst, lseq, gseq)
             else:
@@ -476,7 +483,7 @@ class HostCore:
             return [(pid, out_msg) for pid in self._others(sender)]
 
         if t == "lobby":
-            return self.set_settings(sender, msg.get("color"), msg.get("company"), msg.get("ready"))
+            return self.set_settings(sender, msg.get("color"), msg.get("ready"))
 
         if t == "start_game":
             return self.start_game() if sender == HOST_PID else []
@@ -491,11 +498,13 @@ class HostCore:
             return []
 
         if t == "resync_request":
+            if not self.started:
+                return []
+            reason = str(msg.get("reason") or "")[:80]
             if sender == HOST_PID:
-                out = []
-                for pid in self._others(HOST_PID):
-                    out += self.start_sync(pid)
-                return out
+                return self.sync_all(reason or "auf Wunsch des Gastgebers")
+            if reason:
+                self.log(f"{p.name} fordert die Karte neu an ({reason})")
             return self.start_sync(sender)
 
         if t == "saved":
@@ -535,12 +544,30 @@ class HostCore:
         if not p.active:
             return "Spieler ist (noch) nicht synchron"
         kind = msg.get("kind")
-        data = msg.get("data") or {}
         if kind not in KNOWN_OPS:
             return f"unbekannte Operation {kind}"
-        if kind == "fleet":
-            op = data.get("op")
-            owner = owner_of(data.get("nid"))
-            if op in OWNER_ONLY and owner != p.pid:
-                return f"{op} auf fremdem Objekt {data.get('nid')}"
         return None
+
+    # Welt-Abgleich ------------------------------------------------------------
+    def sync_all(self, reason):
+        """Alle Mitspieler im Spiel bekommen die aktuelle Karte des Gastgebers."""
+        targets = self._others(HOST_PID, active_only=True)
+        self.last_world_sync = self.clock()
+        if not targets:
+            return []
+        self.log(f"Karten-Abgleich für alle ({reason})")
+        out = self._info_all(f"Karten-Abgleich ({reason}) – die Karte des Gastgebers wird verteilt …")
+        for pid in targets:
+            out += self.start_sync(pid)
+        return out
+
+    def tick(self):
+        """Regelmäßig von der Netzwerkschicht aufgerufen."""
+        if not self.started or not self.world_sync_interval:
+            return []
+        if self.clock() - self.last_world_sync < self.world_sync_interval:
+            return []
+        if self.paused_for_sync or any(p.sync_token and not p.active and p.connected
+                                       for p in self.players.values()):
+            return []   # gerade läuft schon ein Abgleich
+        return self.sync_all("regelmäßiger Welt-Abgleich")

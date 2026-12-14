@@ -1,12 +1,12 @@
 """End-to-End: zwei echte Bridges (Gastgeber + Mitspieler, TCP über localhost)
 und zwei simulierte Spieler (echte Mod-Logik in Lua mit simulierter Welt).
 
-Geprüft wird der komplette Ablauf: Lobby im Browser (Firma, Farbe, Bereit,
-Start), Beitreten (Pause, Speichern, Übertragung, Laden), gemeinsames Bauen
-(Gleise, Bahnhof, Asset, Oberleitung, Signale, Wegpunkt), Gelände per
-Kartenabgleich, eigene
-Fahrzeuge/Linien je Firma, Eigentumsschutz, Firmenkassen, Anwesenheit,
-Lockstep-Takt, Tempo-Wunsch und Desync-Erkennung mit Neusynchronisation.
+Geprüft wird der komplette Ablauf: Lobby im Browser (Unternehmensname, Farbe,
+Bereit, Start), Beitreten (Pause, Speichern, Übertragung, Laden), gemeinsames
+Bauen (Gleise, Bahnhof, Asset, Oberleitung, Signale, Wegpunkt), ein
+gemeinsames Unternehmen (jeder ändert alle Fahrzeuge/Linien), Gelände mit
+automatischem Karten-Abgleich, Anwesenheit, Lockstep-Takt, Tempo-Wunsch und
+Desync-Erkennung mit Neusynchronisation.
 """
 
 import asyncio
@@ -73,8 +73,10 @@ class EndToEndTest(unittest.TestCase):
                 await asyncio.sleep(0.1)
                 if client.pid:
                     break
+            # Mitspieler kann den Unternehmensnamen nicht ändern, der Gastgeber schon
             await asyncio.to_thread(http, client.web.port, "settings",
                                     {"company": "Ben Bus GmbH", "color": [0.2, 0.7, 0.3], "ready": True})
+            await asyncio.to_thread(http, host.web.port, "settings", {"company": "Anna & Ben Logistik"})
             await asyncio.to_thread(http, client.web.port, "chat", {"text": "Bereit!"})
             await asyncio.sleep(0.5)
             lobby["before"] = await asyncio.to_thread(http, host.web.port, "state")
@@ -114,7 +116,9 @@ class EndToEndTest(unittest.TestCase):
         before = lobby["before"]
         self.assertFalse(before["started"])
         ben = [p for p in before["players"] if p["id"] == "p2"][0]
-        self.assertEqual((ben["company"], ben["ready"], ben["state"]), ("Ben Bus GmbH", True, "Lobby – bereit"))
+        self.assertEqual((ben["color"], ben["ready"], ben["state"]), ([0.2, 0.7, 0.3], True, "Lobby – bereit"))
+        self.assertEqual(before["company"], "Anna & Ben Logistik")
+        self.assertEqual(lobby["client_state"]["company"], "Anna & Ben Logistik")
         self.assertTrue(before["allReady"])
         self.assertEqual(before["chat"][-1]["text"], "Bereit!")
         self.assertIn(b"Spiel starten", lobby["html"])
@@ -136,25 +140,19 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("TRACK:0,0-1000,0+Oberleitung", c["summary"]["edges"], dump())
         self.assertEqual(len(h["summary"]["objects"]), 3, dump())
         self.assertEqual(h["summary"]["objects"], c["summary"]["objects"], dump())
-        # Gelände des Gastgebers kam mit der Karte (Neusynchronisation) zum Mitspieler
+        # Gelände des Gastgebers kam automatisch per Karten-Abgleich zum Mitspieler
         self.assertGreater(h["summary"]["terrainCells"], 0, dump())
         self.assertEqual(h["summary"]["terrainHash"], c["summary"]["terrainHash"], dump())
         self.assertEqual(h["terrainEvents"], 1, dump())
-        self.assertTrue(any("Karte neu abgleichen" in line for line in h["logs"]), dump())
-        # Eigene Firmen: je ein Fahrzeug auf der eigenen Linie
+        self.assertTrue(any("Karten-Abgleich für alle (Gelände)" in e for e in lobby["host_core"]["events"]),
+                        dump())
+        # Gemeinsames Unternehmen: der Gastgeber hat den Bus des Mitspielers auf
+        # seine Linie gesetzt – erlaubt, bei beiden gleich, nichts abgelehnt
         self.assertEqual(sorted(h["summary"]["vehicles"]),
-                         ["client_bus.mdl/Client-Linie", "host_lok.mdl/Host-Linie"], dump())
-        self.assertEqual(h["owners"], {"p1": 1, "p2": 1})
-        self.assertEqual(c["owners"], {"p1": 1, "p2": 1})
-        # Eigentumsschutz hat gegriffen
-        self.assertTrue(any("gehört p2" in w for w in h["warnings"]), dump())
-        # Firmenkassen: Mitspieler hat für seinen Bau bezahlt, Anzeige beim Mitspieler
-        self.assertGreater(h["ledger"]["p2"]["built"], 0, dump())
-        # Gastgeber: Gleis 20.000 + Lok 200.000 + Asset 500 + Oberleitung 5.000 + Gelände 3.000;
-        # Mitspieler: Bahnhof+Gleis+Bus (beim Gastgeber angewendet) + 3 Signale/Wegpunkt je 2.000
-        self.assertEqual(h["ledger"]["p1"]["built"], 228500, dump())
-        self.assertEqual(h["ledger"]["p2"]["built"], 166000, dump())
-        self.assertEqual(sorted(c["ledger"].keys()), ["p1", "p2"])
+                         ["client_bus.mdl/Host-Linie", "host_lok.mdl/Host-Linie"], dump())
+        self.assertEqual(h["stats"]["rejected"] + c["stats"]["rejected"], 0, dump())
+        self.assertEqual((h["vehicles"], c["vehicles"]), (2, 2), dump())
+        self.assertEqual((h["company"], c["company"]), ("Anna & Ben Logistik", "Anna & Ben Logistik"), dump())
         # Anwesenheit: Gastgeber sieht den Mauszeiger des Mitspielers
         self.assertEqual(h["presence"]["p2"]["cursor"]["x"], 1200)
         # Zeit: Mitspieler läuft synchron zum Gastgeber
@@ -166,7 +164,8 @@ class EndToEndTest(unittest.TestCase):
         self.assertIsNotNone(c["desyncInjected"], dump())
         self.assertEqual(lobby["host_core"]["desyncs"], 1, dump())
         self.assertEqual(c["resyncs"], 1, dump())
-        self.assertEqual(c["reloads"], 2, dump())
+        # Laden: Spielstart, Gelände-Abgleich, Desync-Abgleich
+        self.assertEqual(c["reloads"], 3, dump())
         self.assertEqual(h["stats"]["failed"] + c["stats"]["failed"], 0, dump())
 
 

@@ -5,7 +5,6 @@ dofile("tests/lua/setup.lua")
 local json = require "/lanmp/json.lua"
 local Infra = require "/lanmp/infra.lua"
 local Fleet = require "/lanmp/fleet.lua"
-local Ledger = require "/lanmp/ledger.lua"
 local TimeSync = require "/lanmp/timesync.lua"
 local Exchange = require "/lanmp/exchange.lua"
 local W = require "fake_world"
@@ -174,7 +173,7 @@ local function setupNetwork(w)
   return s1, s2, d
 end
 
-test("Linie + Fahrzeug werden übertragen und gehören dem Käufer", function()
+test("Linie + Fahrzeug werden übertragen", function()
   local a, b = twoWorlds()
   local s1, s2, d = setupNetwork(a); setupNetwork(b)
   local fa = Fleet.new(a:api(), nil, {}); fa:setPlayer("p2"); fa:baseline()
@@ -184,7 +183,7 @@ test("Linie + Fahrzeug werden übertragen und gehören dem Käufer", function()
   a.vehicles[v].line = line
   local ops = fa:scan()
   eq({ ops[1].op, ops[2].op }, { "line.add", "vehicle.add" })
-  truthy(ops[1].nid:match("^p2:"), "NID muss Besitzer p2 tragen")
+  truthy(ops[1].nid:match("^p2:"), "NID trägt das Präfix des Anlegenden (eindeutig je Rechner)")
   eq(ops[2].lineNid, ops[1].nid)
   for _, op in ipairs(ops) do
     local res
@@ -194,25 +193,35 @@ test("Linie + Fahrzeug werden übertragen und gehören dem Käufer", function()
   end
   eq(b:summary().vehicles, a:summary().vehicles)
   eq(b:summary().lines, a:summary().lines)
-  eq(fb:countByOwner(), { p2 = 1 })
+  eq(fb:count(), 1)
   eq(#fb:scan(), 0, "kein Echo erwartet")
 end)
 
-test("Fremdes Fahrzeug: Linienänderung wird rückgängig gemacht", function()
-  local a = W.new()
-  local s1, s2, d = setupNetwork(a)
-  local l1 = a:createLineLocal("L1", { s1, s2 })
-  local l2 = a:createLineLocal("L2", { s2, s1 })
-  local v = a:buyVehicleLocal(d, { { model = "bus.mdl" } })
-  a.vehicles[v].line = l1
-  local store = {}
-  local f = Fleet.new(a:api(), nil, store); f:setPlayer("p2"); f:baseline()  -- alles gehört p1 (Bestand)
+test("Gemeinsames Unternehmen: jeder darf alle Fahrzeuge und Linien ändern", function()
+  -- beide Rechner starten vom selben Spielstand (gleiche IDs im Bestand)
+  local a, b = W.new({ nextId = 1 }), W.new({ nextId = 1 })
+  local function stock(w)
+    local s1, s2, d = setupNetwork(w)
+    local l1 = w:createLineLocal("L1", { s1, s2 })
+    local l2 = w:createLineLocal("L2", { s2, s1 })
+    local v = w:buyVehicleLocal(d, { { model = "bus.mdl" } })
+    w.vehicles[v].line = l1
+    return l1, l2, v
+  end
+  local _, l2, v = stock(a)
+  stock(b)
+  local fa = Fleet.new(a:api(), nil, {}); fa:setPlayer("p2"); fa:baseline()
+  local fb = Fleet.new(b:api(), nil, {}); fb:setPlayer("p1"); fb:baseline()
+  -- Mitspieler p2 stellt das Fahrzeug des Gastgebers um und benennt es um
   a.vehicles[v].line = l2
-  local ops = f:scan()
-  eq(#ops, 0)
+  a.vehicles[v].name = "Schulbus"
+  local ops = fa:scan()
+  eq({ ops[1].op, ops[2].op }, { "vehicle.setLine", "vehicle.rename" })
   flush(a)
-  truthy(a.vehicles[v].line == l1, "Linie muss zurückgesetzt sein")
-  truthy(#f.warnings == 1)
+  truthy(a.vehicles[v].line == l2, "Änderung bleibt bestehen (kein Rücksetzen)")
+  for _, op in ipairs(ops) do fb:apply(op, function() end); flush(b) end
+  eq(b:summary().vehicles, a:summary().vehicles)
+  eq(#fb:scan(), 0, "kein Echo")
 end)
 
 test("NID-Zuordnung bleibt über den Spielstand erhalten", function()
@@ -228,6 +237,19 @@ test("NID-Zuordnung bleibt über den Spielstand erhalten", function()
   truthy(f2:localId("v", ops[1].nid), "Zuordnung nach Laden fehlt")
 end)
 
+test("Neue NIDs kollidieren nicht mit vergebenen (Zähler nach Laden der Gastgeber-Karte)", function()
+  local a = W.new()
+  local _, _, d = setupNetwork(a)
+  -- Spielstand des Gastgebers kennt das Fahrzeug p2:v1 des Mitspielers, aber nicht dessen Zähler
+  local v1 = a:buyVehicleLocal(d, { { model = "x" } })
+  local store = { map = { v = { ["p2:v1"] = v1 }, l = {} }, counter = {} }
+  local f = Fleet.new(a:api(), nil, store); f:setPlayer("p2"); f:baseline()
+  a:buyVehicleLocal(d, { { model = "y" } })
+  local ops = f:scan()
+  eq(#ops, 1)
+  eq(ops[1].nid, "p2:v2")
+end)
+
 test("Umrüstung eines Fahrzeugs wird übertragen", function()
   local a, b = twoWorlds()
   local _, _, d = setupNetwork(a); setupNetwork(b)
@@ -241,18 +263,6 @@ test("Umrüstung eines Fahrzeugs wird übertragen", function()
   fb:apply(ops[1], function() end); flush(b)
   eq(b:summary().vehicles, a:summary().vehicles)
   eq(#fb:scan(), 0)
-end)
-
-print("Firmenkassen")
-test("Baukosten und laufendes Ergebnis werden aufgeteilt", function()
-  local l = Ledger.new({}, 1000)
-  l:ensure("p1"); l:ensure("p2")
-  l:settle(10000, {})
-  l:charge("p2", 300)                 -- p2 baut für 300
-  l:settle(10000 - 300 + 100, { p1 = 1, p2 = 3 })   -- +100 Betriebsergebnis
-  local s = l:snapshot()
-  eq(s.p1.balance, 1025)
-  eq(s.p2.balance, 775)
 end)
 
 print("Zeit-Synchronisation")
@@ -365,7 +375,7 @@ test("Eigene Änderung geht nicht verloren, wenn kurz danach eine Fremd-Aktion i
 
   local backend = memBackend()
   backend.files.status = { json = '{"epoch":"e1","role":"host","playerId":"p1","inSeq":0,"players":[]}' }
-  local s = Session.new({ api = a:api(), backend = backend, store = {}, config = { startCapital = 1000000 } })
+  local s = Session.new({ api = a:api(), backend = backend, store = {}, config = {} })
   local sent = {}
   local origSend = s.sendOp
   s.sendOp = function(self, kind, data) sent[#sent + 1] = data; return origSend(self, kind, data) end
@@ -391,6 +401,43 @@ test("Eigene Änderung geht nicht verloren, wenn kurz danach eine Fremd-Aktion i
   for _, op in ipairs(sent) do b:api().applyBuild(op, function() end); flush(b) end
   eq(b:summary().edges, a:summary().edges)
   eq(b:summary().objects, a:summary().objects)
+end)
+
+test("Geländeformung löst gebündelt einen Karten-Abgleich aus (Gastgeber und Mitspieler)", function()
+  local Session = require "/lanmp/session.lua"
+  for _, role in ipairs({ "host", "client" }) do
+    local w = W.new()
+    local backend = memBackend()
+    local st = { epoch = "e1", role = role, playerId = role == "host" and "p1" or "p2", inSeq = 0, players = {},
+      sessionToken = "tok" }
+    backend.files.status = { json = json.encode(st) }
+    local s = Session.new({ api = w:api(), backend = backend, store = { sessionToken = "tok" },
+      config = { terrainSyncDelay = 2 } })
+    local sent = {}
+    local origSend = s.ex.send
+    s.ex.send = function(ex, msg) sent[#sent + 1] = msg; return origSend(ex, msg) end
+    local function run(untilT)
+      while w.clockValue < untilT do w:step(0.05); s:tick(w.clockValue, 0) end
+    end
+    local function resyncs()
+      local r = {}
+      for _, m in ipairs(sent) do if m.t == "resync_request" then r[#r + 1] = m end end
+      return r
+    end
+    run(1.0)
+    truthy(s:isActive(), role .. ": aktiv")
+    -- zwei Pinselstriche kurz hintereinander
+    s:onGuiEvent("bulldozer", "builder.proposalApply", w:terraform({ x = 100, y = 100 }, 10, 2), w.clockValue)
+    run(2.0)
+    s:onGuiEvent("bulldozer", "builder.proposalApply", w:terraform({ x = 120, y = 100 }, 10, 2), w.clockValue)
+    run(3.5)
+    eq(#resyncs(), 0, role .. ": noch kein Abgleich während geformt wird")
+    run(6.0)
+    local r = resyncs()
+    eq(#r, 1, role .. ": genau ein Abgleich")
+    eq(r[1].reason, "Gelände")
+    truthy(s.notice and s.notice:find(role == "host" and "verteilt" or "Gastgeber", 1, true), s.notice)
+  end
 end)
 
 print(string.format("\n%d bestanden, %d fehlgeschlagen", passed, failed))

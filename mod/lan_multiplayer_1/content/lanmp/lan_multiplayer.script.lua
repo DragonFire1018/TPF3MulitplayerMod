@@ -33,7 +33,7 @@ local function createSession(stateRO)
 		api = GameApi,
 		backend = Exchange.appBackend(),
 		store = copy(persisted or {}),
-		config = { startCapital = 5000000 },
+		config = {},
 	})
 	local okTest, err = session.ex:selfTest()
 	if not okTest then session:log("Austausch über app.saveUserdata gestört: " .. tostring(err)) end

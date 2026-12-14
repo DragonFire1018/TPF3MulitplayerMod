@@ -68,18 +68,21 @@
     <section id="playersBox">
       <h2>Spieler</h2>
       <table>
-        <thead><tr><th></th><th>Spieler</th><th>Firma</th><th>Status</th><th>Bereit</th></tr></thead>
+        <thead><tr><th></th><th>Spieler</th><th>Status</th><th>Bereit</th></tr></thead>
         <tbody id="players"></tbody>
       </table>
     </section>
 
     <section id="meBox">
-      <h2>Meine Firma</h2>
-      <div class="row">
-        <input type="text" id="company" maxlength="40" placeholder="Firmenname">
+      <h2>Gemeinsames Unternehmen</h2>
+      <div class="muted" style="margin:0 0 6px">Alle Spieler steuern zusammen ein Unternehmen – jeder darf alles bauen, kaufen und ändern.</div>
+      <div class="row" id="companyEdit">
+        <input type="text" id="company" maxlength="40" placeholder="Name des Unternehmens">
         <button onclick="saveCompany()">Übernehmen</button>
       </div>
-      <div class="muted" style="margin:8px 0 4px">Firmenfarbe (Markierungen auf der Karte, Linienfarbe)</div>
+      <div id="companyName" style="font-weight:bold"></div>
+      <div class="muted" id="worldSync" style="margin-top:6px"></div>
+      <div class="muted" style="margin:10px 0 4px">Meine Farbe (Markierung auf der Karte, wo ich bin und baue)</div>
       <div class="palette" id="palette"></div>
       <div class="row" style="margin-top:14px">
         <button id="readyBtn" class="big" onclick="toggleReady()">Bereit</button>
@@ -180,14 +183,19 @@ function render() {
   $('players').innerHTML = (S.players || []).map(p => `<tr class="${p.id === S.me ? 'me' : ''}">
     <td><span class="sw" style="background:${css(p.color)}"></span></td>
     <td>${esc(p.name)} <span class="muted">${esc(p.id)}${p.id === 'p1' ? ' · Gastgeber' : ''}</span></td>
-    <td>${esc(p.company)}</td>
     <td>${esc(p.state)}${p.drift != null ? ` <span class="muted">(Abw. ${Math.round(p.drift)} m)</span>` : ''}</td>
     <td>${p.ready ? '<span class="ready">✔ bereit</span>' : '<span class="notready">–</span>'}</td></tr>`).join('');
 
   // Eigene Einstellungen
   $('meBox').classList.toggle('hidden', !me);
   if (me) {
-    if (!companyTouched && document.activeElement !== $('company')) $('company').value = me.company || '';
+    $('companyEdit').classList.toggle('hidden', !isHost);
+    $('companyName').classList.toggle('hidden', isHost);
+    $('companyName').textContent = S.company || '';
+    if (isHost && !companyTouched && document.activeElement !== $('company')) $('company').value = S.company || '';
+    $('worldSync').textContent = isHost ? (S.worldSyncMinutes
+      ? `Welt-Abgleich alle ${Math.round(S.worldSyncMinutes)} min: Gelände, Einwohner, Städte und Fracht werden wieder exakt gleich (kurze Pause).`
+      : 'Regelmäßiger Welt-Abgleich ist aus (--world-sync 0).') : '';
     const taken = (S.players || []).filter(p => p.id !== S.me && p.connected).map(p => p.color);
     $('palette').innerHTML = (S.colors || []).map(c => {
       const t = taken.some(x => same(x, c)), sel = same(me.color, c);
@@ -217,12 +225,12 @@ function render() {
   $('howto').innerHTML = (isHost ? [
     'Transport Fever 3 starten, die Mod „LAN Multiplayer“ aktivieren und deine Karte laden (oder ein neues Spiel beginnen).',
     'Mitspieler starten „LAN-MP Beitreten“ und wählen dein Spiel aus.',
-    'Alle wählen Firma und Farbe und klicken „Bereit“.',
+    'Unternehmen benennen; alle wählen ihre Farbe und klicken „Bereit“.',
     '„Spiel starten“: das Spiel pausiert, speichert als „lanmp_sync“ und schickt die Karte an alle.',
     'Spät dazukommen geht jederzeit – das Spiel pausiert kurz und überträgt die Karte.',
   ] : [
     'Transport Fever 3 starten und die Mod „LAN Multiplayer“ aktivieren.',
-    'Spiel aus der Liste wählen, Firma und Farbe einstellen, „Bereit“ klicken.',
+    'Spiel aus der Liste wählen, Farbe einstellen, „Bereit“ klicken.',
     'Nach dem Start kommt die Karte automatisch. Dann im Spiel „lanmp_sync“ laden.',
     'Sobald du geladen hast, läuft alles synchron – die Mod zeigt oben „synchron (Lockstep)“.',
   ]).map(x => '<li>' + esc(x) + '</li>').join('');

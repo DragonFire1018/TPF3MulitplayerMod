@@ -28,11 +28,10 @@ Module werden mit `require "/lanmp/x.lua"` geladen (Pfad relativ zum `content`-O
 |---|---|
 | `lan_multiplayer.script.lua` | Einstieg. **Engine-Teil** (`update`/`handleEvent`): abonniert `lanmpPersist` und legt den Mod-Zustand mit `state:set` in den Spielstand. **GUI-Teil** (`guiUpdate`): erzeugt nach 2 s die Session und ruft je Frame `tick`; `guiHandleEvent` bekommt die Bau-Ereignisse und die Anfragen der Oberfläche (`lanmp_ui`) und gibt ihnen den Rückgabewert. |
 | `lanmp_ui.script.lua` | Spielleiste (Kurzstatus, öffnet das Fenster per `api.gui.fireReactEvent`) und Fenster (`builtin.Window`). Daten holt es alle 0,5 s per `api.gui.fireGuiScriptEvent("lanmp_ui","view")`. |
-| `session.lua` | Hauptschleife (`tick`): Status lesen, Nachrichten verarbeiten, Fremd-Aktionen anwenden, lokale Änderungen erfassen, Zeit/Kasse/Anwesenheit. |
+| `session.lua` | Hauptschleife (`tick`): Status lesen, Nachrichten verarbeiten, Fremd-Aktionen anwenden, lokale Änderungen erfassen, Zeit, Anwesenheit, Gelände → Karten-Abgleich. |
 | `game_api.lua` | **Einzige** Datei mit Spiel-API-Aufrufen (Adapter). Jeder Aufruf läuft über `pcall` und wird für die Diagnose gezählt. |
 | `infra.lua` | Cache der Spieler-Infrastruktur; Bereichs-Abgleich → Bau-Operation; Positions-Identifikation. |
-| `fleet.lua` | Fahrzeuge & Linien, Netzwerk-IDs (NID) mit Besitzer, Eigentumsschutz. |
-| `ledger.lua` | Firmenkassen (nur beim Gastgeber gerechnet). |
+| `fleet.lua` | Fahrzeuge & Linien des gemeinsamen Unternehmens, Netzwerk-IDs (NID). |
 | `timesync.lua` | Lockstep: Taktgeber beim Gastgeber (`Pacer`), Nachlauf-Regelung bei Mitspielern (`TimeSync`). |
 | `presence.lua` | Kamera, Mausposition, Werkzeug der Mitspieler. |
 | `exchange.lua` | Austausch mit der Bridge über `app.saveUserdata`/`loadUserdata`/`removeUserdata`. |
@@ -59,9 +58,33 @@ Module werden mit `require "/lanmp/x.lua"` geladen (Pfad relativ zum `content`-O
 | Zustand im Spielstand | `state:subscribeToEvent`, `state:set/get`, `api.cmd.makeScriptingSendEventCmd` |
 | Oberfläche | `ug_require "::/gui/main/react.lua"`, `builtin.lua`, `game_bar_widgets.tl`, `mod_entry_point.tl`, `react.RegisterPluginRecipe/useState/onStepTimer/onEvent`, `api.gui.fireReactEvent`, `api.gui.fireGuiScriptEvent` |
 
-**Nicht in der Referenz – deshalb nicht benutzt:** Geländehöhen setzen, Fahrzeuge versetzen,
-freier Dateizugriff. Geländeformung wird nur erkannt (`proposal.terrain.baseHeightMod`) und kommt
-über den Karten-Abgleich des Gastgebers zu den Mitspielern.
+**Nicht in der Referenz – deshalb nicht benutzt:** einzelne Geländehöhen setzen (`GridVec2f` hat nur
+`new` und `at`; `makeWorldReplaceTerrainCmd` ersetzt das ganze Gelände wie im Karteneditor),
+Fahrzeuge versetzen, freier Dateizugriff. Reine Geländeformung wird erkannt (`proposal.terrain.baseHeightMod`
+ändert Höhen, der Vorschlag baut aber nichts: keine `toAdd`/`toRemove`, keine `addedSegments`/
+`removedSegments`/`edgeObjectsToAdd`) und löst einen Karten-Abgleich aus.
+
+## Gemeinsames Unternehmen
+
+Alle Spieler steuern eine Firma. Es gibt keine Eigentumsprüfung: jede Fuhrpark-Operation
+(`vehicle.*`, `line.*`) und jede Bau-Operation wird vom Gastgeber nur in die Reihenfolge gebracht
+und an alle verteilt. Netzwerk-IDs (`p2:v17`) tragen das Präfix des PCs, an dem das Objekt
+angelegt wurde, damit nie zwei PCs dieselbe ID vergeben; vergebene IDs werden übersprungen
+(der Zähler liegt im Spielstand und kann nach dem Laden der Gastgeber-Karte zurückliegen).
+Jeder PC führt alle Aktionen aus und bezahlt sie, die Kasse läuft deshalb überall gleich.
+Den Namen des Unternehmens legt der Gastgeber in der Lobby fest (`players.json`, `company`).
+
+## Welt-Abgleich
+
+Jeder PC simuliert Einwohner, Städte, Industrie und Fracht selbst. Der Gastgeber verteilt seine
+Karte daher (Ablauf wie beim Beitreten, siehe unten):
+
+- **nach Geländeformung:** Die Mod wartet 10 s nach dem letzten Pinselstrich (`TERRAIN_SYNC_DELAY`)
+  und schickt `resync_request{reason="Gelände"}`. Vom Gastgeber: alle Mitspieler bekommen seine
+  Karte. Von einem Mitspieler: nur er selbst (seine Geländeänderung wird zurückgesetzt).
+- **regelmäßig:** `HostCore.tick()` startet alle `--world-sync` Minuten (Standard 30, 0 = aus)
+  einen Abgleich für alle aktiven Mitspieler, sofern gerade keiner läuft.
+- **bei Desync** und von Hand (*Karte neu abgleichen*).
 
 ## Datei-Austausch Mod ↔ Bridge
 
@@ -80,20 +103,20 @@ auf einer Datei. Die Mod liest den Status 4×/s und schreibt höchstens 10×/s.
 
 ## Netzwerkprotokoll (TCP, eine JSON-Nachricht pro Zeile)
 
-Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":3}`; Gastgeber → `welcome` oder `error`.
+Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":4}`; Gastgeber → `welcome` oder `error`.
 
 | Nachricht | Richtung | Inhalt |
 |---|---|---|
 | `op` | Mod → Gastgeber → alle synchronen | `kind` = `build` (Kanten inkl. Brücke/Tunnel, Konstruktionen inkl. Assets, Signale/Wegpunkte: hinzu/weg/ausbau) oder `fleet` (`line.add/update/remove`, `vehicle.add/setLine/config/rename/remove`); `lseq`, `inst`, `gt` (Spielzeit) vom Absender, `gseq`, `from` vom Gastgeber |
-| `reject` | Gastgeber → Absender | Aktion abgelehnt (Eigentum, nicht synchron) |
+| `reject` | Gastgeber → Absender | Aktion abgelehnt (Spieler nicht synchron, unbekannte Operation) |
 | `applyResult` | Mod → Gastgeber | Anwenden einer Aktion fehlgeschlagen → Hinweis an alle |
 | `time` | Gastgeber-Mod → alle | Spielzeit, Geschwindigkeit, Tempo-Wunsch, auf wen gewartet wird (5×/s) |
 | `ack` | Mitspieler-Mod → Gastgeber-Mod | eigene Spielzeit (4×/s) – Grundlage für „der Langsamste bestimmt das Tempo“ |
 | `speed_request` | Mitspieler-Mod → Gastgeber-Mod | Spieler hat Pause/Tempo verstellt |
 | `sync_check` | jede Mod → Gastgeber-Bridge | Prüfsummen je Takt (`slot`), `applied` = zuletzt ausgeführte gseq |
 | `sync_status` | Gastgeber-Bridge → Mitspieler | Ergebnis des Vergleichs; bei `desync` folgt automatisch die Neusynchronisation |
-| `lobby` / `start_game` | Mod oder Browser → Gastgeber | Firma, Farbe, Bereit / Spielstart |
-| `ledger` | Gastgeber-Mod → alle | Firmenkassen (alle 2 s) |
+| `lobby` / `start_game` | Mod oder Browser → Gastgeber | Farbe, Bereit / Spielstart |
+| `resync_request` | Mod oder Browser → Gastgeber | Karten-Abgleich (`reason`, z.B. „Gelände“); vom Gastgeber für alle, sonst für den Absender |
 | `presence` | jede Mod → alle | Kamera, Mausposition, Werkzeug (≤5×/s, nur bei Änderung) |
 | `chat` | jede Mod → alle | Text |
 | `hello` | Mod → Gastgeber | Mod (neu) gestartet; enthält `token` und `saved` (was im geladenen Spielstand steckt) |
@@ -103,7 +126,7 @@ Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":3}`; Gastgeber →
 
 ## Lobby
 
-Der Gastgeber startet im Lobby-Modus (`started = false`). Mitspieler verbinden sich, wählen Firma/Farbe (dauerhaft in `<Userdata>/lanmp/players.json`) und melden sich bereit. `start_game` startet für alle Verbundenen den Ablauf unten. Wer danach beitritt, durchläuft ihn sofort (Drop-in). Die Browser-Lobby ist ein kleiner HTTP-Server der Bridge (`GET /`, `GET /api/state`, `POST /api/settings|chat|start|resync|connect`), nur an 127.0.0.1 gebunden.
+Der Gastgeber startet im Lobby-Modus (`started = false`). Mitspieler verbinden sich, wählen ihre Farbe (dauerhaft in `<Userdata>/lanmp/players.json`) und melden sich bereit; den Namen des gemeinsamen Unternehmens legt der Gastgeber fest (`welcome`/`players` tragen `company`). `start_game` startet für alle Verbundenen den Ablauf unten. Wer danach beitritt, durchläuft ihn sofort (Drop-in). Die Browser-Lobby ist ein kleiner HTTP-Server der Bridge (`GET /`, `GET /api/state`, `POST /api/settings|chat|start|resync|connect`), nur an 127.0.0.1 gebunden.
 
 ## Beitreten / Resync
 
@@ -112,7 +135,7 @@ Der Gastgeber startet im Lobby-Modus (`started = false`). Mitspieler verbinden s
 3. Bridge erkennt die fertige Datei `lanmp_sync.*` im Spielstand-Ordner (Größe/Zeit stabil), überträgt sie, schickt `sync_ready(token)`.
 4. Client-Bridge legt die Dateien in den Spielstand-Ordner, setzt das Token im Status. Die Mod lädt den Spielstand mit `app.loadGame` (sonst Aufforderung, ihn von Hand zu laden).
 5. Die Mod des Clients ist **aktiv**, sobald das Token im geladenen Spielstand dem Token im Status entspricht – vorher sendet und empfängt sie keine Weltänderungen.
-6. `hello(saved)` → der Gastgeber liefert genau die Aktionen nach, die nicht im Spielstand stecken (eigene Aktionen des Gastgebers mit `lseq` > gespeichert, fremde mit `gseq` > gespeichert), und hebt die Pause auf.
+6. `hello(saved)` → der Gastgeber liefert genau die Aktionen nach, die nicht im Spielstand stecken (Aktionen des Gastgebers mit `lseq` > gespeichert, alle anderen mit `gseq` > gespeichert – auch die eigenen des Mitspielers, die der Gastgeber erst nach dem Speichern ausgeführt hat, denn dessen Welt wurde durch den Spielstand ersetzt), und hebt die Pause auf.
 
 Lädt der Gastgeber neu, oder lädt ein Mitspieler neu, oder bricht die Verbindung ab, wird automatisch neu synchronisiert.
 

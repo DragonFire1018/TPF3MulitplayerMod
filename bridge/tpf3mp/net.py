@@ -154,11 +154,11 @@ class Printer:
 # =============================================================================
 class HostRuntime:
     def __init__(self, name, exchange_dir, save_dir, port=DEFAULT_PORT, bind="0.0.0.0",
-                 discovery_port=None, quiet=False, lobby=False, web_port=None):
+                 discovery_port=None, quiet=False, lobby=False, web_port=None, world_sync_minutes=0):
         self.out = Printer(quiet)
         self.exchange = Exchange(exchange_dir)
         self.core = HostCore(name, players_file=os.path.join(exchange_dir, "players.json"), on_log=self.out,
-                             lobby=lobby)
+                             lobby=lobby, world_sync_minutes=world_sync_minutes)
         self.web = WebLobby(self, web_port) if web_port else None
         self.transfers = {}         # pid -> {"sent", "total"}
         self.save_dir = save_dir
@@ -193,6 +193,7 @@ class HostRuntime:
 
     def write_status(self):
         self.exchange.write_status(role="host", playerId=HOST_PID, players=self.core.player_list(),
+                                   company=self.core.company,
                                    connected=True, hostAddress=f"{local_ip()}:{self.port}",
                                    lobbyStarted=self.core.started, bridgeVersion=__version__)
 
@@ -202,7 +203,8 @@ class HostRuntime:
                 "allReady": self.core.all_ready(), "host": f"{local_ip()}:{self.port}",
                 "players": self.core.player_list(), "chat": list(self.core.chat),
                 "transfers": self.transfers, "log": list(self.out.lines)[-40:],
-                "desyncs": self.core.desyncs, "colors": COLORS, "version": __version__}
+                "desyncs": self.core.desyncs, "colors": COLORS, "version": __version__,
+                "company": self.core.company, "worldSyncMinutes": self.core.world_sync_interval / 60.0}
 
     def web_api(self, method, name, data):
         if name == "state":
@@ -210,7 +212,9 @@ class HostRuntime:
         if method != "POST":
             return None
         if name == "settings":
-            self.dispatch(self.core.set_settings(HOST_PID, data.get("color"), data.get("company"), data.get("ready")))
+            self.dispatch(self.core.set_settings(HOST_PID, data.get("color"), data.get("ready")))
+            if "company" in data:
+                self.dispatch(self.core.set_company(data.get("company")))
         elif name == "chat":
             text = str(data.get("text", ""))[:500]
             if text.strip():
@@ -311,6 +315,7 @@ class HostRuntime:
         while True:
             for m in self.exchange.receive():
                 self.dispatch(self.core.handle(HOST_PID, m))
+            self.dispatch(self.core.tick())
             now = time.time()
             if now - last_status >= STATUS_EVERY:
                 last_status = now
@@ -401,6 +406,7 @@ class ClientRuntime:
         self.writer = None
         self.pid = None
         self.players = []
+        self.company = None
         self.token = None
         self.incoming = {}
         self.stop_requested = False
@@ -408,7 +414,7 @@ class ClientRuntime:
 
     def write_status(self):
         self.exchange.write_status(role="client", playerId=self.pid, players=self.players,
-                                   connected=self.writer is not None,
+                                   company=self.company, connected=self.writer is not None,
                                    hostAddress=f"{self.host}:{self.port}" if self.host else None,
                                    sessionToken=self.token, lobbyStarted=self.started,
                                    bridgeVersion=__version__)
@@ -429,7 +435,7 @@ class ClientRuntime:
                 "found": self.found, "players": self.players, "chat": list(self.chat),
                 "transfer": self.transfer, "synced": self.token is not None,
                 "log": list(self.out.lines)[-40:], "error": self.fatal, "colors": COLORS,
-                "version": __version__}
+                "version": __version__, "company": self.company}
 
     def web_api(self, method, name, data):
         if name == "state":
@@ -452,7 +458,7 @@ class ClientRuntime:
                 self.connect_event.set()
         elif name == "settings":
             msg = {"t": "lobby"}
-            for k in ("color", "company", "ready"):
+            for k in ("color", "ready"):
                 if k in data:
                     msg[k] = data[k]
             if not self.send(msg):
@@ -582,6 +588,7 @@ class ClientRuntime:
         if t == "welcome":
             self.pid = msg.get("playerId")
             self.players = msg.get("players") or []
+            self.company = msg.get("company") or self.company
             self.started = bool(msg.get("started", True))
             self.out(f"Beigetreten als {self.pid} bei {msg.get('hostName')}"
                      + ("" if self.started else " – Lobby, warte auf den Spielstart"))
@@ -589,6 +596,7 @@ class ClientRuntime:
             return
         if t == "players":
             self.players = msg.get("players") or []
+            self.company = msg.get("company") or self.company
             if "started" in msg:
                 self.started = bool(msg["started"])
             self.write_status()

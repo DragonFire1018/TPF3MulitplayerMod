@@ -66,6 +66,30 @@ class HostCoreTest(unittest.TestCase):
         self.assertIn({"t": "pause", "on": False}, to(out, HOST_PID))
         self.assertTrue(self.core.players[pid].active)
 
+    def test_resync_delivers_own_ops_missing_from_save(self):
+        pid, _ = self.join_and_sync()
+        # Mitspieler baut; der Gastgeber führt es erst NACH dem Speichern aus
+        out = self.core.handle(pid, {"t": "op", "lseq": 1, "inst": "c1", "kind": "build", "data": {"n": 1}})
+        own_gseq = out[0][1]["gseq"]
+        out = self.core.handle(HOST_PID, {"t": "resync_request", "reason": "Gelände"})
+        token = to(out, HOST_PID)[-1]["token"]
+        self.clock.t += 5
+        self.core.on_save_ready(self.clock.t)
+        self.core.sync_files_sent(pid)
+        saved = {"inst": "h1", "lseq": 0, "gseq": own_gseq - 1}     # Spielstand enthält die Aktion nicht
+        out = self.core.handle(pid, {"t": "hello", "active": True, "token": token, "saved": saved})
+        ops = [m for m in to(out, pid) if m["t"] == "op"]
+        self.assertEqual([m["gseq"] for m in ops], [own_gseq], "eigene Aktion wird nachgeliefert")
+        # steckt sie im Spielstand, kommt sie nicht doppelt
+        out = self.core.handle(HOST_PID, {"t": "resync_request"})
+        token = to(out, HOST_PID)[-1]["token"]
+        self.clock.t += 5
+        self.core.on_save_ready(self.clock.t)
+        self.core.sync_files_sent(pid)
+        saved = {"inst": "h1", "lseq": 0, "gseq": own_gseq}
+        out = self.core.handle(pid, {"t": "hello", "active": True, "token": token, "saved": saved})
+        self.assertEqual([m for m in to(out, pid) if m["t"] == "op"], [])
+
     def test_ops_are_sequenced_and_relayed(self):
         pid, _ = self.join_and_sync()
         out = self.core.handle(pid, {"t": "op", "lseq": 1, "kind": "build", "data": {}})
@@ -77,15 +101,42 @@ class HostCoreTest(unittest.TestCase):
         self.assertEqual(out[0][0], pid)
         self.assertEqual(out[0][1]["gseq"], 2)
 
-    def test_foreign_vehicle_change_is_rejected(self):
+    def test_shared_company_everyone_may_change_everything(self):
         pid, _ = self.join_and_sync()
-        out = self.core.handle(pid, {"t": "op", "lseq": 7, "kind": "fleet",
-                                     "data": {"op": "vehicle.setLine", "nid": "p1:v3"}})
-        self.assertEqual(types(out, pid), ["reject"])
-        self.assertEqual(to(out, pid)[0]["lseq"], 7)
-        out = self.core.handle(pid, {"t": "op", "lseq": 8, "kind": "fleet",
-                                     "data": {"op": "vehicle.setLine", "nid": "p2:v1"}})
-        self.assertEqual(types(out, HOST_PID), ["op"])
+        for lseq, op in enumerate(("vehicle.setLine", "vehicle.config", "vehicle.rename", "vehicle.remove",
+                                   "line.update", "line.remove"), start=1):
+            out = self.core.handle(pid, {"t": "op", "lseq": lseq, "kind": "fleet",
+                                         "data": {"op": op, "nid": "p1:v3"}})
+            self.assertEqual(types(out, HOST_PID), ["op"], op)
+            self.assertEqual(types(out, pid), [], op)
+
+    def test_world_sync_all_players_periodically(self):
+        core = HostCore("Anna", clock=self.clock, world_sync_minutes=30)
+        self.core = core
+        pid, _ = self.join_and_sync()
+        self.assertEqual(core.tick(), [])
+        self.clock.t += 29 * 60
+        self.assertEqual(core.tick(), [])
+        self.clock.t += 2 * 60
+        out = core.tick()
+        self.assertIn("save_request", types(out, HOST_PID))
+        self.assertFalse(core.players[pid].active)
+        self.assertEqual(core.tick(), [], "kein zweiter Abgleich, solange einer läuft")
+
+    def test_world_sync_off(self):
+        core = HostCore("Anna", clock=self.clock, world_sync_minutes=0)
+        self.core = core
+        self.join_and_sync()
+        self.clock.t += 10 * 3600
+        self.assertEqual(core.tick(), [])
+
+    def test_resync_request_with_reason(self):
+        pid, _ = self.join_and_sync()
+        # Gastgeber hat Gelände geformt: alle Mitspieler bekommen die Karte
+        out = self.core.handle(HOST_PID, {"t": "resync_request", "reason": "Gelände"})
+        self.assertIn("save_request", types(out, HOST_PID))
+        self.assertTrue(any("Gelände" in m.get("text", "") for m in to(out, pid) if m["t"] == "info"))
+        self.assertFalse(self.core.players[pid].active)
 
     def test_inactive_player_cannot_send_ops(self):
         pid, _, _ = self.core.join("Ben")
@@ -168,8 +219,11 @@ class LobbyTest(unittest.TestCase):
         out = self.core.handle(pid, {"t": "lobby", "company": "Ben Bahn AG", "color": [0, 0, 1], "ready": True})
         plist = to(out, pid)[0]["players"]
         ben = [p for p in plist if p["id"] == pid][0]
-        self.assertEqual(ben["company"], "Ben Bahn AG")
+        self.assertNotIn("company", ben, "keine eigene Firma je Spieler")
+        self.assertEqual(self.core.company, "Anna & Co.", "Mitspieler können den Unternehmensnamen nicht ändern")
         self.assertEqual(ben["color"], [0.0, 0.0, 1.0])
+        out = self.core.set_company("Anna & Ben Logistik")
+        self.assertEqual(to(out, pid)[0]["company"], "Anna & Ben Logistik")
         self.assertTrue(ben["ready"])
         self.assertTrue(self.core.all_ready())
         # Nur der Gastgeber darf starten
@@ -180,8 +234,10 @@ class LobbyTest(unittest.TestCase):
         self.assertIn("pause", types(out, HOST_PID))
         # Einstellungen bleiben dauerhaft
         core2 = HostCore("Anna", players_file=os.path.join(self.tmp, "players.json"), clock=self.clock, lobby=True)
-        pid2, _, _ = core2.join("Ben")
-        self.assertEqual(core2.players[pid2].company, "Ben Bahn AG")
+        pid2, out2, _ = core2.join("Ben")
+        self.assertEqual(core2.players[pid2].color, [0.0, 0.0, 1.0])
+        self.assertEqual(core2.company, "Anna & Ben Logistik")
+        self.assertEqual(to(out2, pid2)[0]["company"], "Anna & Ben Logistik")
 
     def test_drop_in_after_start(self):
         self.core.start_game()
@@ -268,12 +324,9 @@ class DesyncTest(unittest.TestCase):
         self.assertEqual(to(out, HOST_PID)[0]["fromName"], "Ben")
         self.assertEqual(self.core.handle(HOST_PID, {"t": "ack", "gt": 1}), [])
 
-    def test_unknown_op_and_vehicle_config_owner(self):
-        # Gelände ist keine Operation: TF3 dokumentiert keinen Befehl, der Höhen setzt
+    def test_unknown_op(self):
+        # Gelände ist keine Operation: es kommt per Karten-Abgleich (kein Befehl für einzelne Höhen)
         out = self.core.handle(self.pid, {"t": "op", "lseq": 1, "kind": "terrain", "data": {}})
-        self.assertEqual(types(out, self.pid), ["reject"])
-        out = self.core.handle(self.pid, {"t": "op", "lseq": 2, "kind": "fleet",
-                                          "data": {"op": "vehicle.config", "nid": "p1:v1"}})
         self.assertEqual(types(out, self.pid), ["reject"])
 
 

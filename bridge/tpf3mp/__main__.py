@@ -36,7 +36,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name, helptext in (("host", "Sitzung eröffnen (Gastgeber)"), ("join", "Sitzung beitreten")):
         p = sub.add_parser(name, help=helptext)
-        p.add_argument("--name", help="Dein Spielername (bestimmt deine Firma)")
+        p.add_argument("--name", help="Dein Spielername")
         p.add_argument("--userdata", help="Userdata-Ordner von Transport Fever 3 (app.getUserDataFolder())")
         p.add_argument("--save-dir", help="Spielstand-Ordner (sonst automatisch über die Spielstandnamen gesucht)")
         p.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -48,6 +48,9 @@ def main(argv=None):
         else:
             p.add_argument("--no-lobby", action="store_true",
                            help="Ohne Lobby: das Spiel läuft sofort, Mitspieler steigen direkt ein")
+            p.add_argument("--world-sync", type=float, default=30, metavar="MINUTEN",
+                           help="Alle MINUTEN bekommen die Mitspieler die Karte neu, damit Gelände, Einwohner, "
+                                "Städte und Fracht wieder exakt gleich sind (Standard 30, 0 = aus)")
     args = ap.parse_args(argv)
 
     cfg = paths.load_config()
@@ -80,7 +83,7 @@ def main(argv=None):
 
     async def run_host():
         rt = HostRuntime(name, exchange_dir, save_dir, port=args.port, lobby=not args.no_lobby,
-                         web_port=web_port)
+                         web_port=web_port, world_sync_minutes=args.world_sync)
         await rt.start()
         if not rt.web and not rt.core.started:
             rt.out("Ohne Browser-Lobby: Spiel wird sofort gestartet.")

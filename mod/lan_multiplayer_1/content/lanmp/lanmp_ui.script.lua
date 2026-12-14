@@ -50,9 +50,9 @@ local function row(children, key)
 end
 
 local function money(v)
-	if type(v) ~= "table" or type(v.balance) ~= "number" then return "–" end
-	local ok, s = pcall(api.util.formatMoney, math.floor(v.balance))
-	return ok and s or tostring(math.floor(v.balance))
+	if type(v) ~= "number" then return "–" end
+	local ok, s = pcall(api.util.formatMoney, math.floor(v))
+	return ok and s or tostring(math.floor(v))
 end
 
 local function statusLine(v)
@@ -85,11 +85,8 @@ local function playerRows(v)
 	for _, p in ipairs(v.players or {}) do
 		local parts = {
 			p.name or p.id,
-			p.company and ("(" .. p.company .. ")") or "",
 			p.connected == false and "getrennt" or (p.state or ""),
 			p.ready and "bereit" or "",
-			"Kasse " .. money(p.account),
-			tostring(p.vehicles or 0) .. " Fz.",
 			p.tool or "",
 		}
 		local children = { text(table.concat(parts, "  "), "t") }
@@ -120,6 +117,8 @@ end
 local function windowContent(v, diag, onDiag)
 	local children = { text(statusLine(v), "status") }
 	if v and v.bridge then
+		children[#children + 1] = text((v.company or "Gemeinsames Unternehmen") .. "   Kasse: " .. money(v.money) ..
+			"   Fahrzeuge: " .. tostring(v.vehicles or 0), "company")
 		children[#children + 1] = text("Rolle: " .. (v.role == "host" and "Gastgeber" or "Mitspieler") ..
 			"   Takt: " .. tostring(v.sync or "–") ..
 			"   Tempo: " .. (v.speed == 0 and "Pause" or (tostring(v.speed or 1) .. "x")), "info")

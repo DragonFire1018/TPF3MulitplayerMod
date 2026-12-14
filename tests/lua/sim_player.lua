@@ -3,10 +3,11 @@
 -- echten Bridges gestartet.
 --
 -- Ablauf: Lobby -> Start -> Karte übertragen -> gemeinsames Bauen (Gleise,
--- Bahnhof, Asset, Oberleitung, Signale, Wegpunkt) -> Gelände des Gastgebers
--- -> eigene Linien und Fahrzeuge -> Tempo-Wunsch des Mitspielers ->
--- künstlicher Desync beim Mitspieler -> automatische Neusynchronisation
--- (bringt auch das Gelände des Gastgebers zum Mitspieler).
+-- Bahnhof, Asset, Oberleitung, Signale, Wegpunkt) -> Linien und Fahrzeuge des
+-- gemeinsamen Unternehmens (der Gastgeber stellt den Bus des Mitspielers um)
+-- -> Gelände des Gastgebers -> automatischer Karten-Abgleich -> Tempo-Wunsch
+-- des Mitspielers -> künstlicher Desync beim Mitspieler -> automatische
+-- Neusynchronisation.
 --
 -- Der Austauschordner entspricht "<Userdata>/lanmp"; userdata_fs.lua ersetzt
 -- app.saveUserdata/loadUserdata/removeUserdata.
@@ -25,7 +26,7 @@ local DT = 0.05
 local world, session
 local function newSession(store)
   session = Session.new({ api = world:api(), backend = UD.new(exDir), store = store or {},
-    config = { startCapital = 1000000, syncPeriod = 3 } })
+    config = { syncPeriod = 3, terrainSyncDelay = 1.5 } })
   session:writeProbe()
 end
 
@@ -114,7 +115,8 @@ while world.clockValue < duration do
           { density = 3 })
         localEvent("constructionBuilder", param)
       end)
-      -- Gelände: wird nicht als Befehl übertragen, sondern mit der Karte
+      -- Gelände: wird nicht als Befehl übertragen; die Mod verteilt danach
+      -- automatisch die Karte an alle
       once("terrain", t > done.clientInAt + 4.0, function()
         localEvent("bulldozer", world:terraform({ x = 600, y = 600 }, 25, 5))
       end)
@@ -123,8 +125,10 @@ while world.clockValue < duration do
         local _, param = world:upgradeEdge(e, { catenary = true })
         localEvent("trackBuilder", param)
       end)
-      -- Regelverstoß: Fahrzeug des Mitspielers auf eigene Linie setzen
-      once("steal", t > done.clientInAt + 6.0 and vehicleOfOwner("p2") ~= nil, function()
+      -- Gemeinsames Unternehmen: der Gastgeber setzt den Bus, den der
+      -- Mitspieler gekauft hat, auf seine Linie – das ist erlaubt
+      once("shared", t > done.clientInAt + 9.0 and vehicleOfOwner("p2") ~= nil and session:isActive()
+          and not session:busy(), function()
         world.vehicles[vehicleOfOwner("p2")].line = findLine("Host-Linie")
       end)
     end
@@ -171,10 +175,10 @@ for pid, p in pairs(session.presence.remote) do presence[pid] = p end
 local f = io.open(outFile, "wb")
 f:write(json.encode({
   role = role, active = session:isActive(), summary = world:summary(), stats = session.stats,
-  ledger = session:isHost() and session.ledger:snapshot() or session.remoteLedger,
-  presence = presence, warnings = session.fleet.warnings, sync = vm.sync, gt = world.gt,
+  company = vm.company, vehicles = vm.vehicles,
+  presence = presence, sync = vm.sync, gt = world.gt,
   timediff = session.timesync.lastDiff,
-  logs = session.logLines, owners = session.fleet:countByOwner(),
+  logs = session.logLines,
   resyncs = resyncs + session.stats.resyncs, reloads = reloads, desyncInjected = desyncInjected,
   syncRatio = activeFrames > 0 and syncFrames / activeFrames or 0,
   userSpeed = session:isHost() and session.pacer.userSpeed or session.timesync.hostSpeed,

@@ -128,6 +128,22 @@ check(stored and stored.lanmp and stored.lanmp.version == 2, "Engine-Teil speich
 script.guiHandleEvent({}, stateRO, {}, "", "trackBuilder", "builder.proposalApply", { proposal = {}, data = { costs = 100 } })
 check(true, "builder.proposalApply wird verarbeitet")
 
+-- Geländeerkennung des echten Adapters: nur reine Geländeformung zählt
+local GameApi = require "/lanmp/game_api.lua"
+local grid = { width = 12, height = 9 }
+local terraform = { proposal = { terrain = { baseHeightMod = grid }, toAdd = {}, toRemove = {},
+  proposal = { addedSegments = {}, removedSegments = {}, edgeObjectsToAdd = {} } } }
+local trackWithEmbankment = { proposal = { terrain = { baseHeightMod = grid }, toAdd = {}, toRemove = {},
+  proposal = { addedSegments = { {} }, removedSegments = {}, edgeObjectsToAdd = {} } } }
+local stationWithTerrain = { proposal = { terrain = { baseHeightMod = grid }, toAdd = { {} }, toRemove = {},
+  proposal = { addedSegments = {}, removedSegments = {}, edgeObjectsToAdd = {} } } }
+local noTerrain = { proposal = { terrain = { baseHeightMod = { width = 0, height = 0 } } } }
+check(GameApi.isTerrainChange(terraform) == true, "reine Geländeformung wird erkannt")
+check(GameApi.isTerrainChange(trackWithEmbankment) == false, "Damm unter einem neuen Gleis ist keine Geländeformung")
+check(GameApi.isTerrainChange(stationWithTerrain) == false, "Gelände unter einem Bahnhof ist keine Geländeformung")
+check(GameApi.isTerrainChange(noTerrain) == false, "ohne Höhenänderung keine Geländeformung")
+check(GameApi.isTerrainChange({}) == false, "unvollständiges Ereignis führt nicht zum Absturz")
+
 local errs = {}
 for _, l in ipairs(logs) do
   if l:find("Fehler") or l:find("fehlgeschlagen") or l:find("gestört") then errs[#errs + 1] = l end

@@ -1,8 +1,10 @@
--- Fuhrpark und Linien: jedes Fahrzeug und jede Linie gehört einer Firma (Spieler).
+-- Fuhrpark und Linien des gemeinsamen Unternehmens: jeder Spieler darf alle
+-- Fahrzeuge und Linien kaufen, ändern, umrüsten und verkaufen.
 --
 -- Lokale Entity-IDs sind pro Rechner verschieden. Deshalb bekommt jedes
--- Fahrzeug/jede Linie eine Netzwerk-ID ("NID"), z.B. "p2:v17". Das Präfix ist
--- der Besitzer. Jeder Rechner führt eine Zuordnung NID <-> lokale ID, die im
+-- Fahrzeug/jede Linie eine Netzwerk-ID ("NID"), z.B. "p2:v17". Das Präfix
+-- nennt nur, wer sie angelegt hat (damit zwei Rechner nie dieselbe NID
+-- vergeben). Jeder Rechner führt eine Zuordnung NID <-> lokale ID, die im
 -- Spielstand gespeichert wird.
 
 local util = require "/lanmp/util.lua"
@@ -40,15 +42,10 @@ function Fleet.new(api, log, store)
   self.vehicles = {}                -- lokale ID -> letzter bekannter Zustand
   self.lines = {}
   self.playerId = "p1"
-  self.warnings = {}
   return self
 end
 
 function Fleet:setPlayer(pid) self.playerId = pid end
-
-function Fleet.ownerOf(nid)
-  return type(nid) == "string" and nid:match("^([^:]+):") or nil
-end
 
 function Fleet:mapNid(kind, nid, id)
   local old = self.store.map[kind][nid]
@@ -66,19 +63,23 @@ end
 function Fleet:localId(kind, nid) return nid and self.store.map[kind][nid] end
 function Fleet:nidOf(kind, id) return id and self.rev[kind][id] end
 
+-- Neue, noch nicht vergebene NID. Der Zähler steckt im Spielstand; nach dem
+-- Laden der Gastgeber-Karte kann er beim Mitspieler hinter bereits
+-- vergebenen NIDs liegen – deshalb vergebene überspringen.
 function Fleet:newNid(kind)
-  local c = (self.store.counter[self.playerId .. kind] or 0) + 1
-  self.store.counter[self.playerId .. kind] = c
-  return string.format("%s:%s%d", self.playerId, kind, c)
-end
-
-function Fleet:warn(msg)
-  self.warnings[#self.warnings + 1] = msg
-  self.log("WARNUNG: " .. msg)
+  local key = self.playerId .. kind
+  local c = self.store.counter[key] or 0
+  local nid
+  repeat
+    c = c + 1
+    nid = string.format("%s:%s%d", self.playerId, kind, c)
+  until self.store.map[kind][nid] == nil
+  self.store.counter[key] = c
+  return nid
 end
 
 -- Bestand ohne Senden übernehmen (Sitzungsstart). Unbekannte, bereits
--- existierende Objekte gehören dem Gastgeber (p1). Da beide Rechner vom
+-- existierende Objekte bekommen eine NID mit Präfix p1. Da beide Rechner vom
 -- gleichen Spielstand starten, sind die IDs dort gleich -> gleiche NIDs.
 function Fleet:baseline()
   for id, l in pairs(self.api.listLines() or {}) do
@@ -101,7 +102,6 @@ end
 -- Lokale Änderungen erkennen. Gibt eine Liste von Operationen zurück.
 function Fleet:scan()
   local ops = {}
-  local me = self.playerId
 
   -- Linien zuerst (Fahrzeuge verweisen auf Linien)
   local nowL = self.api.listLines() or {}
@@ -114,23 +114,14 @@ function Fleet:scan()
       ops[#ops + 1] = { op = "line.add", nid = nid, name = l.name, stops = l.stops, color = l.color }
       self.lines[id] = { rec = l, sig = sig }
     elseif known.sig ~= sig then
-      local nid = self:nidOf("l", id)
-      if Fleet.ownerOf(nid) ~= me then
-        self:warn("Linie '" .. tostring(l.name) .. "' gehört " .. tostring(Fleet.ownerOf(nid)) ..
-          " – Änderung wird rückgängig gemacht.")
-        self.api.updateLine(id, known.rec, function() end)
-      else
-        ops[#ops + 1] = { op = "line.update", nid = nid, name = l.name, stops = l.stops, color = l.color }
-        self.lines[id] = { rec = l, sig = sig }
-      end
+      ops[#ops + 1] = { op = "line.update", nid = self:nidOf("l", id), name = l.name, stops = l.stops,
+        color = l.color }
+      self.lines[id] = { rec = l, sig = sig }
     end
   end
-  for id, known in pairs(self.lines) do
+  for id in pairs(self.lines) do
     if not nowL[id] then
       local nid = self:nidOf("l", id)
-      if Fleet.ownerOf(nid) ~= me then
-        self:warn("Fremde Linie '" .. tostring(known.rec.name) .. "' wurde gelöscht (Regelverstoß).")
-      end
       ops[#ops + 1] = { op = "line.remove", nid = nid }
       self:unmapNid("l", nid)
       self.lines[id] = nil
@@ -150,44 +141,24 @@ function Fleet:scan()
       self.vehicles[id] = { line = v.line, stop = v.stop, name = v.name, cfg = configSig(v.config), config = v.config }
     else
       local nid = self:nidOf("v", id)
-      local foreign = Fleet.ownerOf(nid) ~= me
       if known.line ~= v.line then
-        if foreign then
-          self:warn("Fahrzeug '" .. tostring(v.name) .. "' gehört " .. tostring(Fleet.ownerOf(nid)) ..
-            " – Linienänderung wird rückgängig gemacht.")
-          if known.line then self.api.setVehicleLine(id, known.line, known.stop or 0, function() end) end
-        else
-          ops[#ops + 1] = { op = "vehicle.setLine", nid = nid, lineNid = lineNid, stop = v.stop }
-          known.line, known.stop = v.line, v.stop
-        end
+        ops[#ops + 1] = { op = "vehicle.setLine", nid = nid, lineNid = lineNid, stop = v.stop }
+        known.line, known.stop = v.line, v.stop
       end
       local cfg = configSig(v.config)
       if known.cfg ~= cfg then
-        if foreign then
-          self:warn("Fahrzeug '" .. tostring(v.name) .. "' gehört " .. tostring(Fleet.ownerOf(nid)) ..
-            " – Umrüstung wird rückgängig gemacht.")
-          self.api.replaceVehicle(id, known.config, function() end)
-        else
-          ops[#ops + 1] = { op = "vehicle.config", nid = nid, config = v.config }
-          known.cfg, known.config = cfg, v.config
-        end
+        ops[#ops + 1] = { op = "vehicle.config", nid = nid, config = v.config }
+        known.cfg, known.config = cfg, v.config
       end
       if known.name ~= v.name then
-        if foreign then
-          self.api.renameEntity(id, known.name or "", function() end)
-        else
-          ops[#ops + 1] = { op = "vehicle.rename", nid = nid, name = v.name }
-          known.name = v.name
-        end
+        ops[#ops + 1] = { op = "vehicle.rename", nid = nid, name = v.name }
+        known.name = v.name
       end
     end
   end
   for id in pairs(self.vehicles) do
     if not nowV[id] then
       local nid = self:nidOf("v", id)
-      if Fleet.ownerOf(nid) ~= me then
-        self:warn("Fremdes Fahrzeug " .. tostring(nid) .. " wurde verkauft (Regelverstoß).")
-      end
       ops[#ops + 1] = { op = "vehicle.remove", nid = nid }
       self:unmapNid("v", nid)
       self.vehicles[id] = nil
@@ -288,14 +259,10 @@ function Fleet:apply(op, done)
   end
 end
 
--- Fahrzeuge je Besitzer zählen (für Anzeige und Kostenaufteilung)
-function Fleet:countByOwner()
-  local res = {}
-  for id in pairs(self.vehicles) do
-    local o = Fleet.ownerOf(self:nidOf("v", id)) or "?"
-    res[o] = (res[o] or 0) + 1
-  end
-  return res
+function Fleet:count()
+  local n = 0
+  for _ in pairs(self.vehicles) do n = n + 1 end
+  return n
 end
 
 -- Fingerabdruck für die Desync-Erkennung (nur Netzwerk-IDs, keine lokalen IDs)
@@ -332,8 +299,5 @@ function Fleet:positionSample(max)
   end
   return res
 end
-
-function Fleet:lineOwner(lineId) return Fleet.ownerOf(self:nidOf("l", lineId)) end
-function Fleet:vehicleOwner(vid) return Fleet.ownerOf(self:nidOf("v", vid)) end
 
 return Fleet

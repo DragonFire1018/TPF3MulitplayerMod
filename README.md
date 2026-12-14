@@ -2,14 +2,14 @@
 
 Gemeinsam auf **einer Karte** spielen – zwei (oder mehr) PCs im selben Netzwerk, so wie man es von OpenTTD oder Age of Empires kennt:
 
-- **Lobby wie bei Age of Empires** (im Browser): Spiel im LAN auswählen, Firmenname und Firmenfarbe wählen, „Bereit“, Chat – der Gastgeber klickt **„Spiel starten“** und die Karte wird an alle verteilt (mit Fortschrittsbalken).
+- **Lobby wie bei Age of Empires** (im Browser): Spiel im LAN auswählen, eigene Farbe wählen, „Bereit“, Chat – der Gastgeber benennt das Unternehmen, klickt **„Spiel starten“** und die Karte wird an alle verteilt (mit Fortschrittsbalken).
 - **Spät dazukommen** (wie OpenTTD): Wer nach dem Start beitritt, bekommt die aktuelle Karte automatisch – das Spiel pausiert dafür kurz.
-- **Jeder hat seine eigene Transportfirma**: eigene LKW, Busse, Züge, Flugzeuge und Schiffe, eigene Linien (mit Linienfarbe), eigene Firmenkasse.
-- **Infrastruktur wird gemeinsam genutzt** – alles, was einer baut, erscheint beim anderen: Gleise, Straßen, Brücken, Tunnel, Bahnhöfe, Depots, Häfen, Flughäfen, **Signale, Wegpunkte, Assets** (Deko, Bäume …), **Ausbauten** (Oberleitung, Gleis-/Straßentyp – Signale bleiben erhalten) und Abriss. Geländeformung des Gastgebers kommt per Karten-Abgleich.
+- **Ein gemeinsames Unternehmen**: Alle Spieler steuern zusammen eine Transportfirma mit einer Kasse. **Jeder darf alles** bauen, abreißen, kaufen, verkaufen, umrüsten und jede Linie ändern – egal, wer es angelegt hat.
+- **Alles wird synchron gehalten** – was einer macht, erscheint beim anderen: Gleise, Straßen, Brücken, Tunnel, Bahnhöfe, Depots, Häfen, Flughäfen, **Signale, Wegpunkte, Assets** (Deko, Bäume …), **Ausbauten** (Oberleitung, Gleis-/Straßentyp – Signale bleiben erhalten), Abriss, Fahrzeuge und Linien.
+- **Gelände und Simulation per Welt-Abgleich**: Formt der Gastgeber Gelände, bekommen alle automatisch seine Karte. Zusätzlich gleicht der Gastgeber regelmäßig (Standard: alle 30 Minuten) die ganze Welt ab – danach sind Gelände, Einwohner, Städte, Industrie und Fracht auf allen PCs wieder exakt gleich.
 - **Lockstep-Takt** (wie OpenTTD / AoE): Die Spielzeit des Gastgebers ist der Taktgeber, fremde Befehle werden zur selben Spielzeit ausgeführt wie beim Absender, und **der Langsamste bestimmt das Tempo**. Jeder Spieler darf pausieren oder schneller stellen – das gilt dann für alle.
 - **Desync-Erkennung** (wie OpenTTD): Alle Rechner vergleichen regelmäßig Prüfsummen der Welt (Infrastruktur, Signale, Fahrzeuge, Linien, Fahrzeugpositionen). Weichen sie ab, wird **automatisch neu synchronisiert**.
-- **Man sieht, wo der andere ist und baut**: farbige Markierung in Firmenfarbe auf der Karte, im Fenster „LAN Multiplayer“ Werkzeug, „Hinspringen“ und „Folgen“.
-- **Eigentumsschutz**: Fremde Fahrzeuge und Linien kann man nicht umstellen, umbauen oder umbenennen (wird automatisch rückgängig gemacht).
+- **Man sieht, wo der andere ist und baut**: farbige Markierung in seiner Spielerfarbe auf der Karte, im Fenster „LAN Multiplayer“ Werkzeug, „Hinspringen“ und „Folgen“.
 - Chat (Lobby und im Spiel), Resync-Knopf und Diagnose im Spiel.
 
 > **Wichtig – bitte lesen:** Transport Fever 3 hat keinen eingebauten Mehrspielermodus und seine Lua-Umgebung keine Netzwerkfunktionen. Diese Mod baut Multiplayer deshalb *um* das Spiel herum (siehe [Wie es funktioniert](#wie-es-funktioniert)). Die Mod benutzt **ausschließlich Funktionen aus der offiziellen TF3-Scripting-Referenz** (<https://tf3-docs.transportfever.net/en/reference/index.html>) – kein `io`, keine erfundenen Aufrufe. Die Logik ist mit einer simulierten Spielwelt vollständig getestet; im echten Spiel erprobt ist sie noch nicht. Wo die Referenz eine Einzelheit offenlässt, steht im Code `OFFEN:` – siehe [Stand & Grenzen](#stand--grenzen).
@@ -73,7 +73,7 @@ python -m tpf3mp host --name Anna --userdata "C:\Program Files (x86)\Steam\userd
 1. Transport Fever 3 starten, irgendeinen Spielstand mit aktivierter Mod laden (die Mod läuft nur in einem Spiel, nicht im Hauptmenü).
 2. `LAN-MP Beitreten.bat` starten (oder `./lanmp.sh join --name Ben`). In der Lobby erscheinen die Spiele im LAN → **Beitreten**. (Wird nichts gefunden: IP des Gastgebers eintippen.)
 
-**In der Lobby:** Firmenname und Farbe wählen, **Bereit** klicken, chatten. Der Gastgeber sieht, wer bereit ist, und klickt **Spiel starten** (auch im Spielfenster „LAN Multiplayer“ möglich).
+**In der Lobby:** Der Gastgeber gibt dem gemeinsamen Unternehmen einen Namen; jeder wählt seine Farbe (für die Markierung auf der Karte), klickt **Bereit** und chattet. Der Gastgeber sieht, wer bereit ist, und klickt **Spiel starten** (auch im Spielfenster „LAN Multiplayer“ möglich).
 
 **Danach läuft es automatisch:**
 
@@ -84,13 +84,18 @@ python -m tpf3mp host --name Anna --userdata "C:\Program Files (x86)\Steam\userd
 
 Wer später dazukommt, durchläuft dieselben Schritte (Drop-in); alle anderen pausieren währenddessen kurz.
 
-Im Spiel steht unten in der **Spielleiste** der Kurzstatus („LAN-MP: 2 Spieler“). Ein Klick darauf öffnet das Fenster **„LAN Multiplayer“** mit Mitspielern (Firma, Status, Kasse, Fahrzeuge, Werkzeug), Takt und Tempo, Prüfsummen-Status, Chat, *Hinspringen*, *Folgen*, *Bereit*, *Spiel starten*, *Karte neu abgleichen* und *Diagnose*.
+Im Spiel steht unten in der **Spielleiste** der Kurzstatus („LAN-MP: 2 Spieler“). Ein Klick darauf öffnet das Fenster **„LAN Multiplayer“** mit Unternehmen, Kasse und Fahrzeugzahl, Mitspielern (Status, Werkzeug), Takt und Tempo, Prüfsummen-Status, Chat, *Hinspringen*, *Folgen*, *Bereit*, *Spiel starten*, *Karte neu abgleichen* und *Diagnose*.
 
 **Tempo/Pause:** Jeder stellt im Spiel wie gewohnt Pause oder 1×/2×/4× ein – der Wunsch geht an den Gastgeber und gilt für alle. Hängt ein Rechner hinterher, wartet das Spiel auf ihn („Gastgeber wartet auf …“).
 
 **Desync:** Weicht eine Welt ab, zeigt das Fenster „Prüfsumme: Abweichung erkannt“; passiert das zweimal hintereinander, wird der Mitspieler automatisch neu synchronisiert (Karte kommt neu). *Karte neu abgleichen* löst das jederzeit von Hand aus.
 
-**Gelände:** Die Referenz enthält keinen Befehl, Geländehöhen zu setzen. Geländeformung wird deshalb erkannt, aber nicht als Einzelaktion übertragen. Formt der **Gastgeber** Gelände, bekommen die Mitspieler es mit *Karte neu abgleichen* (die Mod weist darauf hin). Mitspieler sollten Gelände nicht formen – das geht beim nächsten Abgleich verloren.
+**Gelände:** Die Referenz enthält keinen Befehl, einzelne Geländehöhen zu setzen (das Höhenraster eines Bauvorschlags, `GridVec2f`, lässt sich nur lesen; `makeWorldReplaceTerrainCmd` ersetzt das ganze Gelände wie im Karteneditor). Gelände kommt deshalb mit der Karte:
+- Formt der **Gastgeber** Gelände, verteilt die Mod 10 s nach dem letzten Pinselstrich automatisch seine Karte an alle (mehrere Striche werden gebündelt).
+- Formt ein **Mitspieler** Gelände, holt er sich danach die Karte des Gastgebers neu – seine Änderung wird zurückgesetzt, damit alle dieselbe Landschaft sehen. **Gelände formt also der Gastgeber.**
+- Gelände, das beim Bauen entsteht (Dämme, Einschnitte unter Gleisen und Straßen, Fläche unter Bahnhöfen), ist kein Problem: Es entsteht beim Mitspieler durch denselben Bau von selbst.
+
+**Welt-Abgleich (Einwohner, Städte, Fracht):** Transport Fever hat keinen Mehrspielermodus; jeder PC simuliert Einwohner, Stadtwachstum, Industrie und Fracht selbst. Weil beide dieselben Bauten und Fahrzeuge zur selben Spielzeit haben, laufen sie ähnlich – exakt gleich ist aber nicht garantiert. Deshalb verteilt der Gastgeber regelmäßig seine Karte (`--world-sync 30` = alle 30 Minuten, Standard; `--world-sync 0` = aus). Das kostet jedes Mal eine kurze Pause, während der Mitspieler die Karte lädt.
 
 Ohne Lobby (Beitritt jederzeit, Spiel läuft sofort): `python -m tpf3mp host --no-lobby`. Ohne Browser: `--no-browser` (Adresse steht im Konsolenfenster).
 
@@ -107,13 +112,14 @@ Ohne Lobby (Beitritt jederzeit, Spiel läuft sofort): `python -m tpf3mp host --n
 ```
 
 - **Mod ↔ Bridge über Userdata-Dateien:** Die Lua-Umgebung des Spiels hat keine Sockets und keinen freien Dateizugriff. Die Referenz bietet aber `app.saveUserdata` / `app.loadUserdata` / `app.removeUserdata`, die Lua-Tabellen im Userdata-Ordner des Spiels ablegen. Darüber tauschen Mod und Bridge kleine Nachrichten-Dateien aus (`lanmp/out_…`, `lanmp/in_…`, `lanmp/status`). Das genaue Dateiformat lernt die Bridge aus der Datei `probe`, die die Mod selbst geschrieben hat.
-- **Gastgeber ist die Autorität:** Er bringt alle Änderungen in eine feste Reihenfolge, prüft Eigentumsregeln und gibt Spielzeit und Geschwindigkeit vor.
+- **Gastgeber ist die Autorität:** Er bringt alle Änderungen in eine feste Reihenfolge, gibt Spielzeit und Geschwindigkeit vor und seine Karte ist die Vorlage für jeden Abgleich.
 - **Änderungen statt Positionen:** Übertragen werden Aktionen (Gleis gebaut, Bahnhof ausgebaut, Fahrzeug gekauft, Linie geändert …). Beide Spiele simulieren dieselbe Welt mit denselben Fahrzeugen auf denselben Linien zur selben Spielzeit – dadurch fahren die Züge auf beiden PCs gleich.
 - **Bauen** wird am Ereignis `builder.proposalApply` der Bauwerkzeuge (`trackBuilder`, `streetBuilder`, `constructionBuilder`, `streetTerminalBuilder`, `bulldozer`) erkannt. Der betroffene Bereich wird mit `api.engine.util.octree.findEntitiesInCircle` neu eingelesen und mit dem letzten Stand verglichen. Angewendet wird beim Mitspieler über `api.cmd.makeWorldBuildProposalCmd` (Kanten, Knoten, Signale/Wegpunkte als Kantenobjekte, Konstruktionen).
-- **Infrastruktur wird über die Position erkannt**, Fahrzeuge und Linien über eine Netzwerk-ID mit Besitzer (z.B. `p2:v17` = 17. Fahrzeug von Spieler 2), weil die internen IDs auf beiden PCs verschieden sind.
+- **Infrastruktur wird über die Position erkannt**, Fahrzeuge und Linien über eine Netzwerk-ID (z.B. `p2:v17` = 17. Fahrzeug, das an PC 2 gekauft wurde), weil die internen IDs auf beiden PCs verschieden sind. Das Präfix sorgt nur dafür, dass zwei PCs nie dieselbe ID vergeben – ändern darf jeder alles.
 - **Lockstep:** Jede Aktion trägt die Spielzeit (`GAME_TIME`), zu der sie gemacht wurde; die anderen führen sie zur selben Spielzeit aus. Mitspieler melden ihre Spielzeit laufend zurück; liegt einer mehr als 1,5 s zurück, hält der Gastgeber an (`makeGameSetSpeedCmd`), bis er aufgeholt hat.
 - **Desync-Prüfung:** Alle 20 Spielsekunden schickt jede Mod eine Prüfsumme (Kanten, Konstruktionen, Signale, Fahrzeuge, Linien, Stichprobe der Fahrzeugpositionen). Der Gastgeber vergleicht nur Stände, die nachweislich dieselben Befehle enthalten.
-- **Firmenkassen:** Das Spiel kennt nur eine Kasse. Die Mod teilt sie auf: Baukosten (`ProposalData.costs` aus dem Bau-Ereignis) und Fahrzeugkäufe bekommt, wer gebaut/gekauft hat; das laufende Ergebnis wird nach Liniengewinn bzw. Anzahl Fahrzeugen verteilt.
+- **Gemeinsame Kasse:** Jeder PC führt dieselben Bauten und Käufe aus und bezahlt sie deshalb auch – die Kasse läuft auf allen PCs gleich. Kleine Unterschiede bei den Einnahmen (eigene Simulation) gleicht der Welt-Abgleich aus.
+- **Welt-Abgleich:** Der Gastgeber pausiert, speichert `lanmp_sync`, die Bridge überträgt die Datei, die Mitspieler laden sie, danach geht es im Lockstep weiter. Das passiert beim Start, beim Beitreten, nach Geländeformung, regelmäßig und bei erkanntem Desync.
 - **Mod-Zustand im Spielstand:** über das Game-Script-State-API (`state:set`, Ereignis `lanmpPersist`), damit nach dem Laden klar ist, welche Aktionen schon enthalten sind.
 
 Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
@@ -122,13 +128,14 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 
 | Bereich | Stand |
 |---|---|
-| LAN-Bridge (Verbindung, Suche, Lobby im Browser, Spielstand-Übertragung, Reihenfolge, Eigentumsprüfung, Desync-Vergleich) | fertig, getestet |
-| Mod-Logik (Bau-Abgleich inkl. Signale/Wegpunkte/Assets/Ausbau/Brücken/Tunnel, Fuhrpark/Linien, Eigentum, Firmenkassen, Lockstep, Tempo, Prüfsummen, Anwesenheit) | fertig, mit simulierter Welt getestet |
+| LAN-Bridge (Verbindung, Suche, Lobby im Browser, Spielstand-Übertragung, Reihenfolge, Welt-Abgleich, Desync-Vergleich) | fertig, getestet |
+| Mod-Logik (Bau-Abgleich inkl. Signale/Wegpunkte/Assets/Ausbau/Brücken/Tunnel, Fuhrpark/Linien des gemeinsamen Unternehmens, Gelände → Abgleich, Lockstep, Tempo, Prüfsummen, Anwesenheit) | fertig, mit simulierter Welt getestet |
 | Spiel-Adapter `content/lanmp/game_api.lua` | nur dokumentierte Aufrufe; **im echten Spiel noch nicht erprobt**. Alles Spielspezifische steckt in dieser Datei. Der Knopf *Diagnose* zeigt, welche Aufrufe im Spiel fehlschlagen. |
-| Geländeformung | kein Befehl in der Referenz → nur über *Karte neu abgleichen* vom Gastgeber |
+| Geländeformung | kein Befehl für einzelne Höhen in der Referenz → automatischer Karten-Abgleich; formen kann nur der Gastgeber |
+| Einwohner, Städte, Industrie, Fracht | simuliert jeder PC selbst, werden nicht laufend verglichen → gleich nach jedem Welt-Abgleich (Standard alle 30 min), dazwischen kleine Abweichungen möglich |
 | Fahrzeugpositionen | werden nicht direkt übertragen (die Referenz bietet kein „Fahrzeug versetzen“). Die Desync-Prüfung erkennt auseinanderlaufende Fahrzeuge und synchronisiert neu. |
 | Gleichzeitiges Bauen am selben Fleck | kann kollidieren → Fehlermeldung bzw. Desync → automatischer Resync |
-| Firmenkassen | Näherung; das Spiel blockiert Bauen nur, wenn die *gemeinsame* Kasse leer ist |
+| Kasse | eine gemeinsame; Einnahmen können zwischen zwei Abgleichen leicht abweichen |
 | Mehr als 2 Spieler | vorgesehen (bis 8 Farben), getestet ist der Ablauf mit 2 |
 
 **Was die Referenz offenlässt (im Spiel zu prüfen, im Code mit `OFFEN:` markiert):**
@@ -157,13 +164,13 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 ./run_tests.sh
 ```
 
-- `tests/lua/test_units.lua` – Mod-Logik mit simulierter Welt (JSON, Bau-Abgleich, Abriss, Bahnhofsausbau, Signale/Wegpunkte, Oberleitung, Assets, Fuhrpark, Eigentumsschutz, Kassen, Lockstep, Tempo, Austausch über Userdata).
-- `tests/lua/test_gamescript.lua` – lädt das echte Game-Script (`.gs.lua` / `.script.lua`) gegen strenge Stubs der dokumentierten API: Ereignis-Abo, Zustand im Spielstand, `probe`, Bau-Ereignis, Fensterdaten.
+- `tests/lua/test_units.lua` – Mod-Logik mit simulierter Welt (JSON, Bau-Abgleich, Abriss, Bahnhofsausbau, Signale/Wegpunkte, Oberleitung, Assets, Fuhrpark des gemeinsamen Unternehmens, Netzwerk-IDs, gleichzeitiges Bauen, Gelände → Abgleich, Lockstep, Tempo, Austausch über Userdata).
+- `tests/lua/test_gamescript.lua` – lädt das echte Game-Script (`.gs.lua` / `.script.lua`) gegen strenge Stubs der dokumentierten API: Ereignis-Abo, Zustand im Spielstand, `probe`, Bau-Ereignis, Fensterdaten, Erkennung reiner Geländeformung.
 - `tests/lua/test_ui.lua` – rendert Spielleiste und Fenster (React-Rezepte) gegen Attrappen: Öffnen/Schließen, Knöpfe, Chat, Diagnose.
-- `tests/python/test_core.py` – Gastgeber-Logik (Lobby, Bereit/Start, Drop-in, Reihenfolge, Ablehnungen, Rückstand, Neuladen, Desync-Erkennung).
+- `tests/python/test_core.py` – Gastgeber-Logik (Lobby, gemeinsames Unternehmen, Bereit/Start, Drop-in, Reihenfolge, Rückstand inkl. eigener Aktionen nach dem Speichern, Welt-Abgleich, Neuladen, Desync-Erkennung).
 - `tests/python/test_exchange.py` – Lesen/Schreiben der Userdata-Tabellen (Lua-Tabellen-Parser, Format aus `probe`, halb geschriebene Dateien, Spielstand-Suche).
 - `tests/python/test_mod_rules.py` – Mod-Regeln: Längen in `modinfo.json`, Dateinamen klein, UTF-8 ohne BOM, keine Skripte im Mod-Ordner, Lua-Syntax, keine globalen Variablen.
-- `tests/python/test_e2e.py` – **komplette Sitzung**: zwei echte Bridges über TCP + zwei simulierte Spieler mit der echten Mod-Logik: Lobby, Start, Spielstand-Übertragung, gemeinsames Bauen, eigene Fahrzeuge/Linien, Eigentumsschutz, Kassen, Anwesenheit, Lockstep, Tempo-Wunsch, Gelände → Hinweis auf Abgleich, künstlicher Desync → automatische Neusynchronisation.
+- `tests/python/test_e2e.py` – **komplette Sitzung**: zwei echte Bridges über TCP + zwei simulierte Spieler mit der echten Mod-Logik: Lobby mit Unternehmensname, Start, Spielstand-Übertragung, gemeinsames Bauen, gemeinsames Unternehmen (Gastgeber stellt den Bus des Mitspielers um), Anwesenheit, Lockstep, Tempo-Wunsch, Gelände → automatischer Karten-Abgleich, künstlicher Desync → automatische Neusynchronisation.
 
 Benötigt: Python 3.8+, Lua 5.1 (oder LuaJIT).
 

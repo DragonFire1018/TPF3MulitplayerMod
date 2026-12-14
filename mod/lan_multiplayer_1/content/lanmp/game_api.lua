@@ -850,10 +850,30 @@ end
 -- Geländeänderung im Vorschlag? (Proposal.terrain.baseHeightMod: GridVec2f)
 -- Ein Befehl, um Höhen direkt zu setzen, ist nicht dokumentiert. Gelände
 -- erreicht die Mitspieler deshalb über den Kartenabgleich.
+-- Reine Geländeformung: Der Vorschlag (api.type.Proposal) ändert Höhen
+-- (terrain.baseHeightMod, ein GridVec2f), baut aber nichts. Gleise, Straßen und
+-- Bahnhöfe formen beim Bau ebenfalls Gelände – das entsteht beim Mitspieler
+-- durch denselben Bau von selbst und zählt hier nicht.
+local function count(list)
+  if list == nil then return 0 end
+  local ok, n = pcall(function() return #list end)
+  if ok and type(n) == "number" then return n end
+  local c = 0
+  pcall(function() for _ in pairs(list) do c = c + 1 end end)
+  return c
+end
+
 function A.isTerrainChange(param)
   local ok, r = pcall(function()
-    local g = param.proposal.terrain.baseHeightMod
-    return g.width > 0 and g.height > 0
+    local p = param.proposal
+    local g = p.terrain.baseHeightMod
+    if not (g.width > 0 and g.height > 0) then return false end
+    local sp = p.proposal     -- StreetProposal
+    local builds = count(p.toAdd) + count(p.toRemove)
+    if sp then
+      builds = builds + count(sp.addedSegments) + count(sp.removedSegments) + count(sp.edgeObjectsToAdd)
+    end
+    return builds == 0
   end)
   return ok and r or false
 end
