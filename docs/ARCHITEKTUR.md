@@ -11,6 +11,7 @@ Variablen (außer `data` in Ressourcen-Dateien), Dateinamen klein, UTF-8 ohne BO
 lan_multiplayer_1/
   mod.json                               modId, revision, severity, Skript-Felder als Objekte
   _metadata/modinfo.json                 Name (≤32), Kurzbeschreibung (≤100), Beschreibung, Autor, Tags
+  lanmp/liesmich.txt                     mitgelieferter Austauschordner (Ausweichordner 2, siehe unten)
   content/lanmp/
     lan_multiplayer.gs.lua               Game-Script-Ressource: data() mit den vier Skript-Verweisen
     lan_multiplayer.script.lua           update / handleEvent / guiUpdate / guiHandleEvent
@@ -38,7 +39,7 @@ Module werden mit `require "/lanmp/x.lua"` geladen (Pfad relativ zum `content`-O
 | `bridge/tpf3mp/net.py` | TCP-Server/-Client, Spielstand-Übertragung, Browser-Lobby (HTTP auf 127.0.0.1:47880). |
 | `bridge/tpf3mp/exchange.py` | Gegenstück zu `exchange.lua`. |
 | `bridge/tpf3mp/luatable.py` | Liest/schreibt die Lua-Tabellen-Dateien von `app.saveUserdata`. |
-| `bridge/tpf3mp/paths.py` | Sucht Userdata-Ordner (über `lanmp/probe`) und Spielstand-Ordner. |
+| `bridge/tpf3mp/paths.py` | Sucht Userdata-Ordner (über die `probe` in einem der Austauschordner) und Spielstand-Ordner. |
 | `bridge/tpf3mp/discovery.py` | UDP-Suche im LAN. |
 | `bridge/tpf3mp/lobby.html` | Lobby-Oberfläche im Browser. |
 
@@ -88,10 +89,23 @@ Karte daher (Ablauf wie beim Beitreten, siehe unten):
 
 ## Datei-Austausch Mod ↔ Bridge
 
-Ordner `<Userdata>/lanmp/`, jede Datei eine Lua-Tabelle (von `app.saveUserdata` geschrieben bzw.
-im selben Format von der Bridge), Nutzlast im Feld `json`:
+Jede Datei ist eine Lua-Tabelle (von `app.saveUserdata` geschrieben bzw. im selben Format von der
+Bridge), Nutzlast im Feld `json`. Welche Ordner `app.saveUserdata` annimmt, sagt die Referenz nicht
+(„a folder in the userdata directory“); im Spiel (0.5.5) meldete es für `lanmp` „The directory you
+trying to access is not available or invalid“, obwohl der Ordner existierte. Die Mod probiert deshalb
+der Reihe nach (`Exchange.DIRS` bzw. `paths.EXCHANGE_SLOTS`) und bleibt beim ersten, der klappt:
 
-- `probe` – Mod → Bridge: Mod-Version, `userDataFolder`, Spielstandnamen. Dient der Bridge zugleich
+| Ordner (relativ zu `<Userdata>`) | Datei-Präfix | Herkunft |
+|---|---|---|
+| `lanmp` | – | legt die Bridge an |
+| `mods/lan_multiplayer_1/lanmp` | – | liegt der Mod bei |
+| `mod_presets` | `lanmp_` | Ordner des Spiels für Mod-Voreinstellungen (dafür ist `saveUserdata` gedacht) |
+
+Die Mod nennt den gewählten Ordner in `probe` (`exchangeDir`). Die Bridge schaut in alle drei, nimmt
+den mit der frischesten `probe` und wechselt (neue Epoche, Status im alten Ordner gelöscht), sobald
+die Mod anderswo schreibt. In `mod_presets` fasst sie nur Dateien mit Präfix `lanmp_` an.
+
+- `probe` – Mod → Bridge: Mod-Version, `userDataFolder`, `exchangeDir`, Spielstandnamen. Dient der Bridge zugleich
   als **Formatvorlage**: Text vor/nach der Tabelle und Dateiendung übernimmt sie von hier, statt sie anzunehmen.
 - `status` – Bridge → Mod, atomar ersetzt: `epoch`, `ts`, `inSeq`, `role`, `playerId`, `players[]`, `connected`, `sessionToken`, `lobbyStarted`.
 - `in_<epoch>_<n>` – Bridge → Mod, fortlaufend; die Mod liest bis `status.inSeq` und löscht gelesene Dateien.

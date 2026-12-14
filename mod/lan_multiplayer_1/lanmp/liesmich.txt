@@ -1,0 +1,6 @@
+Austauschordner der LAN-Multiplayer-Mod (bitte nicht loeschen).
+
+Die Mod schreibt hier mit app.saveUserdata kleine Nachrichten-Dateien fuer die
+LAN-Bridge (probe, status, in_..., out_...), falls der Ordner "lanmp" direkt im
+Userdata-Ordner fehlt. app.saveUserdata legt selbst keine Ordner an - deshalb
+bringt die Mod diesen Ordner mit.
