@@ -7,4 +7,5 @@ LUA=$(command -v lua5.1 || command -v luajit || command -v lua)
 "$LUA" tests/lua/test_units.lua
 "$LUA" tests/lua/test_gamescript.lua
 "$LUA" tests/lua/test_ui.lua
+"$LUA" tests/lua/test_references.lua
 python3 -m unittest discover -s tests/python -p 'test_*.py' -v
