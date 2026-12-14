@@ -134,11 +134,11 @@ view.role = "client"
 for _, fn in pairs(timers) do fn() end
 ok(#buttons(entry(), "Determinismus-Test") == 0, "kein Testknopf beim Mitspieler")
 
-view = { bridge = false, userDataFolder = "C:/ud" }
+view = { bridge = false, userDataFolder = "C:/ud", exchangeDir = "mod_presets" }
 for _, fn in pairs(timers) do fn() end -- Zeitgeber holt die neue Ansicht
 win = entry()
 t = texts(win)
-ok(t:find("Bridge nicht verbunden", 1, true) and t:find("C:/ud/lanmp", 1, true), "ohne Bridge: Austauschordner")
+ok(t:find("Bridge nicht verbunden", 1, true) and t:find("C:/ud/mod_presets", 1, true), "ohne Bridge: Austauschordner")
 ok(#buttons(win, "Diagnose") == 1, "Diagnose auch ohne Bridge")
 
 toggle(win).onClick()
@@ -156,7 +156,7 @@ handlers.lanmpView("lanmpView", { bridge = true, started = true, lobbyStarted = 
 ok(toggle(entry()).content.text == "LAN-MP: 1 Spieler", "Daten per fireReactEvent kommen an")
 handlers.lanmpView("lanmpView", { bridge = false, exchangeOk = false, probeError = "not available", uiEvents = 0 })
 win = entry()
-ok(toggle(win).content.text == "LAN-MP: Ordner lanmp nicht beschreibbar – Bridge starten", "fehlender Ordner lanmp")
+ok(toggle(win).content.text == "LAN-MP: kein Austauschordner beschreibbar (siehe Tafel)", "kein Austauschordner")
 toggle(win).onClick()
 t = texts(entry())
 ok(t:find("Schreiben dort: not available", 1, true) and t:find("Ereignisse der Leiste beim Game-Script: 0", 1, true),

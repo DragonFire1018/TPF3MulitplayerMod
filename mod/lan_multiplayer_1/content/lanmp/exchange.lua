@@ -7,9 +7,23 @@
 --   app.loadUserdata(directory, fileName) -> table
 --   app.removeUserdata(directory, fileName)
 --
--- Alle Dateien liegen im Unterordner "lanmp" des Userdata-Ordners
--- (app.getUserDataFolder()). Inhalt jeder Datei ist eine Tabelle, deren Feld
--- "json" die eigentlichen Nachrichten als JSON-Text enthält:
+-- Alle Dateien liegen in einem Unterordner des Userdata-Ordners
+-- (app.getUserDataFolder()). Welche Ordner app.saveUserdata annimmt, sagt die
+-- Referenz nicht ("a folder in the userdata directory"). Im Spiel (0.5.5)
+-- meldete es für "lanmp" auch dann "The directory you trying to access is
+-- not available or invalid", als der Ordner schon existierte. Die Mod
+-- probiert deshalb der Reihe nach (Exchange.DIRS):
+--
+--   lanmp                          eigener Ordner (legt die Bridge an)
+--   mods/lan_multiplayer_1/lanmp   bringt die Mod selbst mit
+--   mod_presets                    Ordner des Spiels für Mod-Voreinstellungen
+--                                  (dafür ist saveUserdata gedacht); Dateien
+--                                  dort mit Präfix "lanmp_"
+--
+-- und bleibt beim ersten, in den sie schreiben kann. Welcher das ist, steht
+-- in "probe"; die Bridge schaut in alle und folgt der frischesten probe.
+-- Inhalt jeder Datei ist eine Tabelle, deren Feld "json" die eigentlichen
+-- Nachrichten als JSON-Text enthält:
 --
 --   probe                  Mod -> Bridge: Kennung, Userdata-Ordner, Spielstandnamen
 --   status                 Bridge -> Mod: Rolle, Spieler, Epoche, Zeitstempel, inSeq
@@ -28,18 +42,47 @@ local json = require "/lanmp/json.lua"
 local Exchange = {}
 Exchange.__index = Exchange
 Exchange.DIR = "lanmp"
+Exchange.DIRS = {
+  { dir = "lanmp", prefix = "" },
+  { dir = "mods/lan_multiplayer_1/lanmp", prefix = "" },
+  { dir = "mod_presets", prefix = "lanmp_" },
+}
 
-function Exchange.appBackend(dir)
-  dir = dir or Exchange.DIR
-  return {
-    save = function(name, tbl) app.saveUserdata(dir, name, tbl) end,
-    load = function(name)
-      local ok, t = pcall(app.loadUserdata, dir, name)
-      if ok and type(t) == "table" then return t end
-      return nil
-    end,
-    remove = function(name) pcall(app.removeUserdata, dir, name) end,
-  }
+-- Userdata-Zugriff über app. dirs: Liste wie Exchange.DIRS (Standard) oder
+-- ein einzelner Ordnername. Bis das erste Schreiben klappt, ist kein Ordner
+-- gewählt: save() probiert dann alle und meldet bei Misserfolg die Fehler
+-- aller Ordner. backend.dir() nennt den gewählten Ordner (oder nil).
+function Exchange.appBackend(dirs)
+  if type(dirs) == "string" then dirs = { { dir = dirs, prefix = "" } } end
+  dirs = dirs or Exchange.DIRS
+  local chosen = #dirs == 1 and dirs[1] or nil
+  local b = {}
+  function b.dir() return chosen and chosen.dir or nil end
+  function b.save(name, tbl)
+    if chosen then return app.saveUserdata(chosen.dir, chosen.prefix .. name, tbl) end
+    local errs = {}
+    for _, d in ipairs(dirs) do
+      local ok, err = pcall(app.saveUserdata, d.dir, d.prefix .. name, tbl)
+      if ok then chosen = d; return end
+      errs[#errs + 1] = d.dir .. ": " .. tostring(err)
+    end
+    error(table.concat(errs, " | "), 0)
+  end
+  function b.load(name)
+    if not chosen then return nil end
+    local ok, t = pcall(app.loadUserdata, chosen.dir, chosen.prefix .. name)
+    if ok and type(t) == "table" then return t end
+    return nil
+  end
+  function b.remove(name)
+    if chosen then pcall(app.removeUserdata, chosen.dir, chosen.prefix .. name) end
+  end
+  return b
+end
+
+-- Gewählter Austauschordner (relativ zum Userdata-Ordner) oder nil
+function Exchange:dir()
+  return self.backend.dir and self.backend.dir() or nil
 end
 
 function Exchange.new(backend, instance)
@@ -68,8 +111,17 @@ end
 -- Kennung für die Bridge: daran erkennt sie den Austauschordner und das
 -- Dateiformat von app.saveUserdata.
 function Exchange:writeProbe(info)
+  info = info or {}
+  local before = self:dir()
+  info.exchangeDir = before
   local ok, err = pcall(self.backend.save, "probe",
-    { lanmp = "probe", inst = self.inst, json = json.encode(info or {}) })
+    { lanmp = "probe", inst = self.inst, json = json.encode(info) })
+  -- der Ordner steht erst nach dem ersten Schreiben fest: nachtragen
+  if ok and not before and self:dir() then
+    info.exchangeDir = self:dir()
+    ok, err = pcall(self.backend.save, "probe",
+      { lanmp = "probe", inst = self.inst, json = json.encode(info) })
+  end
   if not ok then
     self.errors = self.errors + 1
     self.lastError = tostring(err)

@@ -52,7 +52,7 @@ Ein neuer Release entsteht automatisch, sobald ein Pull Request in `main` gemerg
 4. Windows-Firewall: Beim ersten Start der Bridge den Zugriff für **private Netzwerke** erlauben
    (TCP-Port 47800, UDP-Port 47801). Die Browser-Lobby (Port 47880) ist nur auf dem eigenen PC erreichbar.
 
-**Reihenfolge:** egal. Mod und Bridge tauschen sich über den Unterordner `lanmp` im Userdata-Ordner des Spiels aus (`…\3493540\local\lanmp`). Diesen Ordner legt die **Bridge** an: `app.saveUserdata` legt keine Ordner an, sondern meldet „The directory you trying to access is not available or invalid“ (im Spiel-Log von 0.5.4 gesehen). Läuft das Spiel schon, versucht die Mod es alle 3 Sekunden erneut und schreibt dort eine Datei `probe` mit dem Ordnerpfad und den Namen der vorhandenen Spielstände. Daran erkennt die Bridge das Dateiformat und den Spielstand-Ordner.
+**Reihenfolge:** egal. Mod und Bridge tauschen sich über kleine Dateien im Userdata-Ordner des Spiels aus. Welche Ordner das Spiel dafür zulässt, verrät die Scripting-Referenz nicht: In 0.5.5 lehnte `app.saveUserdata` den Ordner `…\local\lanmp` ab („The directory you trying to access is not available or invalid“), obwohl er existierte. Seit 0.5.6 probiert die Mod der Reihe nach `…\local\lanmp`, den mitgelieferten Ordner `…\local\mods\lan_multiplayer_1\lanmp` und `…\local\mod_presets` (dort mit `lanmp_` vor jedem Dateinamen) und bleibt beim ersten, der klappt. Welcher das ist, zeigt die Tafel „LAN Multiplayer“ als „Austauschordner“. Die Bridge schaut in alle drei und folgt der Mod. Dort schreibt die Mod eine Datei `probe` mit dem Ordnerpfad und den Namen der vorhandenen Spielstände; daran erkennt die Bridge das Dateiformat und den Spielstand-Ordner. Klappt keiner, versucht die Mod es alle 3 Sekunden erneut.
 
 Bei mehreren Steam-Konten nimmt sie das Konto, in dem die Mod unter `mods\lan_multiplayer_1` liegt.
 
@@ -78,13 +78,13 @@ Den Ordner zeigt auch die Tafel „LAN Multiplayer“ im Spiel an.
 Dafür braucht es keinen Mitspieler: Spiel mit Mod laden, `LAN-MP Gastgeber.bat` starten, dann:
 
 1. **Spielleiste im Spiel:** nach wenigen Sekunden „LAN-MP: Lobby“ (vor *Spiel starten*) bzw. „LAN-MP: 1 Spieler“ (danach). Andere Anzeigen:
-   - „Ordner lanmp nicht beschreibbar – Bridge starten“: die Bridge läuft nicht oder schaut in einen anderen Userdata-Ordner (sie zeigt ihren beim Start als `Userdata:` an).
+   - „kein Austauschordner beschreibbar“: das Spiel hat keinen der drei Ordner angenommen. Die Tafel nennt unter „Schreiben dort“ die Fehlermeldung je Ordner – bitte die Zeile `[LAN-MP] Kann in keinen Austauschordner schreiben …` aus dem Spiel-Log melden.
    - „Bridge nicht verbunden“: die Mod kann schreiben, aber keine Bridge antwortet.
    - „keine Daten vom Game-Script“: das Game-Script der Mod läuft nicht. Steht im Spiel-Log eine Zeile mit `[LAN-MP]`?
-2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.5“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
-3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.5) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
-4. **Ordner `…\local\lanmp`:** dort liegen `probe.lua`, `status.lua` und kurzlebige `in_…`/`out_…`-Dateien.
-5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.5 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
+2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.6“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
+3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.6) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
+4. **Austauschordner** (siehe Tafel, z.B. `…\local\mod_presets`): dort liegen `probe.lua`, `status.lua` und kurzlebige `in_…`/`out_…`-Dateien (in `mod_presets` jeweils mit `lanmp_` davor). Die Bridge meldet im Konsolenfenster „Die Mod schreibt in …“, wenn sie dorthin wechselt.
+5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.6 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
 
 Was sich allein **nicht** prüfen lässt: das Übertragen von Bauten an andere PCs, den Karten-Abgleich und den Determinismus-Test. Dafür braucht es mindestens einen Mitspieler.
 
@@ -188,6 +188,7 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 - Fahrtrichtung von Signalen (nur über die Kantenrichtung abgeleitet).
 - Ob vom Spieler gesetzte Assets einen Besitzer tragen (sonst werden sie nicht als „vom Spieler gebaut“ erkannt).
 - Ob `app` (Speichern/Laden, Userdata) im GUI-Teil des Game-Scripts verfügbar ist, und das genaue Dateiformat von `app.saveUserdata` (die Bridge liest es aus `probe`, statt es anzunehmen).
+- Welche Ordner `app.saveUserdata` annimmt. Bestätigt (0.5.5): nicht `lanmp`, auch wenn er existiert. Die Mod probiert seit 0.5.6 zusätzlich `mods/lan_multiplayer_1/lanmp` und `mod_presets`; welcher klappt, steht in der Tafel und im Spiel-Log.
 - Ob `api.gui.fireGuiScriptEvent` Tabellen als Rückgabewert durchreicht. Im Spiel (0.5.4) kam so nichts an („LAN-MP: lädt“). Seit 0.5.5 schickt das Game-Script die Daten zusätzlich alle 0,5 s mit `api.gui.fireReactEvent` an die Spielleiste. Die Tafel zeigt, wie viele Ereignisse der Leiste beim Game-Script ankommen. Bleibt die Zahl bei 0, erreichen auch die Knöpfe das Game-Script nicht.
 - Eigene Fenster: Ein Plugin am `::ModEntryPointExtension` muss ein Layout liefern („Recipe child must be a layout“, v0.5.1), und ein leeres `FloatingLayout` dort ließ das Spiel abstürzen (v0.5.2). Die Tafel „LAN Multiplayer“ klappt deshalb direkt in der Spielleiste auf; offen ist, wie viel Platz die Spielleiste ihr lässt.
 - `mod.json`: Das Spiel-Log meldet beim Durchsuchen der Mods „Failed to parse mod.json (mod will be skipped) … Value is not an object“, lädt die Mod danach aber trotzdem („Active mods: lan_multiplayer_1 (rev. 5)“). Die Meldung kam bisher mit drei Varianten der Datei: mit `""` in den Skript-Feldern (bis 0.5.0), ganz ohne diese Felder (0.5.1/0.5.2) und im Aufbau der mitgelieferten `urbangames_no_costs`-Mod (seit 0.5.3). Ihre Ursache ist offen. Möglich ist eine zweite, veraltete Kopie der Mod.
@@ -197,7 +198,8 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 
 ## Fehlerbehebung
 
-- **„LAN-MP: Ordner lanmp nicht beschreibbar – Bridge starten“** → Bridge starten. Sie legt `…\local\lanmp` an, die Mod merkt das nach spätestens 3 Sekunden. Hilft das nicht: Zeigt die Bridge unter `Userdata:` denselben Ordner an, den die Tafel als „Austauschordner“ nennt? Notfalls den Ordner `lanmp` von Hand anlegen.
+- **„LAN-MP: kein Austauschordner beschreibbar“** → Das Spiel nimmt keinen der drei Austauschordner an (`lanmp`, `mods\lan_multiplayer_1\lanmp`, `mod_presets`). Prüfen, ob der Mod-Ordner den Unterordner `lanmp` enthält (er gehört zur Mod), und die Zeile `[LAN-MP] Kann in keinen Austauschordner schreiben …` aus dem Spiel-Log melden.
+- **Einträge `lanmp_…` bei den Mod-Voreinstellungen** → Schreibt die Mod in `mod_presets`, können ihre Dateien (`lanmp_probe`, `lanmp_status`) in der Liste der Mod-Voreinstellungen auftauchen. Nicht laden; sie lassen sich bei geschlossenem Spiel gefahrlos löschen.
 - **„LAN-MP: lädt …“ bzw. „keine Daten vom Game-Script“** → Das Game-Script der Mod antwortet nicht. Das Spiel-Log auf Zeilen mit `[LAN-MP]` durchsehen.
 - **„LAN-MP: Bridge nicht verbunden“** in der Spielleiste → Bridge auf diesem PC starten; zeigt sie keinen Austauschordner an, den Ordner, der in der Tafel als „Austauschordner“ steht (ohne `/lanmp`), in `LAN-MP Einstellungen.txt` bei `userdata =` eintragen.
 - **„TF3-Userdata-Ordner nicht gefunden“** beim Start der Bridge → siehe oben: Ordner in `LAN-MP Einstellungen.txt` eintragen. (Bis 0.5.3 fand die Bridge den Ordner nicht, wenn Steam doppelt erkannt wurde – über die Registry und über „Programme (x86)“ mit anderer Schreibweise.)

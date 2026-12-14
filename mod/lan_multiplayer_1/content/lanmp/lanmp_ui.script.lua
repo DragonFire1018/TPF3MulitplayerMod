@@ -85,7 +85,7 @@ local function statusLine(v, noData)
 		return noData and "LAN-MP: keine Daten vom Game-Script" or "LAN-MP: lädt …"
 	end
 	if v.failed then return "LAN-MP: Start fehlgeschlagen (siehe Spiel-Log)" end
-	if v.exchangeOk == false then return "LAN-MP: Ordner lanmp nicht beschreibbar – Bridge starten" end
+	if v.exchangeOk == false then return "LAN-MP: kein Austauschordner beschreibbar (siehe Tafel)" end
 	if not v.bridge then return v.starting and "LAN-MP: startet …" or "LAN-MP: Bridge nicht verbunden" end
 	if not v.started then return "LAN-MP: verbinde …" end
 	if not v.lobbyStarted then return "LAN-MP: Lobby" end
@@ -179,7 +179,8 @@ local function windowContent(v, diag, onDiag, noData)
 		}
 	else
 		if v and v.userDataFolder then
-			children[#children + 1] = text("Austauschordner: " .. v.userDataFolder .. "/lanmp", "folder")
+			children[#children + 1] = text("Austauschordner: " .. v.userDataFolder .. "/"
+				.. (v.exchangeDir or "(noch keiner)"), "folder")
 		end
 		if v and v.probeError then
 			children[#children + 1] = text("Schreiben dort: " .. tostring(v.probeError), "probeErr")
