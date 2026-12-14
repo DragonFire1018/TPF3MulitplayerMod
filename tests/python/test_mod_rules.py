@@ -28,6 +28,10 @@ class ModRulesTest(unittest.TestCase):
         self.assertEqual(mod["modId"], os.path.basename(MOD))
         self.assertRegex(mod["modId"], r"^[a-z0-9_]+$")
         self.assertIn(mod["severityRemove"], ("None", "Warning", "Critical"))
+        # null-Werte und leere Skript-Felder lädt das Spiel nicht
+        self.assertEqual(sorted(mod), sorted(["modId", "revision", "severityAdd", "severityRemove",
+                                              "cosmetic", "visible"]))
+        self.assertFalse([k for k, v in mod.items() if v is None or v == ""])
         with open(os.path.join(MOD, "_metadata", "modinfo.json"), encoding="utf-8") as f:
             info = json.load(f)
         for loc in [info] + list(info.get("localization", {}).values()):
