@@ -952,6 +952,10 @@ class StepLockstepTest(unittest.TestCase):
         self.assertEqual(self.core.desyncs, 0)
         # Nicht lesbare Kasse: keine Buchung
         self.assertEqual(check(125, "?: Fehler"), [])
+        # eine Seite meldet Kasse 0 (Lesefehler im Spiel gesehen): nicht den
+        # ganzen Betrag buchen
+        self.assertEqual(check(150, "0"), [])
+        self.assertEqual(self.core.step_stats["moneyUnread"], 1)
 
     def test_det_flags_go_into_the_save(self):
         core = HostCore("Anna", players_file=os.path.join(self.tmp, "p3.json"), clock=self.clock,

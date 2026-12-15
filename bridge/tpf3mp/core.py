@@ -1617,6 +1617,12 @@ class HostCore:
         om = num((other.get("fp") or {}).get("money"))
         if hm is None or om is None:
             return None
+        if (hm == 0) != (om == 0):
+            # Im Spiel gesehen (0.5.16): eine Seite meldete einmal Kasse 0,
+            # die andere 19,5 Mio. – ein Lesefehler, keine echte Abweichung;
+            # eine Buchung über den ganzen Betrag würde die Kasse verdoppeln.
+            self.step_stats["moneyUnread"] = self.step_stats.get("moneyUnread", 0) + 1
+            return None
         delta = int(round(hm - om - (num(other.get("moneyPending")) or 0)))
         if delta == 0:
             return None

@@ -107,6 +107,30 @@ end
 
 local function player() return api.engine.util.getPlayer() end
 
+-- Befehl schicken. Im Spiel gesehen (0.5.16): Im update() des Game-Scripts
+-- (Simulationsschritt) lehnt sendCommand einen Rückruf ab – "Callbacks are
+-- currently disallowed" – und führt den Befehl dann NICHT aus (die Kasse des
+-- Mitspielers blieb unverändert, das Gleis fehlte). Laut Referenz wirkt ein
+-- Befehl im Engine-Zustand sofort; dann geht es auch ohne Rückruf.
+-- cb(data, success, resultEntities, unbestätigt): ohne Rückruf ist der Erfolg
+-- nicht gemeldet (unbestätigt = true); data ist dann nil.
+-- OFFEN: dass sendCommand ohne Rückruf an dieser Stelle erlaubt ist, steht
+-- nicht in der Referenz; die Meldung nennt nur Rückrufe.
+local CB_BLOCKED = "Callbacks are currently disallowed"
+local callbacksBlocked = false      -- je Lua-Zustand; wird bei Bedarf neu erkannt
+local function send(cmd, cb)
+  if cb and not callbacksBlocked then
+    local ok, err = pcall(api.cmd.sendCommand, cmd, cb)
+    if ok then return end
+    if not tostring(err):find(CB_BLOCKED, 1, true) then error(err, 0) end
+    callbacksBlocked = true
+    note("sendOhneRueckruf", true)
+  end
+  api.cmd.sendCommand(cmd)
+  if cb then cb(nil, true, nil, true) end
+end
+A.callbacksBlocked = function() return callbacksBlocked end
+
 -- Zeit ----------------------------------------------------------------------------
 
 -- "Get seconds since application start. Only available in GUI thread."
@@ -164,7 +188,7 @@ function A.bookMoney(amount, cb)
     e.amount = math.floor(amount + 0.5)
     e.time = -1
     e.category.type = api.type.JournalEntry.Type.OTHER
-    api.cmd.sendCommand(api.cmd.makeJournalBookAssetCmd(player(), e), function(_, success)
+    send(api.cmd.makeJournalBookAssetCmd(player(), e), function(_, success)
       if cb then cb(success and true or false) end
     end)
     return true
@@ -725,7 +749,7 @@ function A.applyBuild(op, cb)
           if idMode ~= mode then note("buildIdMode:" .. mode, true) end
           if ctxMode ~= cm then note("buildContext:" .. cm, true) end
           idMode, ctxMode = mode, cm
-          api.cmd.sendCommand(cmd, function(_, success)
+          send(cmd, function(_, success)
             if success then cb(true) else cb(false, "Bauvorschlag abgelehnt") end
           end)
           return
@@ -752,6 +776,22 @@ local function vehicleModels(tvc)
     }
   end
   return models
+end
+
+local function idSet(ids)
+  local r = {}
+  for _, id in ipairs(ids or {}) do r[id] = true end
+  return r
+end
+
+-- neueste (größte) ID aus ids, die in before (idSet) fehlt; ohne before: nil
+local function newEntity(before, ids)
+  if not before then return nil end
+  local best = nil
+  for _, id in ipairs(ids or {}) do
+    if not before[id] and (best == nil or id > best) then best = id end
+  end
+  return best
 end
 
 local function myEntities(typ)
@@ -820,7 +860,7 @@ end
 
 local function simpleCmd(name, makeFn, cb)
   local ok, err = pcall(function()
-    api.cmd.sendCommand(makeFn(), function(_, success) cb(success and true or false) end)
+    send(makeFn(), function(_, success) cb(success and true or false) end)
   end)
   note(name, ok, err)
   if not ok then cb(false) end
@@ -831,8 +871,12 @@ function A.buyVehicle(rec, cb)
     local depot = findDepot(rec.pos)
     if not depot then return cb(false) end
     local cmd = api.cmd.makeVehicleBuyCmd(player(), depot, makeVehicleConfig(rec.config))
-    api.cmd.sendCommand(cmd, function(res, success)
+    -- ohne Rückruf (Simulationsschritt) gibt es kein Ergebnis: das neue
+    -- Fahrzeug ist dann das, das vorher noch nicht da war
+    local before = idSet(myEntities("TRANSPORT_VEHICLE"))
+    send(cmd, function(res, success, _, unconfirmed)
       local vid = success and res and res.resultVehicleEntity or nil
+      if unconfirmed then vid = newEntity(before, myEntities("TRANSPORT_VEHICLE")) end
       if vid and rec.name then
         pcall(function() api.cmd.sendCommand(api.cmd.makeEntitySetNameCmd(vid, rec.name)) end)
       end
@@ -940,8 +984,16 @@ end
 function A.createLine(rec, cb)
   local ok, err = pcall(function()
     local cmd = api.cmd.makeLineCreateCmd(rec.name or "Linie", color(rec), player(), makeLine(rec))
-    api.cmd.sendCommand(cmd, function(res, success)
-      cb(success and true or false, success and res and res.resultEntity or nil)
+    local function lines()
+      return list(try("getLinesForPlayer", function()
+        return api.engine.system.lineSystem.getLinesForPlayer(player())
+      end))
+    end
+    local before = idSet(lines())
+    send(cmd, function(res, success, _, unconfirmed)
+      local lid = success and res and res.resultEntity or nil
+      if unconfirmed then lid = newEntity(before, lines()) end
+      cb(success and (lid ~= nil or not unconfirmed), lid)
     end)
   end)
   note("createLine", ok, err)

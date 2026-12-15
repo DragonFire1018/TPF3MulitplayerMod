@@ -320,6 +320,32 @@ GameApi.applyBuild({ consAdd = { { fileName = "station/rail/modular_station.con"
 check(res == true and gotCon and gotCon.params.modules[1004001] ~= nil and gotCon.params.modules["1004001"] == nil
   and gotCon.params.length == 2 and gotCon.fileName == "station/rail/modular_station.con",
   "Bauwerk: Zahlenschlüssel wiederhergestellt, ohne Kontext versucht" .. (resErr and (" – " .. resErr) or ""))
+-- Im Simulationsschritt (update des Game-Scripts) lehnt das Spiel Rückrufe ab
+-- und führt den Befehl dann nicht aus (0.5.16 im Spiel gesehen): ohne Rückruf
+-- nochmal schicken, wirkt im Engine-Zustand sofort
+local origSend = api.cmd.sendCommand
+local sentPlain = {}
+local lineIds = { 3 }
+api.cmd.sendCommand = function(c, cb)
+  if cb then error("[string \"lan_multiplayer_1::/lanmp/game_api.lua\"]:728: Callbacks are currently disallowed") end
+  sentPlain[#sentPlain + 1] = c
+  if c.kind == "lineCreate" then lineIds[#lineIds + 1] = 42 end
+end
+res, resErr = nil, nil
+GameApi.applyBuild({ consAdd = { { fileName = "station/rail/modular_station.con", transf = tf, pos = { x = 50, y = 60, z = 0 },
+  params = { length = 2 } } } }, function(ok, e) res, resErr = ok, e end)
+check(res == true and #sentPlain == 1 and sentPlain[1].kind == "build" and GameApi.callbacksBlocked(),
+  "Rückruf verboten: Bau ohne Rückruf geschickt und als ausgeführt gemeldet" .. (resErr and (" – " .. resErr) or ""))
+local origLines = api.engine.system.lineSystem.getLinesForPlayer
+api.engine.system.lineSystem.getLinesForPlayer = function() return lineIds end
+api.type.Line = { new = function() return {} end }
+api.type.Vec3f = { new = function(x, y, z) return { x, y, z } end }
+api.cmd.makeLineCreateCmd = function() return { kind = "lineCreate" } end
+local gotLine
+GameApi.createLine({ name = "L1", stops = {} }, function(ok, id) res, gotLine = ok, id end)
+check(res == true and gotLine == 42, "Rückruf verboten: neue Linie an der neuen ID erkannt (" .. tostring(gotLine) .. ")")
+api.engine.system.lineSystem.getLinesForPlayer = origLines
+api.cmd.sendCommand = origSend
 api.cmd.makeWorldBuildProposalCmd = function() error("Unknown exception\nstack traceback: …") end
 res, resErr = nil, nil
 GameApi.applyBuild({ consAdd = { { fileName = "depot/x.con", transf = tf, pos = { x = 1, y = 2, z = 0 }, params = { a = 1 } } } },
