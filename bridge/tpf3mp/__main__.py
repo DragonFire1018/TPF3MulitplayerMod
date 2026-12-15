@@ -13,7 +13,7 @@ import sys
 import webbrowser
 
 from . import DEFAULT_PORT, __version__
-from . import paths
+from . import gameinfo, paths
 from .net import DEFAULT_WEB_PORT, ClientRuntime, HostRuntime
 
 
@@ -135,6 +135,9 @@ def main(argv=None):
     print(f"  Austausch:    {exchange_dir}")
     print("                (oder mods\\lan_multiplayer_1\\lanmp bzw. mod_presets – je nachdem, wo die Mod schreiben kann)")
     print(f"  Spielstände:  {save_dir or 'automatisch (über die Spielstandnamen der Mod)'}")
+    game = gameinfo.detect(override=settings.get("spielordner") or None)
+    print(f"  Spiel:        {gameinfo.describe(game) if game.get('dir') else 'Spielordner nicht gefunden – Spielversion/DLCs werden nicht verglichen'}"
+          f"{' (' + game['dir'] + ')' if game.get('dir') else ''}")
     print("  Beenden mit Strg+C\n")
 
     web_port = args.web_port or None
@@ -151,7 +154,8 @@ def main(argv=None):
                          web_port=web_port, world_sync_minutes=args.world_sync,
                          step_mode=args.lockstep or settings.get("lockstep", "").strip().lower() in ("1", "ja", "an", "true"),
                          det_random=settings.get("zufall", "").strip().lower() not in ("aus", "nein", "0", "false"),
-                         det_order=settings.get("reihenfolge", "").strip().lower() in ("sortiert", "ja", "an", "1", "true"))
+                         det_order=settings.get("reihenfolge", "").strip().lower() in ("sortiert", "ja", "an", "1", "true"),
+                         game=game)
         await rt.start()
         if not rt.web and not rt.core.started:
             rt.out("Ohne Browser-Lobby: Spiel wird sofort gestartet.")
@@ -164,7 +168,7 @@ def main(argv=None):
 
     async def run_join():
         rt = ClientRuntime(name, exchange_dir, save_dir, host=args.host, port=args.port, web_port=web_port,
-                           auto_connect=bool(args.host) or not web_port)
+                           auto_connect=bool(args.host) or not web_port, game=game)
 
         async def opener():
             await asyncio.sleep(0.5)

@@ -148,6 +148,11 @@ function modBadge(p) {
   if (p.mod === 'getrennt') return ' <span class="notready" title="Die Mod hat sich über 10 s nicht gemeldet">· Mod antwortet nicht</span>';
   return ' <span class="notready" title="Spiel mit aktivierter Mod starten und einen Spielstand laden">· Mod fehlt</span>';
 }
+// Anderes Spielprogramm oder andere DLCs als beim Gastgeber?
+function gameBadge(p) {
+  if (!p.gameWarn) return '';
+  return ` <span class="notready" title="Mit verschiedenem Spiel laufen die Simulationen auseinander">· ⚠ ${esc(p.gameWarn)}</span>`;
+}
 const same = (a, b) => a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.01);
 
 async function post(name, data) {
@@ -229,7 +234,7 @@ function render() {
   $('players').innerHTML = (S.players || []).map(p => `<tr class="${p.id === S.me ? 'me' : ''}">
     <td><span class="sw" style="background:${css(p.color)}"></span></td>
     <td>${esc(p.name)} <span class="muted">${esc(p.id)}${p.id === 'p1' ? ' · Gastgeber' : ''}</span></td>
-    <td>${esc(p.state)}${p.drift != null ? ` <span class="muted">(Abw. ${Math.round(p.drift)} m)</span>` : ''}${modBadge(p)}</td>
+    <td>${esc(p.state)}${p.drift != null ? ` <span class="muted">(Abw. ${Math.round(p.drift)} m)</span>` : ''}${modBadge(p)}${gameBadge(p)}</td>
     <td>${p.ready ? '<span class="ready">✔ bereit</span>' : '<span class="notready">–</span>'}</td></tr>`).join('');
 
   // Eigene Einstellungen

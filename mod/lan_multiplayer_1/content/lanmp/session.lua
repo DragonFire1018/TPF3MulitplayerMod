@@ -23,7 +23,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.10"
+Session.VERSION = "0.5.11"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -36,6 +36,7 @@ local DETTEST_STEP_TIMEOUT = 300  -- s für einen Debug-Befehl "Simulationsschri
 local DETTEST_WAIT_TIMEOUT = 1800 -- s ohne Startsignal: Test vergessen, normal weiterspielen
 local STEP_TIMEOUT = 60           -- s für die Schritte einer Runde
 local SAVE_PERSIST_TIMEOUT = 5    -- s: so lange auf die Bestätigung des gesicherten Mod-Zustands warten
+local SAVE_APPLY_WAIT = 10        -- s: so lange wartet das Speichern auf eine gerade laufende Fremd-Aktion
 local STEP_SPEED_REPEAT = 1.0     -- s: Tempo-Wunsch höchstens so oft wiederholen
 local STEP_EXCHANGE = 0.05        -- s: Austausch im Schritt-Lockstep (sonst 0,25 / 0,1)
 
@@ -235,6 +236,9 @@ function Session:handle(msg, now)
   elseif t == "step_pause" then
     if self.step then self:log("Schritt-Lockstep: Abgleich (" .. tostring(msg.reason) .. ") – Runden ruhen") end
     self.step = nil
+    -- Mitspieler laden gleich die Karte des Gastgebers: eigene Bauten bis
+    -- dahin gehen verloren (der Gastgeber nimmt im Abgleich keine an)
+    if not self:isHost() then self.syncLosesBuilds = true end
     self.notice = "Karten-Abgleich (" .. tostring(msg.reason) .. ") – bitte nicht bauen, gleich geht es weiter."
   elseif t == "step_load" then
     if self:isHost() and msg.token ~= nil and msg.token == self.loadedToken then
@@ -289,6 +293,17 @@ end
 function Session:doPendingSave(now)
   local ps = self.pendingSave
   if not ps or now < ps.at then return end
+  -- Eine Fremd-Aktion wird gerade angewendet (Befehl unterwegs): erst ihre
+  -- Rückmeldung abwarten, sonst steckt sie halb im Spielstand und der Server
+  -- weiß nicht, ob sie dabei ist.
+  if ps.stage == "capture" and self.current then
+    ps.applyWait = ps.applyWait or now
+    if now - ps.applyWait < SAVE_APPLY_WAIT then return end
+    if not ps.applyWarned then
+      ps.applyWarned = true
+      self:log("Hinweis: eine Bauaktion eines Mitspielers läuft noch – speichere trotzdem.")
+    end
+  end
   for _, d in ipairs(self.dirtyAreas) do d.at = -math.huge end
   local before = self.lseq
   self:captureLocal(now, true)
@@ -323,6 +338,9 @@ function Session:doPendingSave(now)
   self.api.saveGame(ps.name, function(ok)
     if ok then
       self:log("Karte '" .. ps.name .. "' für Mitspieler gespeichert.")
+      -- Schritt-Lockstep: ab jetzt laden alle diesen Stand – was der Gastgeber
+      -- bis zum Rundenbeginn noch baut, ist danach weg
+      if self.stepOn and not self.step then self.syncLosesBuilds = true end
       self.ex:send({ t = "saved", name = ps.name, ok = true })
       self:writeProbe()          -- Spielstandnamen aktualisieren
     else
@@ -407,6 +425,15 @@ function Session:onGuiEvent(id, name, param, now)
   local isBuild = self.api.isBuildEvent and self.api.isBuildEvent(id, name) or name == "builder.proposalApply"
   if name == "builder.proposalCreate" or isBuild then
     self.presence:setLocalTool(id, now)
+  end
+  if isBuild and self.syncLosesBuilds then
+    -- Im Abgleich gebaut: das wird gleich vom geladenen Spielstand überschrieben
+    self.stats.lostBuilds = (self.stats.lostBuilds or 0) + 1
+    if not self.syncBuildWarned then
+      self.syncBuildWarned = true
+      self.notice = "Während des Karten-Abgleichs gebaut – das geht beim Laden verloren. Bitte nach dem Laden noch einmal bauen."
+      self:log(self.notice)
+    end
   end
   if isBuild then
     local area = self.api.eventArea(id, name, param)
@@ -868,6 +895,7 @@ function Session:onStepModeChange(on, now)
     return
   end
   self.step = nil
+  self.syncLosesBuilds, self.syncBuildWarned = nil, nil
   if self.store.stepMode then self.store.stepMode = nil; self.persistDirty = true end
   -- Die Spiele laufen wieder selbst (Takt über die Spielzeit)
   self.pacer.userSpeed, self.pacer.lastSet = nil, nil
@@ -889,6 +917,7 @@ function Session:onStepStart(msg, now)
     -- melden. Was seit dem Laden gebaut wurde, gilt damit als Teil der Karte
     -- (während des Abgleichs werden Aktionen ohnehin abgewiesen).
     self.dirtyAreas = {}
+    self.syncLosesBuilds, self.syncBuildWarned = nil, nil
     self.infra:fullScan()
     self.fleet:baseline()
   end

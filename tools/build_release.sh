@@ -15,7 +15,9 @@ mkdir -p "$STAGE/TPF3-LAN-Multiplayer"
 (cd mod && zip -qr -X "../$DIST/lan_multiplayer_1-$TAG.zip" lan_multiplayer_1 -x '*/__pycache__/*' '*.pyc')
 
 PKG=$STAGE/TPF3-LAN-Multiplayer
-cp -R mod bridge docs README.md lanmp.sh "LAN-MP Gastgeber.bat" "LAN-MP Beitreten.bat" "LAN-MP Einstellungen.txt" "$PKG/"
+cp -R mod bridge docs README.md lanmp.sh "LAN-MP Gastgeber.bat" "LAN-MP Beitreten.bat" "LAN-MP Einstellungen.txt" "LAN-MP Spielpruefung.bat" "$PKG/"
+mkdir -p "$PKG/tools"
+cp tools/tf3_seedcheck.py "$PKG/tools/"
 find "$PKG" -name __pycache__ -type d -prune -exec rm -rf {} +
 find "$PKG" -name '*.pyc' -delete
 chmod +x "$PKG/lanmp.sh"

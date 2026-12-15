@@ -117,7 +117,7 @@ auf einer Datei. Die Mod liest den Status 4×/s und schreibt höchstens 10×/s.
 
 ## Netzwerkprotokoll (TCP, eine JSON-Nachricht pro Zeile)
 
-Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":5}`; Gastgeber → `welcome` oder `error`.
+Verbindungsaufbau: Client → `{"t":"join","name":…,"proto":5,"version":…,"game":{build,steam,dlcs}}`; Gastgeber → `welcome` oder `error`.
 
 | Nachricht | Richtung | Inhalt |
 |---|---|---|
@@ -225,5 +225,13 @@ Jeder Beitritt, jeder Desync, ein Neuladen des Gastgebers und eine Geländeformu
 **Aktionen:** Der Gastgeber setzt `at` = zuletzt vergebene Runde. Weil jede Nachricht an einen Teilnehmer in Reihenfolge ankommt (Aktion vor der nächsten Runde), wenden alle außer dem Absender die Aktion an derselben Grenze an. Ist `bnd < at`, war sie verspätet: Mit Fenster 1 sind das höchstens 1 Runde. Die Prüfungen mit `bnd < n ≤ at` werden ausgelassen.
 
 **Gleichlauf-Hilfen** (`determinism.lua`, eingesetzt in `lan_multiplayer.script.lua` beim ersten `update()` jedes Lua-Zustands der Simulation, wenn der Spielstand `stepMode` trägt): `save_request.det = {random, order}` → `store.detRandom`/`store.detOrder`. `random`: `math.random`/`math.randomseed` ersetzt; eine Zahl = Mischung aus Spielzeit (ms), Stelle (Dateiname ohne Ordner und Zeile, über `debug.getinfo`) und Zahl der Züge dieser Stelle zu dieser Spielzeit; `randomseed(n)` gibt der Datei der Stelle eine eigene Folge ab n. `order`: globales `pairs` durch eine Fassung ersetzt, die Tabellen mit Text-Schlüsseln sortiert durchläuft (Zahlen < Texte < Wahrheitswerte < Rest in Originalreihenfolge); Tabellen ohne Text-Schlüssel und solche mit `__pairs` gehen ans Original. Idee und Befund: MPFever, `docs/RESEARCH.md` Abschnitte 3 und 6.2.
+
+**Spielversion und DLCs** (`bridge/tpf3mp/gameinfo.py`, seit 0.5.11): Die Bridge findet den Spielordner über die Steam-Bibliotheken (`libraryfolders.vdf`, eigener kleiner KeyValues-Leser) oder `spielordner =` aus den Einstellungen und schickt im `join` ein Feld `game = {build, steam, dlcs}` (Link-Zeitstempel der EXE als Hex-Text, Steam-`buildid`, sortierte DLC-Ordnernamen; Unbekanntes als `null`, nie der lokale Pfad). `HostCore._check_game` vergleicht mit den Angaben des Gastgebers (nur Felder, die beide kennen) und legt den Unterschied als `gameWarn` in die Spielerliste; dazu ein `info` an alle.
+
+**Speichern und laufende Fremd-Aktionen** (seit 0.5.11): `doPendingSave` wartet in der Stufe `capture`, solange `self.current` (eine angewendete Fremd-Aktion ohne Rückmeldung) besteht, höchstens `SAVE_APPLY_WAIT` = 10 s.
+
+**Bauen im Abgleich** (seit 0.5.11): `syncLosesBuilds` wird beim Mitspieler mit `step_pause`, beim Gastgeber nach dem geschriebenen Abgleich-Spielstand gesetzt und mit `step_start` (neue Epoche) oder dem Ausschalten des Schritt-Lockstep gelöscht. Ein Bau-Ereignis in dieser Zeit zählt `stats.lostBuilds` und zeigt einmal den Hinweis.
+
+**Werkzeug `tools/tf3_seedcheck.py`** (nur lesen): eigener PE32+-Leser (Kopf, Abschnitte, Importe, `.pdata`), sucht `call/jmp [rip+x]` auf den IAT-Platz von `_time64`, bestimmt die umgebende Funktion über `.pdata` und bewertet sie nach Mustern des Lua-Streuwerts (`xor r32, 32`, `shl 5`, `shr 2`). Grundlage für einen möglichen späteren, byte-geprüften Eingriff an `makeseed`; selbst ändert es nichts.
 
 **Prüfung** (`compare_step`): Messwerte ohne Entity-IDs (`simFingerprint{noIds = true}`: sortierte Fahrzeugpositionen, Einwohner nach Fortbewegungsart und Reisezeit, Stadtgebäude, Industrien), dazu `infra`/`fleet` wie im normalen Takt. Nicht lesbare Werte (`?…`) zählen nicht, die Kasse ist nur ein Hinweis. Zweimal hintereinander verschieden → Desync → neue Epoche.

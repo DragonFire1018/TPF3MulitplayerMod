@@ -40,7 +40,7 @@ import time
 import uuid
 from collections import deque
 
-from . import __version__
+from . import __version__, gameinfo
 
 HOST_PID = "p1"
 SAVE_NAME = "lanmp_sync"
@@ -160,6 +160,8 @@ class Player:
         self.drift = None
         self.last_check = None
         self.base_gseq = 0           # alle Aktionen bis hier stecken im geladenen Stand bzw. im Rückstand
+        self.game = None             # Spielversion/DLCs dieses PCs (gameinfo.public)
+        self.game_warn = None        # Unterschiede zum Gastgeber (Text) oder None
 
     def state(self):
         if not self.connected:
@@ -185,13 +187,14 @@ class Player:
         return {"id": self.pid, "name": self.name, "connected": self.connected, "active": self.active,
                 "color": self.color, "ready": self.ready,
                 "state": self.state(), "drift": self.drift,
-                "mod": self.mod_state(now) if self.connected else "fehlt", "modVersion": self.mod_version}
+                "mod": self.mod_state(now) if self.connected else "fehlt", "modVersion": self.mod_version,
+                "gameWarn": self.game_warn}
 
 
 class HostCore:
     def __init__(self, host_name="Gastgeber", players_file=None, clock=time.time, on_log=None, lobby=False,
                  world_sync_minutes=0, bridge_version=__version__, step_mode=False, det_random=True,
-                 det_order=False):
+                 det_order=False, host_game=None):
         self.clock = clock
         self.bridge_version = bridge_version
         self.on_log = on_log
@@ -209,6 +212,7 @@ class HostCore:
         host.connected = True
         host.active = True
         host.ready = True
+        host.game = gameinfo.public(host_game) if host_game else None
         self.players[HOST_PID] = host
         self.names[host_name] = HOST_PID
         self.started = not lobby     # ohne Lobby: sofort spielen, Beitritt jederzeit
@@ -359,7 +363,18 @@ class HostCore:
         return out
 
     # Beitreten / Verlassen ---------------------------------------------------
-    def join(self, name):
+    def _check_game(self, p):
+        """Spielversion/DLCs mit dem Gastgeber vergleichen; Text der Unterschiede oder None."""
+        diffs = gameinfo.differences(self.players[HOST_PID].game, p.game)
+        p.game_warn = ", ".join(diffs) if diffs else None
+        if p.game_warn:
+            self.log(f"Achtung: {p.name} hat {p.game_warn} – mit verschiedenem Spiel laufen die "
+                     "Simulationen auseinander. Bitte überall dieselbe Spielversion und dieselben DLCs.")
+        elif p.game:
+            self.log(f"{p.name}: {gameinfo.describe(p.game)}")
+        return p.game_warn
+
+    def join(self, name, game=None):
         name = (name or "").strip()[:40] or "Spieler"
         pid = self._pid_for(name)
         existing = self.players.get(pid)
@@ -373,14 +388,19 @@ class HostCore:
         p.mismatches = 0
         p.mod_last = None            # die Mod meldet sich gleich neu (hello)
         p.mod_lost = False
+        p.game = gameinfo.public(game) if isinstance(game, dict) else None
         self.players[pid] = p
         self._save_names()
         self.log(f"{name} ({pid}) ist beigetreten")
+        warn = self._check_game(p)
         out = [(pid, {"t": "welcome", "playerId": pid, "players": self.player_list(),
                       "hostName": self.players[HOST_PID].name, "started": self.started,
                       "company": self.company, "stepMode": self.step_mode})]
         out += self._broadcast_players()
         out += self._info_all(f"{name} ist beigetreten.", exclude=pid)
+        if warn:
+            out += self._info_all(f"Achtung: {name} hat {warn}. Mit verschiedenem Spiel laufen die Spiele "
+                                  "auseinander – bitte dieselbe Spielversion und dieselben DLCs verwenden.")
         if self.started:
             out += self.start_sync(pid)       # Drop-in: sofort die Karte holen
         return pid, out, None

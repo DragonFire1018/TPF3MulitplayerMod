@@ -81,10 +81,10 @@ Dafür braucht es keinen Mitspieler: Spiel mit Mod laden, `LAN-MP Gastgeber.bat`
    - „kein Austauschordner beschreibbar“: das Spiel hat keinen der drei Ordner angenommen. Die Tafel nennt unter „Schreiben dort“ die Fehlermeldung je Ordner – bitte die Zeile `[LAN-MP] Kann in keinen Austauschordner schreiben …` aus dem Spiel-Log melden.
    - „Bridge nicht verbunden“: die Mod kann schreiben, aber keine Bridge antwortet.
    - „keine Daten vom Game-Script“: das Game-Script der Mod läuft nicht. Steht im Spiel-Log eine Zeile mit `[LAN-MP]`?
-2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.10“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
-3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.10) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
+2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.11“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
+3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.11) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
 4. **Austauschordner** (siehe Tafel, z.B. `…\local\mod_presets`): dort liegen `probe.lua`, `status.lua` und kurzlebige `in_…`/`out_…`-Dateien (in `mod_presets` jeweils mit `lanmp_` davor). Die Bridge meldet im Konsolenfenster „Die Mod schreibt in …“, wenn sie dorthin wechselt.
-5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.10 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
+5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.11 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
 
 Was sich allein **nicht** prüfen lässt: das Übertragen von Bauten an andere PCs, den Karten-Abgleich und den Determinismus-Test. Dafür braucht es mindestens einen Mitspieler.
 
@@ -162,6 +162,7 @@ Der Determinismus-Test hat im Spiel bestanden: Aus demselben Spielstand rechnen 
 - **Nachgebaute Aktionen sind nicht bitgleich:** Der Bauende baut über das Werkzeug des Spiels, die anderen über einen nachgebauten Bauvorschlag. Ob die Simulation danach exakt gleich weiterläuft, zeigt die Prüfung; wenn nicht, gibt es einen Abgleich.
 - **Bewegung ist stufiger** als im normalen Takt, weil das Spiel zwischen den Runden steht. Wie flüssig es im echten Spiel aussieht, ist offen.
 - Der Determinismus-Test ist im Schritt-Lockstep abgeschaltet, er läuft dort ohnehin laufend.
+- **Mehrere Aktionen an derselben Rundengrenze** wendet jeder PC in der Reihenfolge des Gastgebers an. Beim Bauenden selbst ist seine Aktion aber schon vorher passiert (siehe oben). Bei zwei Bauten verschiedener Spieler im selben Augenblick kann die Reihenfolge deshalb je PC verschieden sein. Das lässt sich aus Lua nicht verhindern; die Prüfung erkennt es.
 
 Ausschalten (Häkchen weg) lässt die Spiele wieder selbst laufen (normaler Takt über die Spielzeit).
 
@@ -173,6 +174,11 @@ Ausschalten (Häkchen weg) lässt die Spiele wieder selbst laufen (normaler Takt
 - **Nachgebaute Bauten** gelten als „vom Spieler gebaut“ (wie beim Bauenden). Das Stadt-Skript wertet nur solche Bauten aus. Vorher rechneten die Städte beim Mitspieler anders.
 
 Die Hilfen stehen im Spielstand und gelten ab dem Laden auf allen PCs gleichzeitig. Ein Umschalten wirkt deshalb erst beim nächsten Abgleich.
+
+**Seit 0.5.11:**
+
+- **Bauen während eines Abgleichs:** Zwischen „Karten-Abgleich“ und dem Beginn der Runden lädt jeder gleich die Karte des Gastgebers. Wer in dieser Zeit baut, verliert das beim Laden (der Gastgeber nimmt im Abgleich keine Aktionen an). Die Mod sagt das jetzt einmal deutlich: „Während des Karten-Abgleichs gebaut – das geht beim Laden verloren“. Beim Gastgeber gilt das erst, sobald sein Spielstand geschrieben ist.
+- **Speichern wartet auf eine laufende Aktion:** Wendet die Mod gerade eine Aktion eines Mitspielers an, wartet das Speichern für den Abgleich deren Rückmeldung ab (höchstens 10 s). Sonst stünde sie nur halb im Spielstand.
 
 Ohne Lobby (Beitritt jederzeit, Spiel läuft sofort): `python -m tpf3mp host --no-lobby`. Ohne Browser: `--no-browser` (Adresse steht im Konsolenfenster).
 
@@ -214,7 +220,27 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
   - das Alter neuer Straßenstücke.
 
   Laut MPFever laufen zwei Spiele ohne diese Eingriffe nach etwa 1600 bis 1900 Schritten auseinander (bei 1x etwa 5 bis 6 Minuten Spielzeit), auch ohne dass jemand etwas tut. Diese Mod bleibt bei der offiziellen Schnittstelle. Im Schritt-Lockstep ist deshalb mit einem Abgleich alle paar Minuten zu rechnen, bis die Hilfen oben (vor allem „Reihenfolge“) zeigen, wie weit es auch ohne Eingriff geht.
-- **Auf allen PCs gleich** müssen sein: die Spielversion (Build), die DLCs (die Zusatzpakete setzen eigene Tiere, Personen und Fahrzeuge in die Welt) und die Mods.
+- **Auf allen PCs gleich** müssen sein: die Spielversion (Build), die DLCs (die Zusatzpakete setzen eigene Tiere, Personen und Fahrzeuge in die Welt) und die Mods. Seit 0.5.11 prüft die Lobby Spielversion und DLCs selbst (siehe unten).
+
+### Spielversion und DLCs (seit 0.5.11)
+
+Jede Bridge sucht beim Start den Spielordner (Steam: `steamapps/libraryfolders.vdf`, alle Bibliotheken) und liest:
+
+- die **Steam-Build-ID** aus `appmanifest_3493540.acf`,
+- die **Kennung des Spielprogramms** (Link-Zeitstempel im Kopf von `TransportFever3.exe`; das klappt auch bei GOG/Epic),
+- die **DLCs**: die Ordner unter `<Spielordner>\dlcs`, in denen eine `mod.json` liegt.
+
+Das Konsolenfenster zeigt es unter „Spiel:“. Beim Beitreten vergleicht der Gastgeber. Weicht etwas ab, steht in der Lobby beim Spieler z.B. „⚠ andere DLCs (fehlt: …)“, und alle bekommen einen Hinweis. Spielen lässt es sich trotzdem, aber die Simulationen laufen dann auseinander. Findet die Bridge den Spielordner nicht (z.B. GOG/Epic), bitte in `LAN-MP Einstellungen.txt` bei `spielordner =` eintragen; ohne Angabe wird nicht verglichen. OFFEN: Dass DLCs als Ordner unter `dlcs` liegen, stammt aus der Forschung von MPFever und ist hier nicht selbst geprüft.
+
+### Vorbereitung für einen späteren Eingriff ins Spiel: `LAN-MP Spielpruefung.bat`
+
+Die Hauptursache für auseinanderlaufende Städte (der Zufallswert, mit dem Lua Texte mischt) lässt sich nur im Spielprogramm selbst beheben. Bevor so ein Eingriff gebaut wird, muss klar sein, wo die betroffene Funktion in **deiner** Spielversion liegt. Dafür gibt es `LAN-MP Spielpruefung.bat` (bzw. `python tools/tf3_seedcheck.py "<Pfad>\TransportFever3.exe"`). Es **liest** die EXE nur, ändert nichts und schreibt `tf3_seedcheck_bericht.txt`:
+
+- Kennung, Abschnitte und importierte DLLs der EXE (und ob sie mit SteamStub verpackt ist; dann ist der Code verschlüsselt und die Suche zwecklos),
+- alle Funktionen, die die Uhrzeit (`_time64`) lesen, bewertet danach, wie sehr sie nach der Lua-Funktion `makeseed` aussehen,
+- die Bytes an der Stelle, die MPFever für seine Spielversion nennt.
+
+Den Bericht bitte an den Entwickler der Mod schicken. Ob es den Eingriff später gibt, ist offen: Er greift in das Spielprogramm ein (das kann gegen die Nutzungsbedingungen des Spiels verstoßen) und muss nach jedem Spiel-Update neu geprüft werden.
 
 ## Stand & Grenzen
 
@@ -250,6 +276,7 @@ Details: [docs/ARCHITEKTUR.md](docs/ARCHITEKTUR.md).
 - Ob Debug-Befehle (`api.cmd.debug.*`) im normalen Spiel ausgeführt werden und bei Pause rechnen, und ob ein geladener Spielstand pausiert startet (der Determinismus-Test prüft die Spielzeit und meldet, wenn der Startzustand schon verschieden ist). Bestätigt (0.5.6): Der Befehl rechnet im Spiel bei Pause, 1110 Schritte gaben auf zwei PCs dasselbe Ergebnis.
 - Schritt-Lockstep: wie lang ein Simulationsschritt in Spielzeit ist (die Bridge misst es; die simulierte Welt nimmt 200 ms an), wie schnell der Befehl im Spiel kleine Schrittzahlen 5-mal pro Sekunde rechnet, ob eine Tempo-Taste des Spiels vor dem Zurücksetzen schon einen Schritt rechnet, und ob Bauvorschläge bei Tempo 0 sofort ausgeführt werden. Die Tafel und die Lobby zeigen die Messwerte; bitte das Protokoll schicken.
 - Gleichlauf-Hilfen (0.5.10): ob die Skripte des Spiels das ersetzte `math.random` bzw. `pairs` benutzen (oder sich vorher eine eigene Kopie gemerkt haben), ob `debug.getinfo` in der Simulation verfügbar ist (sonst zählen alle Stellen gemeinsam), und wie viel Rechenzeit das Sortieren kostet (gemessen mit Lua 5.2: eine Tabelle mit 200 Text-Schlüsseln braucht sortiert etwa 10-mal so lange). Lua vergleicht Texte über die Spracheinstellung des Systems (`strcoll`); stellt das Spiel sie je nach Windows-Sprache um, könnten PCs mit verschiedener Sprache dennoch verschieden sortieren. Ob die Buchung zum Angleichen der Kasse im Finanzfenster als „Sonstiges“ erscheint.
+- Spielversion/DLCs (0.5.11): ob der Spielordner überall gefunden wird und ob DLCs wirklich als Ordner unter `dlcs` liegen. Die Prüfung der EXE (`tf3_seedcheck.py`) ist nur an einer selbst gebauten Test-EXE erprobt, nicht am echten Spiel.
 - Ob ein Spielstand, der gespeichert und wieder geladen wird, exakt dem Zustand im Speicher entspricht. Der Schritt-Lockstep verlässt sich nicht darauf: Bei jedem Abgleich lädt auch der Gastgeber.
 
 ## Fehlerbehebung

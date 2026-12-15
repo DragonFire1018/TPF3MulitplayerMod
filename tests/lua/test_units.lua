@@ -696,6 +696,39 @@ test("Schritt-Lockstep: Abgleich pausiert die Runden, Aktionen alter Epochen ver
   eq(wh.speed, 2)
 end)
 
+test("Schritt-Lockstep: Bauen im Abgleich wird als verloren gemeldet", function()
+  local w = W.new()
+  local s, run = stepSession(w, "client")
+  run(0.5)
+  s.started = true
+  s:handle({ t = "step_start", e = "E1", speed = 1, steps = 1 }, w.clockValue)
+  s:onGuiEvent("trackBuilder", "builder.proposalApply", nil, w.clockValue)
+  eq(s.stats.lostBuilds, nil, "in den Runden geht nichts verloren")
+  s:handle({ t = "step_pause", reason = "Desync" }, w.clockValue)
+  s:onGuiEvent("trackBuilder", "builder.proposalApply", nil, w.clockValue)
+  s:onGuiEvent("trackBuilder", "builder.proposalApply", nil, w.clockValue)
+  eq(s.stats.lostBuilds, 2)
+  truthy(s.notice and s.notice:find("verloren"), "Hinweis: " .. tostring(s.notice))
+  s:handle({ t = "step_start", e = "E2", speed = 1, steps = 1 }, w.clockValue)
+  s:onGuiEvent("trackBuilder", "builder.proposalApply", nil, w.clockValue)
+  eq(s.stats.lostBuilds, 2, "nach dem Laden zählt wieder alles")
+end)
+
+test("Speichern wartet auf eine gerade laufende Fremd-Aktion", function()
+  local dir = os.tmpname(); os.remove(dir); os.execute("mkdir -p " .. dir)
+  local w = W.new({ saveDir = dir })
+  local s, run, of = dettestSession(w, "host", { sessionToken = "tok" })
+  run(1.0)
+  s.current = { startedAt = w.clockValue, msg = { kind = "build" } }
+  s:handle({ t = "save_request", name = "lanmp_sync", token = "tok" }, w.clockValue)
+  run(4.0)
+  eq(#of("saved"), 0, "wartet auf die Rückmeldung der Aktion")
+  s.current = nil
+  run(7.0)
+  eq(#of("saved"), 1, "danach gespeichert")
+  os.execute("rm -rf " .. dir)
+end)
+
 print("Gleichlauf-Hilfen der Simulation")
 local Det = require "/lanmp/determinism.lua"
 

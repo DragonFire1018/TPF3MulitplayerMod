@@ -32,3 +32,9 @@ lockstep =
 #                          (Test: kann die Simulation verlangsamen)
 zufall =
 reihenfolge =
+
+# Spielordner von Transport Fever 3 (dort liegt TransportFever3.exe). Nur
+# noetig, wenn die Bridge ihn nicht selbst findet (z.B. GOG/Epic). Damit
+# vergleicht die Lobby Spielversion und DLCs aller Spieler. Beispiel:
+#   spielordner = C:\Program Files (x86)\Steam\steamapps\common\Transport Fever 3
+spielordner =

@@ -10,7 +10,7 @@ import time
 from collections import deque
 
 from . import DEFAULT_PORT, PROTOCOL_VERSION, __version__
-from . import discovery, paths, protocol
+from . import discovery, gameinfo, paths, protocol
 from .core import COLORS, HOST_PID, SAVE_NAME, HostCore
 from .exchange import Exchange
 
@@ -165,13 +165,13 @@ class Printer:
 class HostRuntime:
     def __init__(self, name, exchange_dir, save_dir, port=DEFAULT_PORT, bind="0.0.0.0",
                  discovery_port=None, quiet=False, lobby=False, web_port=None, world_sync_minutes=0,
-                 step_mode=False, det_random=True, det_order=False):
+                 step_mode=False, det_random=True, det_order=False, game=None):
         self.out = Printer(quiet)
         self.exchange = Exchange(exchange_dir)
         announce_exchange(self)
         self.core = HostCore(name, players_file=os.path.join(exchange_dir, "players.json"), on_log=self.out,
                              lobby=lobby, world_sync_minutes=world_sync_minutes, step_mode=step_mode,
-                             det_random=det_random, det_order=det_order)
+                             det_random=det_random, det_order=det_order, host_game=game)
         self.web = WebLobby(self, web_port) if web_port else None
         self.transfers = {}         # pid -> {"sent", "total"}
         self.save_dir = save_dir
@@ -301,7 +301,7 @@ class HostRuntime:
                     f"Falsche Bridge-Version (Protokoll {msg.get('proto')} statt {PROTOCOL_VERSION})."}))
                 await writer.drain()
                 return
-            pid, deliveries, err = self.core.join(msg.get("name"))
+            pid, deliveries, err = self.core.join(msg.get("name"), msg.get("game"))
             if err:
                 writer.write(protocol.encode({"t": "error", "text": err}))
                 await writer.drain()
@@ -411,8 +411,9 @@ class HostRuntime:
 # =============================================================================
 class ClientRuntime:
     def __init__(self, name, exchange_dir, save_dir, host=None, port=DEFAULT_PORT, quiet=False,
-                 discovery_port=None, web_port=None, auto_connect=True):
+                 discovery_port=None, web_port=None, auto_connect=True, game=None):
         self.out = Printer(quiet)
+        self.game = gameinfo.public(game) if game else None
         self.web = WebLobby(self, web_port) if web_port else None
         self.auto_connect = auto_connect or bool(host)
         self.found = []             # gefundene Gastgeber (für die Lobby)
@@ -582,7 +583,7 @@ class ClientRuntime:
             asyncio.open_connection(self.host, self.port, limit=protocol.MAX_LINE), timeout=10)
         self.writer = writer
         writer.write(protocol.encode({"t": "join", "name": self.name, "proto": PROTOCOL_VERSION,
-                                      "version": __version__}))
+                                      "version": __version__, "game": self.game}))
         if self.pending_settings:
             writer.write(protocol.encode(self.pending_settings))
             self.pending_settings = {}
