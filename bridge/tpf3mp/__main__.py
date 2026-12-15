@@ -129,15 +129,28 @@ def main(argv=None):
     paths.save_config(cfg)
 
     exchange_dir = paths.exchange_dir(userdata)
-    print(f"TPF3 LAN-Multiplayer Bridge {__version__}")
-    print(f"  Spieler:      {name}")
-    print(f"  Userdata:     {userdata}")
-    print(f"  Austausch:    {exchange_dir}")
-    print("                (oder mods\\lan_multiplayer_1\\lanmp bzw. mod_presets – je nachdem, wo die Mod schreiben kann)")
-    print(f"  Spielstände:  {save_dir or 'automatisch (über die Spielstandnamen der Mod)'}")
+    header = []
+
+    def head(text):
+        header.append(text)
+        print(text)
+    head(f"TPF3 LAN-Multiplayer Bridge {__version__} ({args.cmd})")
+    head(f"  Spieler:      {name}")
+    head(f"  Userdata:     {userdata}")
+    head(f"  Austausch:    {exchange_dir}")
+    head("                (oder mods\\lan_multiplayer_1\\lanmp bzw. mod_presets – je nachdem, wo die Mod schreiben kann)")
+    head(f"  Spielstände:  {save_dir or 'automatisch (über die Spielstandnamen der Mod)'}")
     game = gameinfo.detect(override=settings.get("spielordner") or None)
-    print(f"  Spiel:        {gameinfo.describe(game) if game.get('dir') else 'Spielordner nicht gefunden – Spielversion/DLCs werden nicht verglichen'}"
-          f"{' (' + game['dir'] + ')' if game.get('dir') else ''}")
+    head(f"  Spiel:        {gameinfo.describe(game) if game.get('dir') else 'Spielordner nicht gefunden – Spielversion/DLCs werden nicht verglichen'}"
+         f"{' (' + game['dir'] + ')' if game.get('dir') else ''}")
+    level = settings.get("ausfuehrlich", "").strip().lower()
+    verbose = "nein" if level in ("nein", "aus", "0", "false") else ("alles" if level == "alles" else "normal")
+    try:
+        window = int(settings.get("vorlauf", "").strip() or 0) or None
+    except ValueError:
+        window = None
+    log_file = os.path.join(paths.package_dir(), "LAN-MP Protokoll.txt")
+    head(f"  Protokoll:    {log_file} (ausführlich: {verbose})")
     print("  Beenden mit Strg+C\n")
 
     web_port = args.web_port or None
@@ -155,7 +168,9 @@ def main(argv=None):
                          step_mode=args.lockstep or settings.get("lockstep", "").strip().lower() in ("1", "ja", "an", "true"),
                          det_random=settings.get("zufall", "").strip().lower() not in ("aus", "nein", "0", "false"),
                          det_order=settings.get("reihenfolge", "").strip().lower() in ("sortiert", "ja", "an", "1", "true"),
-                         game=game)
+                         game=game, log_file=log_file, verbose=verbose, step_window=window)
+        for line in header:
+            rt.out.file_only(line)
         await rt.start()
         if not rt.web and not rt.core.started:
             rt.out("Ohne Browser-Lobby: Spiel wird sofort gestartet.")
@@ -168,7 +183,10 @@ def main(argv=None):
 
     async def run_join():
         rt = ClientRuntime(name, exchange_dir, save_dir, host=args.host, port=args.port, web_port=web_port,
-                           auto_connect=bool(args.host) or not web_port, game=game)
+                           auto_connect=bool(args.host) or not web_port, game=game, log_file=log_file,
+                           verbose=verbose)
+        for line in header:
+            rt.out.file_only(line)
 
         async def opener():
             await asyncio.sleep(0.5)

@@ -38,3 +38,15 @@ reihenfolge =
 # vergleicht die Lobby Spielversion und DLCs aller Spieler. Beispiel:
 #   spielordner = C:\Program Files (x86)\Steam\steamapps\common\Transport Fever 3
 spielordner =
+
+# Nur beim Gastgeber, nur im Schritt-Lockstep: wie viele Runden der Takt dem
+# langsamsten PC voraus sein darf. 1 = jede Runde erst nach allen
+# Bestaetigungen (genauer, aber zaeh), 2 = Standard (fluessiger), bis 5.
+vorlauf =
+
+# Protokoll: Alles steht in "LAN-MP Protokoll.txt" neben dieser Datei
+# (die vom letzten Start in "LAN-MP Protokoll (vorher).txt").
+#   ausfuehrlich =        -> Konsole zeigt alle 2 s den Stand jedes PCs
+#   ausfuehrlich = alles  -> Konsole zeigt zusaetzlich jede einzelne Nachricht
+#   ausfuehrlich = nein   -> Konsole nur das Wichtigste, Spiel-Log ohne Runden
+ausfuehrlich =

@@ -499,8 +499,9 @@ class StepLockstepTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.clock = Clock()
+        # Vorlauf 1: jede Runde erst nach allen Bestätigungen (genau prüfbar)
         self.core = HostCore("Anna", players_file=os.path.join(self.tmp, "players.json"), clock=self.clock,
-                             lobby=True, step_mode=True)
+                             lobby=True, step_mode=True, step_window=1)
 
     def start_with(self, *names):
         """Lobby -> Start -> alle laden die Karte -> Gastgeber lädt sie auch -> Runden."""
@@ -551,6 +552,107 @@ class StepLockstepTest(unittest.TestCase):
         self.assertEqual(self.core.step_state()["waiting"], "Ben")
         self.done(ben, e, 1)
         self.assertEqual(self.turn()[0]["n"], 2)
+
+    def test_stalled_player_gets_turns_again_then_sync(self):
+        # Im Spiel (0.5.11): Runden blieben bei 19 stehen, "wartet auf drago", für immer
+        (ben,), e = self.start_with("Ben")
+        self.turn()
+        self.done(HOST_PID, e, 1)
+        resent = []
+        for _ in range(28):                       # 7 s: einmal erneut schicken
+            self.clock.t += 0.25
+            resent += [m for p, m in self.core.tick() if p == ben and m["t"] == "turn"]
+        self.assertEqual([m["n"] for m in resent], [1])
+        self.assertEqual(self.core.step_phase, "run")
+        out = []
+        for _ in range(110):                      # gut 30 s: Abgleich statt ewig warten
+            self.clock.t += 0.25
+            out += self.core.tick()
+        self.assertIn("step_pause", types(out, ben))
+        self.assertEqual(self.core.step_phase, "sync")
+        self.assertEqual(self.core.step_stats["stalls"], 1)
+
+    def test_same_name_as_host_gets_a_number(self):
+        # beide PCs mit demselben Windows-Benutzernamen: "wartet auf drago" – welcher?
+        pid = self.core.join("Anna")[0]
+        self.assertEqual(self.core.players[pid].name, "Anna (2)")
+        self.assertNotEqual(pid, HOST_PID)
+        self.assertEqual(self.core.players[HOST_PID].name, "Anna")
+
+    def test_repeated_turn_done_heals_a_lost_one(self):
+        (ben,), e = self.start_with("Ben")
+        self.turn()
+        self.done(HOST_PID, e, 1)
+        self.done(ben, e, 1, again=True)          # erste Meldung verloren, Wiederholung kommt an
+        self.assertEqual(self.turn()[0]["n"], 2)
+        self.assertEqual(self.core.step_stats["lostDone"], 1)
+        self.done(ben, e, 1, again=True)          # doppelt: nichts passiert
+        self.assertEqual(self.core.step_stats["lostDone"], 1)
+
+    def test_window_two_runs_ahead(self):
+        self.core.step_window = 2
+        (ben,), e = self.start_with("Ben")
+        self.assertEqual(self.turn()[0]["n"], 1)
+        self.assertEqual(self.turn()[0]["n"], 2, "zweite Runde, ohne auf die erste zu warten")
+        self.assertEqual(self.turn(), [], "nicht mehr als 2 voraus")
+        self.done(HOST_PID, e, 1)
+        self.done(ben, e, 1)
+        self.assertEqual(self.turn()[0]["n"], 3)
+        self.assertEqual(self.core.step_state()["window"], 2)
+
+    def test_console_shows_where_everyone_stands(self):
+        lines = []
+        self.core.on_trace = lines.append
+        (ben,), e = self.start_with("Ben")
+        self.turn()
+        self.done(HOST_PID, e, 1)
+        for _ in range(12):
+            self.turn()
+        self.assertTrue(any("Runde 1" in l and "wartet auf: Ben" in l for l in lines), lines)
+        self.core.handle(ben, {"t": "step_trace", "e": e, "done": 0, "issued": 1, "turnsWaiting": 1,
+                               "stepping": 7.5, "current": False, "queue": 0, "dirty": 0, "speed": 0,
+                               "stepSpeed": 1, "gt": 12.0, "inRead": 4, "inSeq": 4, "outSeq": 9})
+        self.assertIn("RECHNET seit 7.5 s", lines[-1])
+        self.assertIn("Ben (p2)", lines[-1])
+        self.assertEqual(self.core.events and [ev for ev in self.core.events if "RECHNET" in str(ev)], [],
+                         "nicht im Lobby-Protokoll")
+
+    def test_pause_is_not_a_stall(self):
+        (ben,), e = self.start_with("Ben")
+        self.turn()
+        self.done(HOST_PID, e, 1)
+        self.done(ben, e, 1)
+        self.core.handle(ben, {"t": "speed_request", "speed": 0})
+        for _ in range(200):                      # 50 s Pause
+            self.clock.t += 0.25
+            self.assertEqual(self.core.tick(), [])
+        self.core.handle(ben, {"t": "speed_request", "speed": 1})
+        self.assertEqual(self.turn()[0]["n"], 2)
+        self.assertEqual(self.core.step_phase, "run")
+
+    def test_player_without_turns_triggers_sync(self):
+        (ben,), e = self.start_with("Ben")
+        out = self.core.handle(ben, {"t": "step_unknown", "e": e, "n": 3, "have": "keine"})
+        self.assertIn("step_pause", types(out, ben))
+        # Diagnose der Mod landet im Protokoll
+        logs = []
+        self.core.on_log = logs.append
+        (ben,), e = self.start_with_again(ben)
+        self.core.handle(ben, {"t": "step_wait", "e": e, "n": 4, "secs": 5, "what": "Befehl ohne Rückmeldung"})
+        self.assertTrue(any("Befehl ohne Rückmeldung" in line for line in logs))
+
+    def start_with_again(self, ben):
+        """Laufender Abgleich -> alle laden -> neue Runden."""
+        token = self.core.step_token
+        self.clock.t += 5
+        self.core.on_save_ready(self.clock.t)
+        self.core.step_host_load()
+        self.core.sync_files_sent(ben)
+        self.core.handle(ben, {"t": "hello", "active": True, "token": token})
+        out = self.core.handle(HOST_PID, {"t": "hello", "active": True, "token": token,
+                                          "saved": {"inst": "h0", "lseq": 0, "gseq": 0}})
+        self.assertEqual(self.core.step_phase, "run")
+        return (ben,), [m for p, m in out if m["t"] == "step_start"][0]["e"]
 
     def test_host_loading_first_waits_for_the_others(self):
         ben = self.core.join("Ben")[0]

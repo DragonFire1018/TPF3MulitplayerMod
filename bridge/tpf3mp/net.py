@@ -12,10 +12,10 @@ from collections import deque
 
 from . import DEFAULT_PORT, PROTOCOL_VERSION, __version__
 from . import discovery, gameinfo, paths, protocol
-from .core import COLORS, HOST_PID, SAVE_NAME, HostCore
+from .core import COLORS, HOST_PID, SAVE_NAME, HostCore, format_step_trace
 from .exchange import Exchange
 
-POLL = 0.05          # s: Outbox der Mod abfragen
+POLL = 0.02          # s: Outbox der Mod abfragen
 STATUS_EVERY = 1.0   # s: status.json schreiben
 CHUNK = 512 * 1024   # Bytes pro Datei-Stück
 PING_EVERY = 5.0
@@ -164,15 +164,73 @@ class WebLobby:
         return "404 Not Found", "text/plain", b"not found"
 
 
+# Nachrichten, die nicht ins ausführliche Protokoll kommen (zu häufig, zu groß)
+TRACE_SKIP = {"ping", "pong", "presence", "file_chunk"}
+# Felder, die im Protokoll nur gekürzt erscheinen
+TRACE_BULKY = ("data", "json", "players", "fp", "infra", "fleet", "rows", "proposal")
+
+
+def summarize(msg):
+    """Eine Nachricht als kurze Protokollzeile."""
+    keep = {k: (f"<{len(str(v))} Zeichen>" if k in TRACE_BULKY else v) for k, v in msg.items()}
+    text = json.dumps(keep, ensure_ascii=False, separators=(",", ":"), default=str)
+    return text if len(text) <= 300 else text[:300] + " …"
+
+
 class Printer:
-    def __init__(self, quiet=False):
+    """Ausgabe ins Konsolenfenster und (falls geöffnet) in die Protokolldatei.
+
+    __call__: wichtig – Konsole und Datei.
+    detail:   Zustandszeilen – Konsole (außer ausfuehrlich = nein) und Datei.
+    trace:    jede Nachricht – nur Datei (Konsole bei ausfuehrlich = alles)."""
+
+    def __init__(self, quiet=False, level="normal"):
         self.quiet = quiet
+        self.level = level             # "nein" | "normal" | "alles"
         self.lines = deque(maxlen=200)
+        self.file = None
+
+    def open(self, path):
+        """Protokolldatei neu anlegen; die vom letzten Start bleibt als "(vorher)"."""
+        try:
+            if os.path.exists(path):
+                root, ext = os.path.splitext(path)
+                os.replace(path, f"{root} (vorher){ext}")
+            self.file = open(path, "w", encoding="utf-8", buffering=1)
+            return True
+        except OSError as e:
+            print(f"Protokolldatei {path} nicht möglich: {e}", flush=True)
+            self.file = None
+            return False
+
+    def _file(self, line):
+        if self.file:
+            try:
+                self.file.write(line + "\n")
+            except (OSError, ValueError):
+                self.file = None
+
+    def file_only(self, text):
+        self._file(text)
 
     def __call__(self, text):
         self.lines.append(time.strftime("%H:%M:%S ") + text)
+        line = time.strftime("[%H:%M:%S] ") + text
+        self._file(line)
         if not self.quiet:
-            print(time.strftime("[%H:%M:%S] ") + text, flush=True)
+            print(line, flush=True)
+
+    def detail(self, text):
+        line = time.strftime("[%H:%M:%S] ") + text
+        self._file(line)
+        if not self.quiet and self.level != "nein":
+            print(line, flush=True)
+
+    def trace(self, text):
+        line = f"[{time.strftime('%H:%M:%S')}.{int(time.time() * 1000) % 1000:03d}] {text}"
+        self._file(line)
+        if not self.quiet and self.level == "alles":
+            print(line, flush=True)
 
 
 # =============================================================================
@@ -181,13 +239,19 @@ class Printer:
 class HostRuntime:
     def __init__(self, name, exchange_dir, save_dir, port=DEFAULT_PORT, bind="0.0.0.0",
                  discovery_port=None, quiet=False, lobby=False, web_port=None, world_sync_minutes=0,
-                 step_mode=False, det_random=True, det_order=False, game=None):
-        self.out = Printer(quiet)
+                 step_mode=False, det_random=True, det_order=False, game=None, log_file=None, verbose="normal",
+                 step_window=None):
+        self.out = Printer(quiet, verbose)
+        if log_file:
+            self.out.open(log_file)
         self.exchange = Exchange(exchange_dir)
         announce_exchange(self)
         self.core = HostCore(name, players_file=os.path.join(exchange_dir, "players.json"), on_log=self.out,
                              lobby=lobby, world_sync_minutes=world_sync_minutes, step_mode=step_mode,
-                             det_random=det_random, det_order=det_order, host_game=game)
+                             det_random=det_random, det_order=det_order, host_game=game,
+                             **({"step_window": step_window} if step_window else {}))
+        self.core.on_trace = self.out.detail
+        self.verbose = verbose
         self.web = WebLobby(self, web_port) if web_port else None
         self.transfers = {}         # pid -> {"sent", "total"}
         self.save_dir = save_dir
@@ -208,6 +272,8 @@ class HostRuntime:
     def dispatch(self, deliveries):
         to_mod = []
         for pid, msg in deliveries:
+            if msg.get("t") not in TRACE_SKIP:
+                self.out.trace(f"-> {pid} {summarize(msg)}")
             if pid == HOST_PID:
                 to_mod.append(msg)
             else:
@@ -222,6 +288,7 @@ class HostRuntime:
 
     def write_status(self):
         self.exchange.write_status(role="host", playerId=HOST_PID, players=self.core.player_list(),
+                                   trace=self.verbose != "nein",
                                    company=self.core.company,
                                    connected=True, hostAddress=f"{local_ip()}:{self.port}",
                                    lobbyStarted=self.core.started, bridgeVersion=__version__,
@@ -343,6 +410,8 @@ class HostRuntime:
                     continue
                 if not m or m.get("t") in ("ping", "pong"):
                     continue
+                if m.get("t") not in TRACE_SKIP:
+                    self.out.trace(f"<- {pid} {summarize(m)}")
                 self.dispatch(self.core.handle(pid, m))
                 await writer.drain()
         except (asyncio.TimeoutError, ConnectionError, ValueError, asyncio.IncompleteReadError):
@@ -359,6 +428,8 @@ class HostRuntime:
         last_status = 0
         while True:
             for m in self.exchange.receive():
+                if m.get("t") not in TRACE_SKIP:
+                    self.out.trace(f"<- Mod {summarize(m)}")
                 self.dispatch(self.core.handle(HOST_PID, m))
             self.dispatch(self.core.tick())
             now = time.time()
@@ -434,8 +505,12 @@ class HostRuntime:
 # =============================================================================
 class ClientRuntime:
     def __init__(self, name, exchange_dir, save_dir, host=None, port=DEFAULT_PORT, quiet=False,
-                 discovery_port=None, web_port=None, auto_connect=True, game=None):
-        self.out = Printer(quiet)
+                 discovery_port=None, web_port=None, auto_connect=True, game=None, log_file=None,
+                 verbose="normal"):
+        self.out = Printer(quiet, verbose)
+        if log_file:
+            self.out.open(log_file)
+        self.verbose = verbose
         self.game = gameinfo.public(game) if game else None
         self.web = WebLobby(self, web_port) if web_port else None
         self.auto_connect = auto_connect or bool(host)
@@ -466,6 +541,7 @@ class ClientRuntime:
 
     def write_status(self):
         self.exchange.write_status(role="client", playerId=self.pid, players=self.players,
+                                   trace=self.verbose != "nein",
                                    company=self.company, connected=self.writer is not None,
                                    hostAddress=f"{self.host}:{self.port}" if self.host else None,
                                    sessionToken=self.token, lobbyStarted=self.started,
@@ -637,6 +713,8 @@ class ClientRuntime:
         t = msg.get("t")
         if t == "ping":
             return
+        if t not in TRACE_SKIP:
+            self.out.trace(f"<- Gastgeber {summarize(msg)}")
         if t == "error":
             self.fatal = msg.get("text")
             self.out("Gastgeber meldet: " + str(self.fatal))
@@ -725,6 +803,12 @@ class ClientRuntime:
         last_status = 0
         while True:
             msgs = self.exchange.receive()
+            for m in msgs:
+                if m.get("t") == "step_trace":
+                    self.out.detail(format_step_trace(self.name + " (diese Mod)", m))
+                elif m.get("t") not in TRACE_SKIP:
+                    self.out.trace(f"Mod -> Gastgeber {summarize(m)}" if self.writer is not None
+                                   else f"Mod (nicht verbunden, verworfen) {summarize(m)}")
             if self.writer is not None and msgs:
                 for m in msgs:
                     self.writer.write(protocol.encode(m))

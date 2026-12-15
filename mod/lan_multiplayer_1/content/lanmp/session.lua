@@ -23,7 +23,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.12"
+Session.VERSION = "0.5.13"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -38,7 +38,10 @@ local STEP_TIMEOUT = 60           -- s für die Schritte einer Runde
 local SAVE_PERSIST_TIMEOUT = 5    -- s: so lange auf die Bestätigung des gesicherten Mod-Zustands warten
 local SAVE_APPLY_WAIT = 10        -- s: so lange wartet das Speichern auf eine gerade laufende Fremd-Aktion
 local STEP_SPEED_REPEAT = 1.0     -- s: Tempo-Wunsch höchstens so oft wiederholen
-local STEP_EXCHANGE = 0.05        -- s: Austausch im Schritt-Lockstep (sonst 0,25 / 0,1)
+local STEP_EXCHANGE = 0.02        -- s: Austausch im Schritt-Lockstep (sonst 0,25 / 0,1)
+local STEP_WAIT_REPORT = 5        -- s ohne Fortschritt: melden, worauf die Mod wartet
+local STEP_DONE_RESEND = 2        -- s ohne neue Runde: eigenes "turn_done" wiederholen (falls verloren)
+local STEP_TRACE_EVERY = 2        -- s: Zustand der Runden an die Bridge (Konsolenfenster)
 
 -- opts: api (Adapter), backend (Userdata-Zugriff für den Austausch, siehe
 --       exchange.lua), store (persistente Tabelle aus dem Spielstand), config
@@ -230,6 +233,13 @@ function Session:handle(msg, now)
       s.turns[msg.n] = tonumber(msg.steps) or 1
       s.issued = math.max(s.issued, msg.n)
       if msg.speed ~= nil then self.stepSpeed = msg.speed end
+    elseif not (s and msg.e == s.epoch) and msg.e ~= nil and self.unknownEpoch ~= msg.e then
+      -- Runden einer Epoche, die diese Mod nicht kennt (z.B. nach einem
+      -- Neustart der Mod): ohne Meldung würde der Takt ewig auf uns warten
+      self.unknownEpoch = msg.e
+      self:log("Schritt-Lockstep: Runde " .. tostring(msg.n) .. " einer unbekannten Epoche empfangen ("
+        .. (s and ("eigene " .. tostring(s.epoch)) or "keine Runden gestartet") .. ")")
+      self.ex:send({ t = "step_unknown", e = msg.e, n = msg.n, have = s and s.epoch or "keine" })
     end
   elseif t == "step_start" then
     self:onStepStart(msg, now)
@@ -993,6 +1003,48 @@ function Session:stepCapture(now, force)
   end
 end
 
+-- Worauf wartet die Mod in den Runden? Nach STEP_WAIT_REPORT ohne Fortschritt
+-- ins Protokoll und an die Bridge (dort steht es im Konsolenfenster).
+function Session:noteStepWait(s, now, what)
+  if now - (s.progressAt or now) < STEP_WAIT_REPORT then return end
+  if now - (s.waitReportAt or -math.huge) < STEP_WAIT_REPORT then return end
+  s.waitReportAt = now
+  local secs = math.floor(now - s.progressAt + 0.5)
+  self:log(string.format("Schritt-Lockstep: warte seit %d s – %s (Runde %d)", secs, what, s.done + 1))
+  self.ex:send({ t = "step_wait", e = s.epoch, n = s.done + 1, secs = secs, what = what })
+end
+
+-- Ausführliches Protokoll an? (Bridge-Einstellung "ausfuehrlich", Standard an)
+function Session:tracing()
+  local st = self.ex.status
+  return st ~= nil and st.trace ~= false
+end
+
+-- Alle STEP_TRACE_EVERY s: kompletter Zustand der Runden an die Bridge. Damit
+-- steht im Konsolenfenster, woran es hängt (auch wenn die Runden stehen).
+function Session:sendStepTrace(now)
+  if not self:every("stepTrace", STEP_TRACE_EVERY, now) then return end
+  local s = self.step
+  local q = self.applyQueue[1]
+  local okSpeed, speed = pcall(self.api.getGameSpeed)
+  local okGt, gt = pcall(self.api.getGameTime)
+  local st = self.ex.status or {}
+  self.ex:send({ t = "step_trace", e = s and s.epoch or false,
+    done = s and s.done, issued = s and s.issued, turnsWaiting = s and (function()
+      local c = 0
+      for _ in pairs(s.turns) do c = c + 1 end
+      return c
+    end)(),
+    stepping = (s and s.stepping) and math.floor((now - s.stepAt) * 10 + 0.5) / 10 or false,
+    current = self.current and ((self.current.msg and self.current.msg.kind or "?") .. " #"
+      .. tostring(self.current.msg and self.current.msg.gseq)) or false,
+    queue = #self.applyQueue, nextAt = q and q.at, dirty = #self.dirtyAreas, hold = self.stepHold == true,
+    speed = okSpeed and speed or "?", stepSpeed = self.stepSpeed, gt = okGt and gt or "?",
+    inRead = self.ex.inRead, inSeq = st.inSeq, outSeq = self.ex.outSeq, exErrors = self.ex.errors,
+    exError = self.ex.lastError, doneResent = self.stats.doneResent, oob = self.stats.oob,
+    lostBuilds = self.stats.lostBuilds })
+end
+
 function Session:stepTick(now)
   -- Das Spiel steht still. Eine Tempo-Taste des Spiels wird zum Wunsch an
   -- den Gastgeber, das Spiel wird sofort wieder angehalten.
@@ -1001,13 +1053,18 @@ function Session:stepTick(now)
     self.api.setGameSpeed(0)
     self:requestSpeed(speed, now)
   end
+  self:sendStepTrace(now)
   local s = self.step
   if not s then
     -- Abgleich läuft oder die Runden haben noch nicht begonnen
     self:captureLocal(now)
     return
   end
+  if s.progressDone ~= s.done or not s.progressAt then
+    s.progressDone, s.progressAt = s.done, now
+  end
   if s.stepping then
+    self:noteStepWait(s, now, "Befehl 'Simulationsschritte' (" .. tostring(s.stepsPerTurn) .. ") ohne Rückmeldung")
     if now - s.stepAt > STEP_TIMEOUT then
       s.stepping = false
       self:log("Schritt-Lockstep: keine Rückmeldung vom Befehl 'Simulationsschritte'")
@@ -1021,6 +1078,7 @@ function Session:stepTick(now)
   if s.measure then
     s.measure, s.gt = false, gt
     self.ex:send({ t = "turn_done", e = s.epoch, n = s.done, gt = gt, total = s.total })
+    s.doneSentAt = now
     if s.done % s.checkEvery == 0 then self:sendStepCheck(s) end
   elseif s.gt and math.abs(gt - s.gt) > 1e-6 then
     -- Zwischen den Runden darf die Spielzeit nicht weiterlaufen
@@ -1030,6 +1088,7 @@ function Session:stepTick(now)
       .. "die nächste Prüfung zeigt, ob das Spiel abweicht")
   end
   if self.current then
+    self:noteStepWait(s, now, "Aktion eines Mitspielers wird angewendet")
     if now - self.current.startedAt > APPLY_TIMEOUT then self:finishApply(false, "Zeitüberschreitung") end
     return
   end
@@ -1038,11 +1097,18 @@ function Session:stepTick(now)
   if msg and (tonumber(msg.at) or 0) <= s.done then
     if msg.kind == "build" and #self.dirtyAreas > 0 then
       -- eigene Bauaktionen zuerst senden (danach wird der Bereich still eingelesen)
-      if not self:dirtyReady(now) then return end
+      if not self:dirtyReady(now) then
+        self:noteStepWait(s, now, "eigene Bauaktion wird erfasst")
+        return
+      end
       self:stepCapture(now, true)
     end
     table.remove(self.applyQueue, 1)
     if (tonumber(msg.at) or 0) < s.done then self.stats.lateApply = (self.stats.lateApply or 0) + 1 end
+    if self:tracing() then
+      self:log(string.format("Runde %d: wende Aktion #%s (%s) von %s an (Grenze %s)", s.done, tostring(msg.gseq),
+        tostring(msg.kind), tostring(msg.from), tostring(msg.at)))
+    end
     self:applyNow(msg, now)
     return
   end
@@ -1051,18 +1117,43 @@ function Session:stepTick(now)
     -- Warten auf die nächste Runde: eigene Änderungen gleich erfassen, damit
     -- sie den Gastgeber erreichen, bevor er die nächste Runde vergibt – dann
     -- wenden alle sie an derselben Grenze an
+    if tonumber(self.stepSpeed) == 0 then
+      s.progressAt = now          -- Pause: es kommen absichtlich keine Runden
+    else
+      -- Ging unser "Runde fertig" unterwegs verloren, wartet der Gastgeber auf
+      -- uns und wir auf ihn: Meldung wiederholen (er nimmt nur das Höchste)
+      if s.doneSentAt and now - s.doneSentAt > STEP_DONE_RESEND then
+        s.doneSentAt = now
+        self.stats.doneResent = (self.stats.doneResent or 0) + 1
+        self.ex:send({ t = "turn_done", e = s.epoch, n = s.done, gt = s.gt, total = s.total, again = true })
+      end
+      self:noteStepWait(s, now, "Runde " .. (s.done + 1) .. " vom Gastgeber nicht angekommen (zuletzt erhalten: "
+        .. tostring(s.issued) .. ")")
+    end
     self:stepCapture(now)
     return
   end
   -- Eigene Änderungen gehören zu dieser Grenze: erst erfassen, dann rechnen
-  if not self:dirtyReady(now) then return end
+  if not self:dirtyReady(now) then
+    self:noteStepWait(s, now, "eigene Bauaktion wird erfasst")
+    return
+  end
   self:stepCapture(now, true)
   local n = s.done + 1
   s.turns[n] = nil
   s.stepping, s.stepAt, s.stepsPerTurn = true, now, steps
+  local trace = self:tracing()
+  if trace then self:log(string.format("Runde %d: rechne %d Schritt(e) (Spielzeit %.3f)", n, steps, gt)) end
   self.api.performSimulationSteps(steps, function(ok, err)
-    if self.step ~= s or not s.stepping then return end
+    if self.step ~= s or not s.stepping then
+      self:log(string.format("Runde %d: Rückmeldung kam zu spät (Runden inzwischen neu gestartet)", n))
+      return
+    end
     s.stepping = false
+    if trace then
+      self:log(string.format("Runde %d: gerechnet in %d ms (%s)", n,
+        math.floor((self.api.clock() - s.stepAt) * 1000 + 0.5), ok and "ok" or tostring(err)))
+    end
     if not ok then
       self:log("Schritt-Lockstep: Runde " .. n .. " nicht gerechnet: " .. tostring(err))
       self.ex:send({ t = "turn_done", e = s.epoch, n = n, err = tostring(err or "Befehl fehlgeschlagen") })

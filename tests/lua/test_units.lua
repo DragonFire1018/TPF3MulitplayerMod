@@ -598,7 +598,7 @@ test("Schritt-Lockstep: Spiel steht, Runden rechnen genau die vorgegebenen Schri
   run(0.5)
   eq(w.speed, 0, "im Schritt-Lockstep steht das Spiel")
   truthy(s.stepOn)
-  eq(s.ex.statusInterval, 0.05)
+  eq(s.ex.statusInterval, 0.02)
   local gt0 = w.gt
   s:handle({ t = "step_start", e = "E", speed = 1, steps = 2, checkEvery = 2 }, w.clockValue)
   run(1.0)
@@ -712,6 +712,38 @@ test("Schritt-Lockstep: Bauen im Abgleich wird als verloren gemeldet", function(
   s:handle({ t = "step_start", e = "E2", speed = 1, steps = 1 }, w.clockValue)
   s:onGuiEvent("trackBuilder", "builder.proposalApply", nil, w.clockValue)
   eq(s.stats.lostBuilds, 2, "nach dem Laden zählt wieder alles")
+end)
+
+test("Schritt-Lockstep: Mod meldet, worauf sie wartet, und unbekannte Runden", function()
+  local w = W.new()
+  local s, run = stepSession(w, "client")
+  local sent = {}
+  local orig = s.ex.send
+  s.ex.send = function(ex, m) sent[#sent + 1] = m; return orig(ex, m) end
+  run(0.5)
+  s:handle({ t = "turn", e = "FREMD", n = 19, steps = 1 }, w.clockValue)
+  s:handle({ t = "turn", e = "FREMD", n = 20, steps = 1 }, w.clockValue)
+  local unk = {}
+  for _, m in ipairs(sent) do if m.t == "step_unknown" then unk[#unk + 1] = m end end
+  eq(#unk, 1, "einmal je Epoche")
+  eq(unk[1].e, "FREMD")
+  s:handle({ t = "step_start", e = "E1", speed = 1, steps = 1 }, w.clockValue)
+  local t0 = w.clockValue
+  run(t0 + 6)
+  local waits = {}
+  for _, m in ipairs(sent) do if m.t == "step_wait" then waits[#waits + 1] = m end end
+  eq(#waits, 1, "nach 5 s ohne Runde gemeldet")
+  truthy(waits[1].what:find("nicht angekommen"), waits[1].what)
+  local again = 0
+  for _, m in ipairs(sent) do if m.t == "turn_done" and m.again then again = again + 1 end end
+  truthy(again >= 2, "Runde fertig wird wiederholt (" .. again .. ")")
+  -- Pause: keine Runden mit Absicht, keine Meldung
+  s:handle({ t = "step_speed", speed = 0, by = "x" }, w.clockValue)
+  local before = #waits
+  run(w.clockValue + 12)
+  local n = 0
+  for _, m in ipairs(sent) do if m.t == "step_wait" then n = n + 1 end end
+  eq(n, before, "in der Pause still")
 end)
 
 test("Speichern wartet auf eine gerade laufende Fremd-Aktion", function()

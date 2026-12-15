@@ -50,7 +50,7 @@ HOST_ONLY = {"time"}
 # Nachrichten, die nur die Mod im Spiel schickt (nicht die Lobby im Browser):
 # daran sieht die Bridge, dass die Mod eines Spielers läuft.
 MOD_MESSAGES = {"hello", "presence", "sync_check", "op", "ack", "applyResult", "dettest_result", "saved",
-                "turn_done", "step_check", "step_hold", "step_release"}
+                "turn_done", "step_check", "step_hold", "step_release", "step_wait", "step_unknown", "step_trace"}
 MOD_TIMEOUT = 10.0           # so lange ohne Nachricht der Mod gilt sie als getrennt
 KNOWN_OPS = {"build", "fleet"}
 
@@ -69,7 +69,8 @@ DETTEST_PLAN = [10, 100, 1000]
 DETTEST_TIMEOUTS = {"sync": 900.0, "hostload": 300.0, "run": 600.0}   # s ohne Fortschritt
 # Schritt-Lockstep
 STEP_INTERVAL = 0.2          # s Echtzeit je Runde
-STEP_WINDOW = 1              # so viele Runden darf der Takt dem langsamsten Rechner voraus sein
+STEP_WINDOW = 2              # Standard: so viele Runden darf der Takt dem langsamsten Rechner voraus sein
+STEP_WINDOW_MAX = 5
                              # (1: eine Aktion kommt höchstens eine Runde verspätet an)
 STEP_HOLD_MAX = 2.0          # s: so lange hält ein "step_hold" (Spieler baut gerade) den Takt an
 STEP_CHECK_EVERY = 25        # alle n Runden exakter Vergleich (bei 0,2 s: alle 5 s)
@@ -78,6 +79,9 @@ STEP_MAX_STEPS = 60          # höchstens so viele Schritte je Runde
 STEP_MIN_MEASURE = 5         # so viele Runden des Gastgebers, bevor die Schrittlänge gilt
 STEP_SPEEDS = (0, 1, 2, 3, 4)
 STEP_LOAD_RESEND = 60.0      # s: Lade-Auftrag an den Gastgeber erneut schicken
+STEP_STALL_RESEND = 5.0      # s ohne Fortschritt eines Rechners: seine offenen Runden erneut schicken
+STEP_STALL_SYNC = 30.0       # s ohne Fortschritt: Abgleich, statt für immer zu warten
+STEP_REPORT_EVERY = 2.0      # s: Zustandszeile der Runden im Konsolenfenster
 # Werte des exakten Vergleichs, die keine Neusynchronisation auslösen
 STEP_SOFT_KEYS = {"money"}
 
@@ -140,6 +144,34 @@ def compare_step(a, b):
     return hard, soft
 
 
+def format_step_trace(name, m):
+    """Zustand der Runden aus Sicht einer Mod (Nachricht step_trace) als Zeile."""
+    if not m.get("e"):
+        head = "keine Runden gestartet (Abgleich/Laden)"
+    else:
+        head = f"fertig {m.get('done')}, erhalten bis {m.get('issued')} ({m.get('turnsWaiting')} offen)"
+    parts = [head]
+    if m.get("stepping") is not False and m.get("stepping") is not None:
+        parts.append(f"RECHNET seit {m.get('stepping')} s")
+    if m.get("current"):
+        parts.append(f"wendet an: {m.get('current')}")
+    if m.get("queue"):
+        parts.append(f"Warteschlange {m.get('queue')} (nächste an Grenze {m.get('nextAt')})")
+    if m.get("dirty"):
+        parts.append(f"eigene Bauten offen {m.get('dirty')}")
+    if m.get("hold"):
+        parts.append("Halt gesendet")
+    parts.append(f"Spieltempo {m.get('speed')}, Takt-Tempo {m.get('stepSpeed')}, Spielzeit {m.get('gt')}")
+    parts.append(f"Austausch: gelesen {m.get('inRead')}/{m.get('inSeq')}, geschrieben {m.get('outSeq')}")
+    if m.get("exErrors"):
+        parts.append(f"Austausch-Fehler {m.get('exErrors')} ({m.get('exError')})")
+    for key, label in (("doneResent", "Meldung wiederholt"), ("oob", "Zeit außerhalb"),
+                       ("lostBuilds", "Bauten im Abgleich")):
+        if m.get(key):
+            parts.append(f"{label} {m.get(key)}")
+    return f"  Mod {name}: " + " · ".join(parts)
+
+
 class Player:
     def __init__(self, pid, name, color):
         self.pid = pid
@@ -194,10 +226,12 @@ class Player:
 class HostCore:
     def __init__(self, host_name="Gastgeber", players_file=None, clock=time.time, on_log=None, lobby=False,
                  world_sync_minutes=0, bridge_version=__version__, step_mode=False, det_random=True,
-                 det_order=False, host_game=None):
+                 det_order=False, host_game=None, step_window=STEP_WINDOW):
         self.clock = clock
         self.bridge_version = bridge_version
         self.on_log = on_log
+        self.on_trace = None         # Zustandszeilen (nur Konsole/Protokolldatei, nicht die Lobby)
+        self._report_at = 0.0
         self.players_file = players_file
         self.names = {}              # name -> pid (dauerhaft)
         self.settings = {}           # pid -> {color}
@@ -232,6 +266,11 @@ class HostCore:
         # stehen im Spielstand, gelten ab dem Laden auf allen PCs
         self.det_random = bool(det_random)
         self.det_order = bool(det_order)
+        # Vorlauf: der Takt darf dem langsamsten Rechner so viele Runden voraus
+        # sein. 1 = jede Runde erst nach allen Bestätigungen (exakter, aber jede
+        # Runde kostet einen ganzen Hin- und Rückweg); 2+ = flüssiger, eine
+        # Bauaktion kommt bei den anderen dafür öfter eine Runde später an.
+        self.step_window = max(1, min(STEP_WINDOW_MAX, int(step_window or STEP_WINDOW)))
         self.step = None                   # Zustand der laufenden Epoche (siehe _step_begin)
         self.step_phase = None             # None | "sync" | "hostload" | "run"
         self.step_host = None              # Gastgeber lädt mit: {"at", "loaded", "saved"}
@@ -376,6 +415,14 @@ class HostCore:
 
     def join(self, name, game=None):
         name = (name or "").strip()[:40] or "Spieler"
+        if name == self.players[HOST_PID].name:
+            # Gleicher Name wie der Gastgeber (z.B. derselbe Windows-Benutzername
+            # auf beiden PCs): sonst weiß niemand, wer gemeint ist
+            n = 2
+            while (f"{name} ({n})" in self.names and self.names[f"{name} ({n})"] in self.players
+                   and self.players[self.names[f"{name} ({n})"]].connected):
+                n += 1
+            name = f"{name} ({n})"
         pid = self._pid_for(name)
         existing = self.players.get(pid)
         if existing and existing.connected:
@@ -648,7 +695,7 @@ class HostCore:
             return [(pid, msg) for pid in self._others(sender)]
 
         if self.step_mode and t in ("speed_request", "turn_done", "step_check", "ack", "sync_check",
-                                    "step_hold", "step_release"):
+                                    "step_hold", "step_release", "step_wait", "step_unknown", "step_trace"):
             return self._step_handle(p, msg, t)
 
         if t in ("ack", "speed_request"):
@@ -963,14 +1010,46 @@ class HostCore:
         period = max(STEP_INTERVAL, (self.step or {}).get("period") or STEP_INTERVAL)
         return max(1, min(STEP_MAX_STEPS, int(round(max(1, self.step_speed) * period * 1000.0 / ms))))
 
+    def trace(self, text):
+        if self.on_trace:
+            self.on_trace(text)
+
+    def _step_report(self, now):
+        """Alle STEP_REPORT_EVERY s eine Zeile: wo steht jeder Rechner?"""
+        if now - self._report_at < STEP_REPORT_EVERY:
+            return
+        self._report_at = now
+        st = self.step
+        if self.step_phase != "run" or not st:
+            waiting = [f"{p.name} ({p.state()})" for p in self.players.values()
+                       if p.connected and p.pid != HOST_PID and not p.active]
+            host = (self.step_host or {})
+            self.trace(f"Schritt-Lockstep: Phase {self.step_phase or 'keine'} seit {now - self.step_phase_at:.0f} s"
+                       f" · Gastgeber geladen: {'ja' if host.get('loaded') else 'nein'}"
+                       + (f" · warte auf: {', '.join(waiting)}" if waiting else ""))
+            return
+        done = " · ".join(f"{self.players[pid].name} ({pid}) {n}" for pid, n in sorted(st["done"].items()))
+        stall = st.get("stall")
+        extra = ""
+        if stall:
+            extra = f" · steht seit {now - stall['since']:.1f} s"
+        if st["holds"]:
+            extra += f" · Halt von {', '.join(st['holds'])}"
+        self.trace(f"Runde {st['turn']} (Tempo {self.step_speed}x, {self._step_steps()} Schritte/Runde) · fertig: "
+                   f"{done} · wartet auf: {st.get('waiting') or '–'}{extra}")
+
     def _step_tick(self):
         now = self.clock()
+        if self.step_mode and self.started:
+            self._step_report(now)
         if self.step_phase == "hostload" and now - self.step_phase_at > STEP_LOAD_RESEND:
             self.step_phase_at = now
             self.log("Schritt-Lockstep: Gastgeber hat die Karte noch nicht geladen – Auftrag erneut")
             return [(HOST_PID, {"t": "step_load", "name": SAVE_NAME, "token": self.step_token})]
         st = self.step
         if self.step_phase != "run" or not st or self.step_speed <= 0:
+            if st:
+                st["stall"] = None       # Pause ist kein Hängen
             return []
         parts = self._step_participants()
         if not parts:
@@ -981,12 +1060,14 @@ class HostCore:
                 del st["holds"][pid]
         if st["holds"]:
             st["waiting"] = ", ".join(self.players[pid].name for pid in st["holds"]) + " (baut)"
+            st["stall"] = None
             return []
         slowest = min(parts, key=lambda pid: st["done"].get(pid, 0))
-        if st["turn"] - st["done"].get(slowest, 0) >= STEP_WINDOW:
+        if st["turn"] - st["done"].get(slowest, 0) >= self.step_window:
             st["waiting"] = self.players[slowest].name
-            return []
+            return self._step_stalled(slowest, now)
         st["waiting"] = None
+        st["stall"] = None
         if now - st["at"] < STEP_INTERVAL:
             return []
         if st["issued_at"] is not None:
@@ -1000,7 +1081,34 @@ class HostCore:
         self.step_stats["turns"] += 1
         msg = {"t": "turn", "e": st["epoch"], "n": st["turn"], "steps": self._step_steps(),
                "speed": self.step_speed}
+        sent = st.setdefault("sent", {})
+        sent[st["turn"]] = msg
+        sent.pop(st["turn"] - 50, None)
         return [(pid, msg) for pid in parts]
+
+    def _step_stalled(self, pid, now):
+        """Ein Rechner meldet seine Runde nicht. Nach STEP_STALL_RESEND bekommt er
+        die offenen Runden noch einmal (falls eine Nachricht verloren ging),
+        nach STEP_STALL_SYNC laden alle die Karte neu, statt ewig zu warten."""
+        st = self.step
+        done = st["done"].get(pid, 0)
+        stall = st.get("stall")
+        if not stall or stall["pid"] != pid or stall["done"] != done:
+            st["stall"] = {"pid": pid, "done": done, "since": now, "resent": False}
+            return []
+        waited = now - stall["since"]
+        name = self.players[pid].name
+        if waited > STEP_STALL_SYNC:
+            self.step_stats["stalls"] = self.step_stats.get("stalls", 0) + 1
+            self.log(f"Schritt-Lockstep: {name} hat Runde {done + 1} seit {waited:.0f} s nicht gemeldet")
+            return self._step_sync(f"Runde {done + 1} hängt bei {name}")
+        if waited > STEP_STALL_RESEND and not stall["resent"]:
+            stall["resent"] = True
+            self.log(f"Schritt-Lockstep: warte seit {waited:.0f} s auf {name} (Runde {done + 1}) – "
+                     "schicke die offenen Runden erneut")
+            sent = st.get("sent", {})
+            return [(pid, sent[n]) for n in range(done + 1, st["turn"] + 1) if n in sent]
+        return []
 
     def _step_schedule(self, p, msg):
         """Grenze, an der alle anderen diese Aktion anwenden."""
@@ -1020,6 +1128,9 @@ class HostCore:
 
     def _step_handle(self, p, msg, t):
         st = self.step
+        if t == "step_trace":
+            self.trace(format_step_trace(f"{p.name} ({p.pid})", msg))
+            return []
         if t == "speed_request":
             if not p.active:
                 return []
@@ -1043,6 +1154,15 @@ class HostCore:
         if t == "step_release":
             st["holds"].pop(p.pid, None)
             return []
+        if t == "step_wait":
+            # Die Mod wartet selbst auf etwas (Diagnose fürs Protokoll)
+            self.log(f"Schritt-Lockstep: {p.name} wartet seit {msg.get('secs')} s – {str(msg.get('what'))[:120]} "
+                     f"(Runde {msg.get('n')})")
+            return []
+        if t == "step_unknown":
+            # Die Mod bekommt Runden, kennt die Epoche aber nicht (z.B. neu gestartet)
+            self.log(f"Schritt-Lockstep: {p.name} kennt die laufenden Runden nicht ({msg.get('have')})")
+            return self._step_sync(f"{p.name} hat die Runden verloren")
         if t == "turn_done":
             n = msg.get("n")
             if not isinstance(n, int):
@@ -1050,7 +1170,15 @@ class HostCore:
             if msg.get("err"):
                 self.log(f"Schritt-Lockstep: {p.name} konnte Runde {n} nicht rechnen ({msg.get('err')})")
                 return self._step_sync(f"Runde {n} bei {p.name} fehlgeschlagen")
-            st["done"][p.pid] = max(st["done"].get(p.pid, 0), n)
+            before = st["done"].get(p.pid, 0)
+            st["done"][p.pid] = max(before, n)
+            if msg.get("again"):
+                if n > before:
+                    # die erste Meldung ist unterwegs verloren gegangen
+                    self.step_stats["lostDone"] = self.step_stats.get("lostDone", 0) + 1
+                    self.log(f"Schritt-Lockstep: Meldung 'Runde {n} fertig' von {p.name} kam erst beim "
+                             "zweiten Mal an")
+                return []
             if p.pid == HOST_PID:
                 self._step_measure(n, msg)
             return []
@@ -1159,6 +1287,7 @@ class HostCore:
         return {"on": self.step_mode, "phase": self.step_phase, "turn": st.get("turn"),
                 "speed": self.step_speed, "steps": self._step_steps(), "msPerStep": self.step_ms,
                 "waiting": st.get("waiting"), "interval": STEP_INTERVAL, "stats": dict(self.step_stats),
+                "window": self.step_window,
                 "det": {"random": self.det_random, "order": self.det_order}}
 
     # Determinismus-Test --------------------------------------------------------
