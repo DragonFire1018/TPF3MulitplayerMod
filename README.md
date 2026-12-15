@@ -81,10 +81,10 @@ Dafür braucht es keinen Mitspieler: Spiel mit Mod laden, `LAN-MP Gastgeber.bat`
    - „kein Austauschordner beschreibbar“: das Spiel hat keinen der drei Ordner angenommen. Die Tafel nennt unter „Schreiben dort“ die Fehlermeldung je Ordner – bitte die Zeile `[LAN-MP] Kann in keinen Austauschordner schreiben …` aus dem Spiel-Log melden.
    - „Bridge nicht verbunden“: die Mod kann schreiben, aber keine Bridge antwortet.
    - „keine Daten vom Game-Script“: das Game-Script der Mod läuft nicht. Steht im Spiel-Log eine Zeile mit `[LAN-MP]`?
-2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.11“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
-3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.11) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
+2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.12“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
+3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.12) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
 4. **Austauschordner** (siehe Tafel, z.B. `…\local\mod_presets`): dort liegen `probe.lua`, `status.lua` und kurzlebige `in_…`/`out_…`-Dateien (in `mod_presets` jeweils mit `lanmp_` davor). Die Bridge meldet im Konsolenfenster „Die Mod schreibt in …“, wenn sie dorthin wechselt.
-5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.11 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
+5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.12 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
 
 Was sich allein **nicht** prüfen lässt: das Übertragen von Bauten an andere PCs, den Karten-Abgleich und den Determinismus-Test. Dafür braucht es mindestens einen Mitspieler.
 
@@ -281,6 +281,7 @@ Den Bericht bitte an den Entwickler der Mod schicken. Ob es den Eingriff später
 
 ## Fehlerbehebung
 
+- **„Der Anschluss 47800 ist auf diesem PC schon belegt“** (bis 0.5.11: Absturz mit `WinError 10048`) → Auf diesem PC läuft die Bridge schon, meist in einem zweiten Fenster „TPF3 LAN-Multiplayer“. Das alte Fenster schließen bzw. mit Strg+C beenden und neu starten. Pro PC immer nur eine Bridge (Gastgeber **oder** Beitreten).
 - **„LAN-MP: kein Austauschordner beschreibbar“** → Das Spiel nimmt keinen der drei Austauschordner an (`lanmp`, `mods\lan_multiplayer_1\lanmp`, `mod_presets`). Prüfen, ob der Mod-Ordner den Unterordner `lanmp` enthält (er gehört zur Mod), und die Zeile `[LAN-MP] Kann in keinen Austauschordner schreiben …` aus dem Spiel-Log melden.
 - **Einträge `lanmp_…` bei den Mod-Voreinstellungen** → Schreibt die Mod in `mod_presets`, können ihre Dateien (`lanmp_probe`, `lanmp_status`) in der Liste der Mod-Voreinstellungen auftauchen. Nicht laden; sie lassen sich bei geschlossenem Spiel gefahrlos löschen.
 - **„LAN-MP: lädt …“ bzw. „keine Daten vom Game-Script“** → Das Game-Script der Mod antwortet nicht. Das Spiel-Log auf Zeilen mit `[LAN-MP]` durchsehen.

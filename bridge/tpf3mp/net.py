@@ -1,6 +1,7 @@
 """Netzwerkschicht: Gastgeber (TCP-Server) und Mitspieler (TCP-Client)."""
 
 import asyncio
+import errno
 import base64
 import hashlib
 import json
@@ -71,6 +72,21 @@ def save_files(save_dir, name=SAVE_NAME):
 
 DEFAULT_WEB_PORT = 47880
 LOBBY_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lobby.html")
+
+
+# "Adresse wird schon verwendet": Linux/macOS (errno) und Windows (WSAEADDRINUSE)
+ADDR_IN_USE = {errno.EADDRINUSE, 10048}
+
+
+class PortBusy(Exception):
+    """Der Anschluss des Gastgebers ist schon belegt (meist: Bridge läuft bereits)."""
+
+    def __init__(self, port):
+        self.port = port
+        super().__init__(
+            f"Der Anschluss {port} ist auf diesem PC schon belegt. Meist läuft die Bridge hier bereits "
+            "in einem anderen Fenster (\"TPF3 LAN-Multiplayer\"): dieses Fenster schließen bzw. die alte "
+            "Bridge mit Strg+C beenden und dann neu starten. Auf einem PC immer nur eine Bridge starten.")
 
 
 class WebLobby:
@@ -257,8 +273,15 @@ class HostRuntime:
         self.write_status()
 
     async def start(self):
+        # Erst den Anschluss belegen: läuft hier schon eine Bridge, bleibt ihr
+        # Austausch mit der Mod unberührt
+        try:
+            self.server = await asyncio.start_server(self.on_client, self.bind, self.port, limit=protocol.MAX_LINE)
+        except OSError as e:
+            if e.errno in ADDR_IN_USE or getattr(e, "winerror", None) == 10048:
+                raise PortBusy(self.port) from None
+            raise
         self.write_status()
-        self.server = await asyncio.start_server(self.on_client, self.bind, self.port, limit=protocol.MAX_LINE)
         if self.discovery_port is not False:
             try:
                 kw = {"port": self.discovery_port} if self.discovery_port else {}

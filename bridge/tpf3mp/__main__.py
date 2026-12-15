@@ -14,7 +14,7 @@ import webbrowser
 
 from . import DEFAULT_PORT, __version__
 from . import gameinfo, paths
-from .net import DEFAULT_WEB_PORT, ClientRuntime, HostRuntime
+from .net import DEFAULT_WEB_PORT, ClientRuntime, HostRuntime, PortBusy
 
 
 def normalize_userdata(path):
@@ -180,6 +180,9 @@ def main(argv=None):
         asyncio.run(run_host() if args.cmd == "host" else run_join())
     except KeyboardInterrupt:
         print("\nBridge beendet.")
+    except PortBusy as e:
+        print("\nFEHLER: " + str(e))
+        return 2
     return 0
 
 
