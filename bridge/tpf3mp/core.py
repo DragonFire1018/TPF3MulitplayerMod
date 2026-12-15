@@ -50,7 +50,8 @@ HOST_ONLY = {"time"}
 # Nachrichten, die nur die Mod im Spiel schickt (nicht die Lobby im Browser):
 # daran sieht die Bridge, dass die Mod eines Spielers läuft.
 MOD_MESSAGES = {"hello", "presence", "sync_check", "op", "ack", "applyResult", "dettest_result", "saved",
-                "turn_done", "step_check", "step_hold", "step_release", "step_wait", "step_unknown", "step_trace"}
+                "turn_done", "step_check", "step_hold", "step_release", "step_wait", "step_unknown", "step_trace",
+                "tpos", "tlate"}
 MOD_TIMEOUT = 10.0           # so lange ohne Nachricht der Mod gilt sie als getrennt
 KNOWN_OPS = {"build", "fleet"}
 
@@ -82,6 +83,20 @@ STEP_LOAD_RESEND = 60.0      # s: Lade-Auftrag an den Gastgeber erneut schicken
 STEP_STALL_RESEND = 5.0      # s ohne Fortschritt eines Rechners: seine offenen Runden erneut schicken
 STEP_STALL_SYNC = 30.0       # s ohne Fortschritt: Abgleich, statt für immer zu warten
 STEP_REPORT_EVERY = 2.0      # s: Zustandszeile der Runden im Konsolenfenster
+
+# Gleichtakt (Art "takt", Standard): die Spiele laufen selbst im normalen
+# Tempo, der Gastgeber gibt nur eine Grenze vor ("grant": bis Spielzeit g ms).
+# Aktionen gelten zu einer festen Spielzeit (at, ms) und werden im
+# Simulationsteil der Mod genau dort ausgeführt; Prüfungen alle TAKT_CHECK_MS.
+STEP_STYLES = ("takt", "runden")
+STEP_STYLE_LABELS = {"takt": "Gleichtakt", "runden": "Runden"}
+TAKT_CHECK_MS = 15000        # ms Spielzeit zwischen zwei exakten Prüfungen
+TAKT_LEAD_PER_WINDOW = 0.75  # s Echtzeit Vorsprung je "vorlauf" (Standard 2 -> 1,5 s)
+TAKT_GRANT_EVERY = 1.0       # s: Grenze spätestens so oft erneut schicken
+TAKT_LEADER_TTL = 20.0       # s: so lange bleibt ein Spieler nach seiner letzten Aktion "Bauender"
+TAKT_LEADER_IDLE = 0.3       # s nach seiner Meldung "baut" (die gilt 1 s), bevor ein anderer Bauender werden kann
+TAKT_BUSY_REAL = 0.4         # s Echtzeit: so weit bleiben die anderen hinter dem Bauenden (+ 1 Schritt)
+TAKT_STALL_MOVE = 200.0      # ms Spielzeit: weniger Fortschritt zählt als Stillstand
 # Werte des exakten Vergleichs, die keine Neusynchronisation auslösen
 STEP_SOFT_KEYS = {"money"}
 
@@ -144,8 +159,42 @@ def compare_step(a, b):
     return hard, soft
 
 
+def format_takt_trace(name, m):
+    """Zustand des Gleichtakts aus Sicht einer Mod (step_trace mit style "takt")."""
+    t = m.get("takt") if isinstance(m.get("takt"), dict) else {}
+
+    def sec(v):
+        return f"{v / 1000.0:.1f} s" if isinstance(v, (int, float)) and not isinstance(v, bool) else "–"
+    parts = [f"Spielzeit {sec(t.get('gtm'))}, Grenze {sec(t.get('grant')) if t.get('grant') else 'noch keine'}"]
+    if t.get("held"):
+        parts.append("WARTET" + (f" ({t.get('why')})" if t.get("why") else ""))
+    if t.get("selfHold"):
+        parts.append("hält für eigenen Bau an")
+    if t.get("busy"):
+        parts.append("baut gerade")
+    parts.append(f"Simulationsteil {'bereit' if t.get('engineOk') else 'NICHT bereit'}"
+                 + (" – NOTBETRIEB" if t.get("fallback") else ""))
+    parts.append(f"Aktionen offen {t.get('sent')} (+{t.get('pending')} neu), ausgeführt {t.get('applied')}, "
+                 f"zu spät {t.get('late')}, Prüfungen {t.get('checks')}")
+    if t.get("stepMs"):
+        parts.append(f"Schritt {t.get('stepMs')} ms" + (f" (größter Sprung {t.get('maxStep')} ms)"
+                                                        if t.get("maxStep") and t.get("maxStep") != t.get("stepMs") else ""))
+    parts.append(f"angehalten {t.get('holds')}×")
+    parts.append(f"Spieltempo {m.get('speed')}, Takt-Tempo {m.get('stepSpeed')}")
+    if m.get("dirty"):
+        parts.append(f"eigene Bauten offen {m.get('dirty')}")
+    if m.get("current"):
+        parts.append(f"wendet an: {m.get('current')}")
+    parts.append(f"Austausch: gelesen {m.get('inRead')}/{m.get('inSeq')}, geschrieben {m.get('outSeq')}")
+    if m.get("exErrors"):
+        parts.append(f"Austausch-Fehler {m.get('exErrors')} ({m.get('exError')})")
+    return f"  Mod {name}: " + " · ".join(parts)
+
+
 def format_step_trace(name, m):
     """Zustand der Runden aus Sicht einer Mod (Nachricht step_trace) als Zeile."""
+    if m.get("style") == "takt" and m.get("e"):
+        return format_takt_trace(name, m)
     if not m.get("e"):
         head = "keine Runden gestartet (Abgleich/Laden)"
     else:
@@ -226,7 +275,7 @@ class Player:
 class HostCore:
     def __init__(self, host_name="Gastgeber", players_file=None, clock=time.time, on_log=None, lobby=False,
                  world_sync_minutes=0, bridge_version=__version__, step_mode=False, det_random=True,
-                 det_order=False, host_game=None, step_window=STEP_WINDOW):
+                 det_order=False, host_game=None, step_window=STEP_WINDOW, step_style="takt"):
         self.clock = clock
         self.bridge_version = bridge_version
         self.on_log = on_log
@@ -271,6 +320,9 @@ class HostCore:
         # Runde kostet einen ganzen Hin- und Rückweg); 2+ = flüssiger, eine
         # Bauaktion kommt bei den anderen dafür öfter eine Runde später an.
         self.step_window = max(1, min(STEP_WINDOW_MAX, int(step_window or STEP_WINDOW)))
+        # Art des Lockstep: "takt" (Spiele laufen flüssig, Aktionen zu fester
+        # Spielzeit) oder "runden" (Spiele stehen, der Gastgeber gibt Runden vor)
+        self.step_style = step_style if step_style in STEP_STYLES else "takt"
         self.step = None                   # Zustand der laufenden Epoche (siehe _step_begin)
         self.step_phase = None             # None | "sync" | "hostload" | "run"
         self.step_host = None              # Gastgeber lädt mit: {"at", "loaded", "saved"}
@@ -695,7 +747,8 @@ class HostCore:
             return [(pid, msg) for pid in self._others(sender)]
 
         if self.step_mode and t in ("speed_request", "turn_done", "step_check", "ack", "sync_check",
-                                    "step_hold", "step_release", "step_wait", "step_unknown", "step_trace"):
+                                    "step_hold", "step_release", "step_wait", "step_unknown", "step_trace",
+                                    "tpos", "tlate"):
             return self._step_handle(p, msg, t)
 
         if t in ("ack", "speed_request"):
@@ -886,6 +939,37 @@ class HostCore:
     #  Prüfung: alle STEP_CHECK_EVERY Runden melden alle ihre Messwerte direkt
     #  nach den Schritten (vor den Aktionen dieser Grenze); der Gastgeber
     #  vergleicht exakt. Zweimal hintereinander verschieden -> neuer Abgleich.
+    #
+    # Art "takt" (Gleichtakt, Standard) – Phasen 1 und 2 wie oben, dann:
+    #  run: die Spiele laufen selbst im gewählten Tempo (flüssig wie allein).
+    #       Jede Mod meldet laufend ihre Spielzeit ("tpos", ms). Der Gastgeber
+    #       gibt jedem eine Grenze ("grant": g ms), bis zu der er laufen darf:
+    #       Spielzeit des Langsamsten + Vorlauf. Wer an seiner Grenze ist, hält
+    #       kurz an (Tempo 0) und läuft weiter, sobald sie wächst.
+    #  Aktionen: der Bauende hat sie zur Spielzeit gtm schon (Bauwerk:
+    #       timeBuilt, Fahrzeug: purchaseTime, sonst Zeit des Bauereignisses);
+    #       alle anderen führen sie im Simulationsteil der Mod genau bei
+    #       Spielzeit at = gtm aus. Damit niemand diese Zeit schon überschritten
+    #       hat, bleiben alle anderen hinter dem, der gerade baut ("Bauender",
+    #       busy in tpos), und beim Bauen selbst hält "step_hold" (gt) sie an.
+    #       Kam eine Aktion trotzdem zu spät, meldet die Mod "tlate".
+    #  Prüfung: alle TAKT_CHECK_MS Spielzeit misst der Simulationsteil jeder
+    #       Mod im selben Schritt; Vergleich wie bei den Runden (n = Spielzeit).
+    def set_step_style(self, style):
+        """Art des Lockstep umschalten. Läuft er gerade, laden alle dieselbe
+        Karte und beginnen in der neuen Art (die Epoche hängt an der Art)."""
+        if style not in STEP_STYLES or style == self.step_style:
+            return []
+        self.step_style = style
+        label = STEP_STYLE_LABELS[style]
+        self.log(f"Lockstep-Art: {label}")
+        out = []
+        if self.step_mode and self.started:
+            out += self._info_all(f"Lockstep-Art umgestellt auf {label} – alle laden dieselbe Karte.")
+            out += self._step_sync(f"Art {label}")
+        out += self._broadcast_players()
+        return out
+
     def set_step_mode(self, on):
         on = bool(on)
         if on == self.step_mode:
@@ -893,7 +977,7 @@ class HostCore:
         self.step_mode = on
         out = []
         if on:
-            self.log("Schritt-Lockstep eingeschaltet (experimentell)")
+            self.log(f"Lockstep eingeschaltet (Art: {STEP_STYLE_LABELS[self.step_style]})")
             self.paused_for_sync = False
             if self.started:
                 out += self._info_all("Schritt-Lockstep eingeschaltet – alle laden dieselbe Karte, "
@@ -908,8 +992,9 @@ class HostCore:
                 for p in self.players.values():
                     if p.connected and p.sync_token and not p.active and p.pid != HOST_PID:
                         out += self._start_sync_one(p.pid)
-        out += [(HOST_PID, {"t": "step_mode", "on": on, "speed": self.step_speed})]
-        out += [(pid, {"t": "step_mode", "on": on, "speed": self.step_speed}) for pid in self._others(HOST_PID)]
+        note = {"t": "step_mode", "on": on, "speed": self.step_speed, "style": self.step_style}
+        out += [(HOST_PID, note)]
+        out += [(pid, note) for pid in self._others(HOST_PID)]
         out += self._broadcast_players()
         return out
 
@@ -972,9 +1057,14 @@ class HostCore:
         """Alle Rechner stehen auf demselben Spielstand: neue Epoche, Runden beginnen bei 1."""
         participants = [HOST_PID] + self._others(HOST_PID, active_only=True)
         epoch = uuid.uuid4().hex[:8]
+        style = self.step_style
         self.step = {"epoch": epoch, "turn": 0, "at": self.clock(), "done": {pid: 0 for pid in participants},
                      "checks": {}, "late": [], "mismatch": {}, "host_gt": [], "waiting": None,
-                     "holds": {}, "period": STEP_INTERVAL, "issued_at": None}
+                     "holds": {}, "period": STEP_INTERVAL, "issued_at": None, "style": style,
+                     # Gleichtakt: gemeldete Spielzeit (ms), vergebene Grenzen, Aktivität
+                     "gt": {pid: None for pid in participants}, "grant": {}, "grant_at": {},
+                     "grant_speed": {}, "busy": {}, "leader": None, "moved": {},
+                     "check_keep": 10 * (TAKT_CHECK_MS if style == "takt" else STEP_CHECK_EVERY)}
         self.step_phase, self.step_phase_at = "run", self.clock()
         self.step_stats["epochs"] += 1
         for pid in participants:
@@ -990,11 +1080,14 @@ class HostCore:
         if backlog:
             self.log(f"Schritt-Lockstep: {len(backlog)} Aktion(en) aus der Zeit des Abgleichs werden nachgeholt")
         start = {"t": "step_start", "e": epoch, "speed": self.step_speed, "steps": self._step_steps(),
-                 "checkEvery": STEP_CHECK_EVERY}
+                 "checkEvery": STEP_CHECK_EVERY, "style": style}
+        if style == "takt":
+            start.update(checkMs=TAKT_CHECK_MS, **self._takt_params())
         for pid in participants:
             out += [(pid, m) for m in backlog]
             out.append((pid, start))
-        self.log(f"Schritt-Lockstep läuft (Epoche {epoch}, {len(participants)} Rechner)")
+        self.log(f"{'Gleichtakt' if style == 'takt' else 'Schritt-Lockstep'} läuft "
+                 f"(Epoche {epoch}, {len(participants)} Rechner)")
         out += self._broadcast_players()
         return out
 
@@ -1028,6 +1121,9 @@ class HostCore:
                        f" · Gastgeber geladen: {'ja' if host.get('loaded') else 'nein'}"
                        + (f" · warte auf: {', '.join(waiting)}" if waiting else ""))
             return
+        if st.get("style") == "takt":
+            self.trace(self._takt_report_line(now))
+            return
         done = " · ".join(f"{self.players[pid].name} ({pid}) {n}" for pid, n in sorted(st["done"].items()))
         stall = st.get("stall")
         extra = ""
@@ -1047,6 +1143,8 @@ class HostCore:
             self.log("Schritt-Lockstep: Gastgeber hat die Karte noch nicht geladen – Auftrag erneut")
             return [(HOST_PID, {"t": "step_load", "name": SAVE_NAME, "token": self.step_token})]
         st = self.step
+        if self.step_phase == "run" and st and st.get("style") == "takt":
+            return self._takt_tick(now)
         if self.step_phase != "run" or not st or self.step_speed <= 0:
             if st:
                 st["stall"] = None       # Pause ist kein Hängen
@@ -1113,6 +1211,8 @@ class HostCore:
     def _step_schedule(self, p, msg):
         """Grenze, an der alle anderen diese Aktion anwenden."""
         st = self.step
+        if st.get("style") == "takt":
+            return self._takt_schedule(p, msg)
         at = st["turn"]
         bnd = msg.get("bnd") if msg.get("e") == st["epoch"] else None
         hold = st["holds"].get(p.pid)
@@ -1125,6 +1225,227 @@ class HostCore:
             st["late"] = st["late"][-200:]
             self.step_stats["late"] += 1
         return {"at": at, "e": st["epoch"]}
+
+    # Gleichtakt ---------------------------------------------------------------
+    def _takt_params(self):
+        """Abstände in ms Spielzeit. Die Wege zwischen den PCs kosten Echtzeit,
+        darum wachsen sie mit dem Tempo.
+          m:    so nah an ihrer Grenze hält eine Mod an (der Befehl "Tempo 0"
+                wirkt erst im nächsten Schritt)
+          r:    so viel Luft braucht sie, um wieder loszulaufen (> m, sonst
+                stottert sie an der Grenze)
+          busy: so weit bleiben alle hinter dem, der gerade baut
+          lead: Vorsprung vor dem Langsamsten. Groß genug, dass der Bauende
+                nicht selbst anhalten muss, wenn alle hinter ihm bleiben."""
+        step = float(self.step_ms or STEP_DEFAULT_MS)
+        sp = max(1, self.step_speed)
+        m = 2 * step + 50 * sp
+        r = m + step
+        busy = step + TAKT_BUSY_REAL * 1000.0 * sp
+        lead = max(busy + 2 * r + 2 * step, TAKT_LEAD_PER_WINDOW * self.step_window * 1000.0 * sp)
+        return {"m": int(m), "r": int(r), "busy": int(busy), "lead": int(lead), "step": int(step)}
+
+    def _takt_leader(self, now, parts):
+        """Wer zuletzt gebaut/gekauft hat, ist der "Bauende": alle anderen bleiben
+        hinter ihm, damit seine Aktionen bei ihnen noch rechtzeitig ankommen.
+        Gewechselt wird, sobald er nicht mehr als "baut" gemeldet ist (+TAKT_LEADER_IDLE) –
+        bauen zwei gleichzeitig, kann nur einer exakt sein."""
+        st = self.step
+        busy = st["busy"]
+        cur = st.get("leader")
+        cand = [pid for pid in parts if now - busy.get(pid, -1e12) < TAKT_LEADER_TTL]
+        if cur not in cand:
+            cur = None
+        if cand:
+            newest = max(cand, key=lambda pid: busy[pid])
+            if newest != cur and (cur is None or now - busy[cur] >= TAKT_LEADER_IDLE):
+                cur = newest
+        if cur != st.get("leader"):
+            self.trace(f"Gleichtakt: {'bauend ist jetzt ' + self.players[cur].name if cur else 'niemand baut mehr'}"
+                       " – die anderen bleiben dahinter")
+        st["leader"] = cur
+        return cur
+
+    def _takt_grants(self, now, parts):
+        """Grenze (ms Spielzeit) und Grund für jeden Rechner."""
+        st = self.step
+        prm = self._takt_params()
+        gts = st["gt"]
+        low = min(gts[pid] for pid in parts)
+        leader = self._takt_leader(now, parts)
+        res = {}
+        for pid in parts:
+            g, why = low + prm["lead"], None
+            for q, (s_ms, _since) in st["holds"].items():
+                if q != pid and s_ms - prm["step"] < g:
+                    g, why = s_ms - prm["step"], f"{self.players[q].name} baut gerade"
+            if leader and leader != pid and gts[leader] - prm["busy"] < g:
+                g, why = gts[leader] - prm["busy"], f"bleibt hinter {self.players[leader].name}"
+            res[pid] = (int(g), why)
+        return res, prm
+
+    def _takt_tick(self, now):
+        st = self.step
+        parts = self._step_participants()
+        if not parts:
+            return []
+        for pid, (_s, since) in list(st["holds"].items()):
+            if now - since > STEP_HOLD_MAX or pid not in parts:
+                del st["holds"][pid]
+        missing = [pid for pid in parts if st["gt"].get(pid) is None]
+        if missing:
+            # noch nicht jeder hat seine Spielzeit gemeldet: niemand läuft los
+            st["waiting"] = ", ".join(self.players[pid].name for pid in missing) + " (meldet sich nicht)"
+            return self._takt_stalled(missing[0], now, None)
+        grants, prm = self._takt_grants(now, parts)
+        out = []
+        for pid in parts:
+            g, why = grants[pid]
+            last = st["grant"].get(pid)
+            if (last is None or g < last or g - last >= max(prm["step"], prm["r"] // 2)
+                    or st["grant_speed"].get(pid) != self.step_speed
+                    or now - st["grant_at"].get(pid, -1e12) >= TAKT_GRANT_EVERY):
+                st["grant"][pid] = g
+                st["grant_at"][pid] = now
+                st["grant_speed"][pid] = self.step_speed
+                msg = {"t": "grant", "e": st["epoch"], "g": g, "speed": self.step_speed,
+                       "m": prm["m"], "r": prm["r"]}
+                if why:
+                    msg["why"] = why
+                out.append((pid, msg))
+        # Wer bremst? Der Langsamste, wenn jemand anderes an seiner Grenze steht
+        slowest = min(parts, key=lambda pid: st["gt"][pid])
+        waiting = [pid for pid in parts if pid != slowest
+                   and st["gt"][pid] >= grants[pid][0] - prm["m"] and not grants[pid][1]]
+        st["waiting"] = self.players[slowest].name if waiting else None
+        if self.step_speed <= 0:
+            st["stall"] = None          # Pause ist kein Hängen
+            return out
+        # Hängen: der Langsamste dürfte laufen, kommt aber nicht voran
+        if grants[slowest][0] - st["gt"][slowest] > prm["r"]:
+            out += self._takt_stalled(slowest, now, st["gt"][slowest])
+        else:
+            st["stall"] = None
+        return out
+
+    def _takt_stalled(self, pid, now, gt):
+        """Ein Rechner kommt nicht voran, obwohl er dürfte (oder meldet sich
+        nicht). Nach STEP_STALL_RESEND bekommt er Start und Grenze noch einmal,
+        nach STEP_STALL_SYNC laden alle die Karte neu."""
+        st = self.step
+        stall = st.get("stall")
+        moved = gt is not None and stall and stall.get("gt") is not None and gt - stall["gt"] >= TAKT_STALL_MOVE
+        if not stall or stall["pid"] != pid or moved or (gt is not None and stall.get("gt") is None):
+            st["stall"] = {"pid": pid, "gt": gt, "since": now, "resent": False}
+            return []
+        waited = now - stall["since"]
+        name = self.players[pid].name
+        what = "meldet keine Spielzeit" if gt is None else f"steht bei Spielzeit {gt / 1000.0:.1f} s"
+        if waited > STEP_STALL_SYNC:
+            self.step_stats["stalls"] = self.step_stats.get("stalls", 0) + 1
+            self.log(f"Gleichtakt: {name} {what} – seit {waited:.0f} s")
+            return self._step_sync(f"Gleichtakt hängt bei {name}")
+        if waited > STEP_STALL_RESEND and not stall["resent"]:
+            stall["resent"] = True
+            self.log(f"Gleichtakt: {name} {what} seit {waited:.0f} s – schicke Start und Grenze erneut")
+            st["grant"].pop(pid, None)
+            prm = self._takt_params()
+            return [(pid, {"t": "step_start", "e": st["epoch"], "speed": self.step_speed, "style": "takt",
+                           "steps": self._step_steps(), "checkEvery": STEP_CHECK_EVERY,
+                           "checkMs": TAKT_CHECK_MS, "again": True, **prm})]
+        return []
+
+    def _takt_pos(self, p, msg):
+        st = self.step
+        gt = msg.get("gt")
+        if isinstance(gt, (int, float)) and not isinstance(gt, bool):
+            st["gt"][p.pid] = float(gt)
+        if msg.get("busy"):
+            st["busy"][p.pid] = self.clock()
+        ms = msg.get("stepMs")
+        if (p.pid == HOST_PID and isinstance(ms, (int, float)) and not isinstance(ms, bool)
+                and 20 <= ms <= 5000):
+            if self.step_ms is None or abs(ms - self.step_ms) > 0.05 * self.step_ms:
+                self.log(f"Gleichtakt: ein Simulationsschritt = {ms:.0f} ms Spielzeit")
+            self.step_ms = float(ms)
+        return []
+
+    def _takt_hold(self, p, msg):
+        """Ein Spieler hat gerade gebaut (Spielzeit gt): niemand sonst darf
+        diese Zeit erreichen, bevor seine Aktion da ist. Der Baubereich wird
+        bei allen anderen sofort als Bauverbotszone markiert."""
+        st = self.step
+        gt = msg.get("gt")
+        if isinstance(gt, (int, float)) and not isinstance(gt, bool):
+            st["holds"][p.pid] = (float(gt), self.clock())
+            st["busy"][p.pid] = self.clock()
+        area = msg.get("area")
+        if isinstance(area, dict):
+            zone = {"t": "zone", "from": p.pid, "area": area}
+            return [(pid, zone) for pid in self._step_participants() if pid != p.pid]
+        return []
+
+    def _takt_late(self, p, msg):
+        """Eine Aktion kam bei einem Rechner erst nach ihrer Spielzeit an: bis
+        dahin weicht er ab, die Prüfungen dazwischen zählen nicht."""
+        st = self.step
+        at, gt = msg.get("at"), msg.get("gt")
+        if not (isinstance(at, (int, float)) and isinstance(gt, (int, float)) and gt > at):
+            return []
+        st["late"].append((at, gt))
+        st["late"] = st["late"][-200:]
+        self.step_stats["late"] += 1
+        self.log(f"Gleichtakt: Aktion #{msg.get('gseq')} kam bei {p.name} {(gt - at) / 1000.0:.1f} s "
+                 "Spielzeit zu spät an – bis dahin kann sein Spiel abweichen")
+        return []
+
+    def _takt_schedule(self, p, msg):
+        """Spielzeit, zu der alle anderen diese Aktion ausführen: dieselbe wie
+        beim Bauenden."""
+        st = self.step
+        gtm = msg.get("gtm") if msg.get("e") == st["epoch"] else None
+        others = {pid: g for pid, g in st["gt"].items() if pid != p.pid and g is not None}
+        if isinstance(gtm, (int, float)) and not isinstance(gtm, bool):
+            at = int(gtm)
+        else:
+            # ohne Zeitpunkt (alte Mod, Rückstand): kurz nach dem Schnellsten
+            prm = self._takt_params()
+            at = int(max(others.values()) + prm["step"]) if others else 0
+        hold = st["holds"].get(p.pid)
+        if hold and at >= hold[0]:
+            del st["holds"][p.pid]
+        ahead = [(pid, g) for pid, g in others.items() if g >= at]
+        if ahead:
+            # sicher zu spät: dort fehlt sie mindestens, bis die Nachricht ankommt
+            names = ", ".join(f"{self.players[pid].name} ({(g - at) / 1000.0:.1f} s)" for pid, g in ahead)
+            self.trace(f"Gleichtakt: Aktion von {p.name} (Spielzeit {at / 1000.0:.1f} s) – schon weiter: {names}")
+        return {"at": at, "e": st["epoch"]}
+
+    def _takt_report_line(self, now):
+        st = self.step
+        parts = self._step_participants()
+        prm = self._takt_params()
+        cells = []
+        for pid in parts:
+            g, last = st["gt"].get(pid), st["grant"].get(pid)
+            if g is None:
+                cells.append(f"{self.players[pid].name} ({pid}) –")
+                continue
+            held = last is not None and g >= last - prm["m"]
+            cells.append(f"{self.players[pid].name} ({pid}) {g / 1000.0:.1f} s"
+                         + (f" (Grenze {last / 1000.0:.1f}{', hält' if held else ''})" if last is not None else ""))
+        extra = ""
+        if st.get("leader"):
+            extra += f" · bauend: {self.players[st['leader']].name}"
+        if st["holds"]:
+            extra += f" · Halt von {', '.join(self.players[q].name for q in st['holds'])}"
+        stall = st.get("stall")
+        if stall:
+            extra += f" · {self.players[stall['pid']].name} steht seit {now - stall['since']:.1f} s"
+        s = self.step_stats
+        return (f"Gleichtakt (Tempo {self.step_speed}x, Vorlauf {prm['lead'] / 1000.0:.1f} s): " + " · ".join(cells)
+                + f" · wartet auf: {st.get('waiting') or '–'}{extra} · Prüfungen {s['checksOk']}/{s['checks']} gleich"
+                + (f" · {s['late']} zu spät" if s["late"] else ""))
 
     def _step_handle(self, p, msg, t):
         st = self.step
@@ -1148,9 +1469,15 @@ class HostCore:
         if not st or msg.get("e") != st["epoch"] or p.pid not in st["done"]:
             return []
         if t == "step_hold":
+            if st.get("style") == "takt":
+                return self._takt_hold(p, msg)
             if isinstance(msg.get("bnd"), int):
                 st["holds"][p.pid] = (msg["bnd"], self.clock())
             return []
+        if t == "tpos":
+            return self._takt_pos(p, msg)
+        if t == "tlate":
+            return self._takt_late(p, msg)
         if t == "step_release":
             st["holds"].pop(p.pid, None)
             return []
@@ -1179,7 +1506,7 @@ class HostCore:
                     self.log(f"Schritt-Lockstep: Meldung 'Runde {n} fertig' von {p.name} kam erst beim "
                              "zweiten Mal an")
                 return []
-            if p.pid == HOST_PID:
+            if p.pid == HOST_PID and st.get("style") != "takt":
                 self._step_measure(n, msg)
             return []
         if t == "step_check":
@@ -1211,7 +1538,7 @@ class HostCore:
             return []
         entry = st["checks"].setdefault(n, {})
         entry[p.pid] = msg
-        for old in [k for k in st["checks"] if k < n - 10 * STEP_CHECK_EVERY]:
+        for old in [k for k in st["checks"] if k < n - st.get("check_keep", 10 * STEP_CHECK_EVERY)]:
             del st["checks"][old]
         parts = self._step_participants()
         if any(pid not in entry for pid in parts):
@@ -1224,6 +1551,9 @@ class HostCore:
             return []
         self.step_stats["checks"] += 1
         out, bad, fixes = [], [], []
+        takt = st.get("style") == "takt"
+        mode = "Gleichtakt" if takt else "Schritt-Lockstep"
+        where = f"Prüfung bei Spielzeit {n / 1000.0:.0f} s" if takt else f"Runde {n}"
         for pid in parts:
             if pid == HOST_PID:
                 continue
@@ -1233,7 +1563,7 @@ class HostCore:
                 hf, of = host.get("fp") or {}, entry[pid].get("fp") or {}
                 vals = "; ".join(f"{STEP_LABELS.get(k, k)} {of.get(k)} statt {hf.get(k)}"
                                  for k in sorted(STEP_SOFT_KEYS) if hf.get(k) != of.get(k))
-                self.log(f"Schritt-Lockstep: bei {q.name} weicht ab in Runde {n} (ohne Neuabgleich): {vals}")
+                self.log(f"{mode}: bei {q.name} weicht ab ({where}, ohne Neuabgleich): {vals}")
             self.step_stats["softDiff"] = soft or None
             fix = self._money_fix(host, entry[pid], n)
             if fix:
@@ -1244,7 +1574,7 @@ class HostCore:
                 continue
             st["mismatch"][pid] = st["mismatch"].get(pid, 0) + 1
             reason = ", ".join(hard)
-            self.log(f"Schritt-Lockstep: Runde {n} bei {q.name} anders als beim Gastgeber: {reason}")
+            self.log(f"{mode}: {where} bei {q.name} anders als beim Gastgeber: {reason}")
             out.append((pid, {"t": "sync_status", "ok": False, "turn": n, "reason": reason}))
             if st["mismatch"][pid] >= MISMATCH_LIMIT:
                 bad.append((q, reason))
@@ -1284,7 +1614,12 @@ class HostCore:
 
     def step_state(self):
         st = self.step or {}
+        takt = None
+        if st.get("style") == "takt":
+            takt = {"gt": {pid: g for pid, g in st["gt"].items()}, "grant": dict(st["grant"]),
+                    "leader": st.get("leader"), "lead": self._takt_params()["lead"]}
         return {"on": self.step_mode, "phase": self.step_phase, "turn": st.get("turn"),
+                "style": self.step_style, "takt": takt,
                 "speed": self.step_speed, "steps": self._step_steps(), "msPerStep": self.step_ms,
                 "waiting": st.get("waiting"), "interval": STEP_INTERVAL, "stats": dict(self.step_stats),
                 "window": self.step_window,

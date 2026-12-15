@@ -109,8 +109,11 @@ def main(argv=None):
                            help="Alle MINUTEN bekommen die Mitspieler die Karte neu, damit Gelände, Einwohner, "
                                 "Städte und Fracht wieder exakt gleich sind (Standard 30, 0 = aus)")
             p.add_argument("--lockstep", action="store_true",
-                           help="Schritt-Lockstep (experimentell): alle Spiele rechnen dieselben "
-                                "Simulationsschritte im Takt des Gastgebers (auch in der Lobby umschaltbar)")
+                           help="Lockstep (wie OpenTTD): alle Spiele rechnen exakt dasselbe "
+                                "(auch in der Lobby umschaltbar)")
+            p.add_argument("--takt", choices=("gleich", "runden"), default=None,
+                           help="Art des Lockstep: gleich = Spiele laufen flüssig, Aktionen zu fester "
+                                "Spielzeit (Standard); runden = Spiele stehen, der Gastgeber gibt Runden vor")
     args = ap.parse_args(argv)
 
     cfg = paths.load_config()
@@ -149,6 +152,8 @@ def main(argv=None):
         window = int(settings.get("vorlauf", "").strip() or 0) or None
     except ValueError:
         window = None
+    def step_style(value):
+        return "runden" if str(value).strip().lower() in ("runden", "runde", "alt") else "takt"
     log_file = os.path.join(paths.package_dir(), "LAN-MP Protokoll.txt")
     head(f"  Protokoll:    {log_file} (ausführlich: {verbose})")
     print("  Beenden mit Strg+C\n")
@@ -168,7 +173,8 @@ def main(argv=None):
                          step_mode=args.lockstep or settings.get("lockstep", "").strip().lower() in ("1", "ja", "an", "true"),
                          det_random=settings.get("zufall", "").strip().lower() not in ("aus", "nein", "0", "false"),
                          det_order=settings.get("reihenfolge", "").strip().lower() in ("sortiert", "ja", "an", "1", "true"),
-                         game=game, log_file=log_file, verbose=verbose, step_window=window)
+                         game=game, log_file=log_file, verbose=verbose, step_window=window,
+                         step_style=step_style(args.takt or settings.get("takt", "")))
         for line in header:
             rt.out.file_only(line)
         await rt.start()

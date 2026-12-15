@@ -3,6 +3,7 @@
 -- ohne das echte Spiel testen.
 
 local json = require "/lanmp/json.lua"
+local EngineExec = require "/lanmp/engine_exec.lua"
 
 local W = {}
 W.__index = W
@@ -33,7 +34,46 @@ function W.new(opts)
   self.sims = 1              -- Zustand der "Einwohner"-Simulation (Determinismus-Test)
   self.noise = opts.noise    -- true: nicht deterministische Simulation (Zufall je Rechner)
   self.stepCmd = opts.stepCmd ~= false
+  -- Gleichtakt: feste Simulationsschritte (200 ms Spielzeit) mit Simulationsteil
+  -- (engine_exec.lua, wie update/handleEvent des Game-Scripts). Die
+  -- "Einwohner" hängen dann von den Bauten ab: eine Aktion, die nicht im
+  -- selben Schritt ankommt, zeigt sich in der exakten Prüfung.
+  self.discrete = opts.discrete
+  self.gtMs = 0
+  self.acc = 0
+  self.stepsRun = 0
+  if self.discrete then
+    self.exec = EngineExec.new({ api = self:api({ immediate = true }), log = function(m) self.logs[#self.logs + 1] = m end })
+  end
   return self
+end
+
+local function count(t)
+  local n = 0
+  for _ in pairs(t) do n = n + 1 end
+  return n
+end
+
+-- Ein fester Schritt: Befehle (auch Skript-Ereignisse) -> update() des
+-- Simulationsteils -> Simulation rechnet 200 ms weiter
+function W:discreteStep()
+  self:runCommands()
+  if self.exec then self.exec:update(self.gtMs) end
+  self.gtMs = self.gtMs + 200
+  self.gt = self.gtMs / 1000
+  self.stepsRun = self.stepsRun + 1
+  self.money = self.money + 3 - count(self.edges)
+  self.sims = (self.sims * 31 + 7 + count(self.edges) + 3 * count(self.cons) + count(self.vehicles)) % 1000003
+  if self.noise then self.sims = (self.sims + math.random(1, 5)) % 1000003 end
+  for _, v in pairs(self.vehicles) do
+    if v.pos then v.pos = { x = v.pos.x + 1, y = v.pos.y, z = v.pos.z or 0 } end
+  end
+end
+
+-- Zustand des Game-Scripts, wie ihn die GUI-Seite liest (stateRO:get())
+function W:engineState()
+  if not self.exec then return nil end
+  return json.decode(json.encode({ version = 1, exec = self.exec.out }))
 end
 
 -- Ein Simulationsschritt (wie api.cmd.debug.makeGamePerformSimulationStepsCmd)
@@ -45,6 +85,10 @@ function W:runCommands()
 end
 
 function W:simulate(n)
+  if self.discrete then
+    for _ = 1, n do self:discreteStep() end
+    return
+  end
   for _ = 1, n do
     self:runCommands()
     self.gt = self.gt + W.STEP
@@ -67,6 +111,17 @@ function W:defer(fn) self.pending[#self.pending + 1] = fn end
 
 function W:step(dt)
   self.clockValue = self.clockValue + dt
+  if self.discrete then
+    self.acc = self.acc + dt * self.speed
+    while self.acc >= W.STEP - 1e-9 do
+      self.acc = self.acc - W.STEP
+      self:discreteStep()
+    end
+    local p = self.pending
+    self.pending = {}
+    for _, fn in ipairs(p) do fn() end
+    return
+  end
   self.gt = self.gt + dt * self.speed
   if self.speed > 0 then self:runCommands() end
   local p = self.pending
@@ -165,14 +220,14 @@ function W:buildConstruction(fileName, pos, cost, params)
     transf = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, pos.x, pos.y, pos.z or 0, 1 },
     pos = { x = pos.x, y = pos.y, z = pos.z or 0 }, owned = true }
   self.money = self.money - (cost or 0)
-  return id, { result = { transf = self.cons[id].transf } }
+  return id, { result = { transf = self.cons[id].transf }, timeBuilt = self.discrete and self.gtMs or nil }
 end
 
 function W:buyVehicleLocal(depotId, models, cost)
   local c = self.cons[depotId]
   local id = self:id()
   self.vehicles[id] = { pos = { x = c.pos.x, y = c.pos.y, z = 0 }, name = "Fahrzeug " .. id,
-    config = { models = models }, stop = 0 }
+    config = { models = models }, stop = 0, bought = self.discrete and self.gtMs or nil }
   self.money = self.money - (cost or 0)
   return id
 end
@@ -262,6 +317,7 @@ function W.load(path, opts)
   w.nodes, w.edges, w.cons = numKeys(data.nodes), numKeys(data.edges), numKeys(data.cons)
   w.vehicles, w.lines = numKeys(data.vehicles), numKeys(data.lines)
   w.money, w.gt = data.money, data.gt
+  w.gtMs = math.floor((data.gt or 0) * 1000 + 0.5)
   w.persisted = data.persisted
   w.terrain = data.terrain or {}
   w.sims = data.sims or 1
@@ -270,13 +326,31 @@ end
 
 -- Adapter-Schnittstelle ------------------------------------------------------------
 
-function W:api()
+-- opts.immediate: wie im Engine-Zustand – Befehle wirken sofort, der Rückruf
+-- kommt sofort (für den Simulationsteil engine_exec.lua)
+function W:api(opts)
   local w = self
   local A = {}
+  local immediate = opts and opts.immediate
+  local function defer(fn)
+    if immediate then fn() else w:defer(fn) end
+  end
 
   function A.clock() return w.clockValue end
   function A.wallClock() return os.time() end
   function A.getGameTime() return w.gt end
+  function A.getGameTimeMs() return w.discrete and w.gtMs or math.floor(w.gt * 1000 + 0.5) end
+  function A.eventTime(param) return type(param) == "table" and param.timeBuilt or nil end
+  -- wie makeScriptingSendEventCmd: wirkt im nächsten Simulationsschritt
+  function A.sendEngine(param, cb)
+    local data = json.decode(json.encode(param))
+    w.commands[#w.commands + 1] = function()
+      if w.exec then w.exec:onEvent(data, w.gtMs) end
+      w.engineEvents = (w.engineEvents or 0) + 1
+      if cb then w:defer(function() cb(true) end) end
+    end
+    return true
+  end
   function A.getGameSpeed() return w.speed end
   function A.setGameSpeed(s) w.speed = s end
   function A.getMoney() return w.money end
@@ -325,7 +399,7 @@ function W:api()
   end
 
   function A.applyBuild(op, cb)
-    w:defer(function()
+    defer(function()
       local removedEdges = {}
       for _, r in ipairs(op.edgesRemove or {}) do
         for id, e in pairs(w.edges) do
@@ -410,7 +484,7 @@ function W:api()
   function A.listVehicles()
     local res = {}
     for id, v in pairs(w.vehicles) do
-      res[id] = { pos = v.pos, line = v.line, stop = v.stop, name = v.name, config = v.config }
+      res[id] = { pos = v.pos, line = v.line, stop = v.stop, name = v.name, config = v.config, bought = v.bought }
     end
     return res
   end
@@ -422,7 +496,7 @@ function W:api()
   end
 
   function A.buyVehicle(rec, cb)
-    w:defer(function()
+    defer(function()
       for cid, c in pairs(w.cons) do
         if c.fileName:find("depot") and d3(c.pos, rec.pos) < 300 then
           local id = w:buyVehicleLocal(cid, rec.config.models, 100000)
@@ -435,7 +509,7 @@ function W:api()
   end
 
   function A.replaceVehicle(id, config, cb)
-    w:defer(function()
+    defer(function()
       if not w.vehicles[id] then return cb(false) end
       w.vehicles[id].config = config
       w.money = w.money - 50000
@@ -444,11 +518,11 @@ function W:api()
   end
 
   function A.sellVehicle(id, cb)
-    w:defer(function() w.vehicles[id] = nil; cb(true) end)
+    defer(function() w.vehicles[id] = nil; cb(true) end)
   end
 
   function A.setVehicleLine(vid, lineId, stop, cb)
-    w:defer(function()
+    defer(function()
       local v = w.vehicles[vid]
       if not v then return cb(false) end
       v.line, v.stop = lineId, stop or 0
@@ -457,7 +531,7 @@ function W:api()
   end
 
   function A.renameEntity(id, name, cb)
-    w:defer(function()
+    defer(function()
       if w.vehicles[id] then w.vehicles[id].name = name end
       cb(true)
     end)
@@ -477,7 +551,7 @@ function W:api()
   end
 
   function A.createLine(rec, cb)
-    w:defer(function()
+    defer(function()
       local stops = resolveStops(rec.stops)
       if not stops then return cb(false) end
       local id = w:id()
@@ -487,7 +561,7 @@ function W:api()
   end
 
   function A.updateLine(id, rec, cb)
-    w:defer(function()
+    defer(function()
       local stops = resolveStops(rec.stops)
       if not (stops and w.lines[id]) then return cb(false) end
       w.lines[id].stops, w.lines[id].name, w.lines[id].color = stops, rec.name, rec.color
@@ -496,7 +570,7 @@ function W:api()
   end
 
   function A.deleteLine(id, cb)
-    w:defer(function() w.lines[id] = nil; cb(true) end)
+    defer(function() w.lines[id] = nil; cb(true) end)
   end
 
   function A.eventArea(id, name, param)
@@ -520,8 +594,9 @@ function W:api()
   -- Gelände: wie im Spiel nur erkennbar, nicht per Befehl übertragbar
   function A.isTerrainChange(param) return type(param) == "table" and param.terrain == true end
 
-  function A.setMarker(id, pos, r, color, filled)
-    w.markers[id] = { pos = { x = pos.x, y = pos.y }, r = r, color = color, filled = filled }
+  function A.setMarker(id, pos, r, color, filled, noBuild)
+    w.markers[id] = { pos = { x = pos.x, y = pos.y }, r = r, color = color, filled = filled, noBuild = noBuild }
+    if noBuild then w.noBuildZones = (w.noBuildZones or 0) + 1 end
   end
   function A.clearMarker(id) w.markers[id] = nil end
 
@@ -541,7 +616,7 @@ function W:api()
     if not f then return cb(false) end
     f:write(w:serialize())
     f:close()
-    w:defer(function() cb(true) end)
+    defer(function() cb(true) end)
   end
 
   function A.loadGame(name) w.reloadRequested = name; return true end
@@ -559,7 +634,7 @@ function W:api()
 
   function A.performSimulationSteps(n, cb)
     if not w.stepCmd then return cb(false, "attempt to index field 'debug' (a nil value)") end
-    w:defer(function() w:simulate(n); cb(true) end)
+    defer(function() w:simulate(n); cb(true) end)
   end
 
   function A.simFingerprint(opts)

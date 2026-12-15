@@ -137,7 +137,7 @@ function Fleet:scan()
       local nid = self:newNid("v")
       self:mapNid("v", nid, id)
       ops[#ops + 1] = { op = "vehicle.add", nid = nid, pos = v.pos, config = v.config,
-        name = v.name, lineNid = lineNid, stop = v.stop }
+        name = v.name, lineNid = lineNid, stop = v.stop, bought = v.bought }
       self.vehicles[id] = { line = v.line, stop = v.stop, name = v.name, cfg = configSig(v.config), config = v.config }
     else
       local nid = self:nidOf("v", id)
@@ -257,6 +257,53 @@ function Fleet:apply(op, done)
   else
     done(false, "Unbekannte Fuhrpark-Operation " .. tostring(kind))
   end
+end
+
+-- Gleichtakt: eine Fremd-Aktion hat der Simulationsteil (engine_exec.lua)
+-- ausgeführt. Dessen Zuordnung NID -> lokale ID übernehmen und den Zustand
+-- der betroffenen Objekte neu lesen – sonst hielte scan() sie für eigene
+-- Änderungen und schickte sie zurück. mapped = { v = {nid = id|false}, l = {…} }
+function Fleet:noteApplied(op, mapped)
+  if type(op) ~= "table" then return end
+  mapped = type(mapped) == "table" and mapped or {}
+  local kind = tostring(op.op)
+  local isLine = kind:sub(1, 4) == "line"
+  local k = isLine and "l" or "v"
+  if op.lineNid and type(mapped.l) == "table" and mapped.l[op.lineNid] then
+    self:mapNid("l", op.lineNid, mapped.l[op.lineNid])
+  end
+  if not op.nid then return end
+  if kind == "line.remove" or kind == "vehicle.remove" then
+    local old = self:localId(k, op.nid)
+    self:unmapNid(k, op.nid)
+    if old then
+      if isLine then self.lines[old] = nil else self.vehicles[old] = nil end
+    end
+    return
+  end
+  local id = type(mapped[k]) == "table" and mapped[k][op.nid] or nil
+  if id then self:mapNid(k, op.nid, id) end
+  id = self:localId(k, op.nid)
+  if not id then return end
+  if isLine then
+    local l = (self.api.listLines() or {})[id]
+    if l then self.lines[id] = { rec = l, sig = lineSig(l) } end
+  else
+    local v = (self.api.listVehicles() or {})[id]
+    if v then
+      self.vehicles[id] = { line = v.line, stop = v.stop, name = v.name, cfg = configSig(v.config), config = v.config }
+    end
+  end
+end
+
+-- Lokale IDs der NIDs einer Fuhrpark-Aktion (für den Simulationsteil)
+function Fleet:idsFor(op)
+  local ids = { v = {}, l = {} }
+  if type(op) ~= "table" then return ids end
+  local k = tostring(op.op):sub(1, 4) == "line" and "l" or "v"
+  if op.nid and self:localId(k, op.nid) then ids[k][op.nid] = self:localId(k, op.nid) end
+  if op.lineNid and self:localId("l", op.lineNid) then ids.l[op.lineNid] = self:localId("l", op.lineNid) end
+  return ids
 end
 
 function Fleet:count()

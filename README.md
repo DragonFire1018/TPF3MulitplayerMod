@@ -81,10 +81,10 @@ Dafür braucht es keinen Mitspieler: Spiel mit Mod laden, `LAN-MP Gastgeber.bat`
    - „kein Austauschordner beschreibbar“: das Spiel hat keinen der drei Ordner angenommen. Die Tafel nennt unter „Schreiben dort“ die Fehlermeldung je Ordner – bitte die Zeile `[LAN-MP] Kann in keinen Austauschordner schreiben …` aus dem Spiel-Log melden.
    - „Bridge nicht verbunden“: die Mod kann schreiben, aber keine Bridge antwortet.
    - „keine Daten vom Game-Script“: das Game-Script der Mod läuft nicht. Steht im Spiel-Log eine Zeile mit `[LAN-MP]`?
-2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.13“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
-3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.13) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
+2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.14“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
+3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.14) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
 4. **Austauschordner** (siehe Tafel, z.B. `…\local\mod_presets`): dort liegen `probe.lua`, `status.lua` und kurzlebige `in_…`/`out_…`-Dateien (in `mod_presets` jeweils mit `lanmp_` davor). Die Bridge meldet im Konsolenfenster „Die Mod schreibt in …“, wenn sie dorthin wechselt.
-5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.13 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
+5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.14 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
 
 Was sich allein **nicht** prüfen lässt: das Übertragen von Bauten an andere PCs, den Karten-Abgleich und den Determinismus-Test. Dafür braucht es mindestens einen Mitspieler.
 
@@ -139,7 +139,33 @@ OpenTTD und Age of Empires übertragen nur die Befehle der Spieler – jeder PC 
 
 Der Test dauert je nach Kartengröße ein paar Minuten (zweimal Laden). Man kann ihn jederzeit in einer normalen Sitzung machen und mehrmals wiederholen.
 
-### Schritt-Lockstep (experimentell, wie OpenTTD)
+### Gleichtakt (Standard seit 0.5.14, wie OpenTTD)
+
+Seit 0.5.14 läuft der Lockstep standardmäßig im **Gleichtakt**. Ziel: Beide Spiele laufen genau gleich und **so flüssig wie im Einzelspiel**. Was der andere baut, erscheint mit etwas Verzögerung, dafür bei allen im **selben Simulationsschritt**.
+
+**Einschalten:** wie bisher das Häkchen **„Lockstep (wie OpenTTD)“** in der Browser-Lobby des Gastgebers, `lockstep = ja` in `LAN-MP Einstellungen.txt` oder `--lockstep`. Darunter wählt man die Art: **„Gleichtakt (flüssig)“** (Standard) oder **„Runden (alt)“**, den Modus von 0.5.9 bis 0.5.13. Die Art steht auch als `takt = gleich | runden` in den Einstellungen (`--takt` auf der Kommandozeile).
+
+**So läuft er:**
+
+1. **Gemeinsamer Start** wie beim Schritt-Lockstep: Alle laden dieselbe Karte, auch der Gastgeber.
+2. **Die Spiele laufen frei** im gewählten Tempo, also ohne Debug-Befehl und ohne stehendes Spiel. Jede Mod meldet 10-mal pro Sekunde ihre Spielzeit. Der Gastgeber vergibt jedem eine **Grenze** (Spielzeit): So weit darf das Spiel laufen. Kurz davor hält es an (Tempo 0) und läuft weiter, sobald wieder Luft ist. Normalerweise liegt die Grenze rund 2 Sekunden voraus, dann merkt man davon nichts.
+3. **Wer baut, ist vorn:** Sobald ein Spieler etwas tut (Werkzeug, Bauvorschlag, Fenster), meldet seine Mod „baut gerade“. Alle anderen bleiben dann ein Stück Spielzeit hinter ihm (bei 1x 0,6 s). Beim Bauen schickt die Mod sofort Zeitpunkt und Bereich, und bei den anderen wird der Bereich als **Bauverbotszone markiert**. Die Aktion trägt ihren exakten Spielzeitpunkt aus dem Spiel (`timeBuilt` bei Bauwerken, `purchaseTime` bei Fahrzeugen).
+4. **Ausführen im selben Schritt:** Bei den anderen führt der **Simulationsteil** der Mod (Game-Script `update`, läuft in jedem Simulationsschritt) die Aktion genau dann aus, wenn ihre Spielzeit erreicht ist. Laut Referenz wirken Befehle dort sofort, also im selben Schritt wie beim Bauenden.
+5. **Exakte Prüfung** alle 15 s Spielzeit (bei 0, 15, 30 … s) im Simulationsteil, mit denselben Messwerten wie im Schritt-Lockstep. Die Kasse gleicht der Gastgeber an. Weicht etwas zweimal ab, laden alle die Karte neu.
+
+**Tempo und Pause:** Die Tempo-Tasten des Spiels gehen hier wieder (als Wunsch an den Gastgeber, der dann für alle gilt), ebenso die LAN-MP-Knöpfe.
+
+**Grenzen (ehrlich):**
+
+- **Wechselt der Bauende,** muss der bisherige kurz warten, bis der neue vorn ist (in der Testwelt 2–3 s). Das passiert nur, wenn ein anderer zu bauen anfängt.
+- **Bauen zwei gleichzeitig,** kann nur einer exakt sein. Die Aktionen des anderen kommen bei ihm zu spät an. Die Mod meldet das („kam … zu spät an“), die Prüfungen dazwischen zählen nicht, und die nächste Prüfung zeigt, ob das Spiel tatsächlich abweicht. Wenn ja, laden alle die Karte neu.
+- Kauft man ein Fahrzeug **ohne vorher etwas anzuklicken** (gibt es im Spiel kaum), gilt dasselbe.
+- **Notbetrieb:** Meldet sich der Simulationsteil nicht (3 s Spielzeit nach Beginn), führt die GUI-Seite die Aktionen selbst aus, so gut sie kann (nicht ganz im selben Schritt). Die Tafel und das Protokoll zeigen „NOTBETRIEB“.
+- Offen ist, ob das Spiel die Zeitpunkte in Millisekunden angibt (sonst nimmt die Mod die aktuelle Spielzeit und meldet es einmal), ob `update` wirklich jeden Schritt läuft (die Mod misst das und warnt), und ob Bauverbotszonen außerhalb von Missionen wirken.
+
+**Anzeige:** Die Lobby zeigt „Gleichtakt läuft · Tempo · Spielzeit jedes PCs · baut: …“. Im Konsolenfenster des Gastgebers steht alle 2 s die Spielzeit und Grenze jedes PCs, wer gerade baut und auf wen gewartet wird. Dazu schickt jede Mod eine Zeile (Spielzeit, Grenze, WARTET (Grund), Simulationsteil bereit, Aktionen offen/ausgeführt/zu spät).
+
+### Schritt-Lockstep („Runden (alt)“, 0.5.9 bis 0.5.13)
 
 Der Determinismus-Test hat im Spiel bestanden: Aus demselben Spielstand rechnen alle PCs mit derselben Anzahl Simulationsschritte exakt dasselbe (1110 Schritte, alle Messwerte gleich). Darauf baut dieser Modus. Er nutzt nur die offizielle API, kein Reverse Engineering.
 
@@ -260,7 +286,8 @@ Den Bericht bitte an den Entwickler der Mod schicken. Ob es den Eingriff später
 | Kasse | eine gemeinsame; Einnahmen können zwischen zwei Abgleichen leicht abweichen. Im Schritt-Lockstep gleicht der Gastgeber sie bei jeder Prüfung an (seit 0.5.10). |
 | Mehr als 2 Spieler | vorgesehen (bis 8 Farben), getestet ist der Ablauf mit 2 |
 | Determinismus-Test | fertig, mit simulierter Welt getestet (gleich und absichtlich ungleich); im echten Spiel bestanden (1110 Schritte) |
-| Schritt-Lockstep | fertig, mit simulierter Welt getestet (gleich, absichtlich ungleich, Bauen, Tempo); **im echten Spiel noch nicht erprobt**, umschaltbar |
+| Gleichtakt (Lockstep, Standard seit 0.5.14) | fertig, mit simulierter Welt in festen Schritten getestet (Bauen und Fahrzeuge im selben Schritt, alle Prüfungen gleich, absichtlich ungleich erkannt, Tempo-Taste); **im echten Spiel noch nicht erprobt** |
+| Schritt-Lockstep („Runden (alt)“) | fertig, mit simulierter Welt getestet (gleich, absichtlich ungleich, Bauen, Tempo); im Spiel zäh, umschaltbar |
 
 **Was die Referenz offenlässt (im Spiel zu prüfen, im Code mit `OFFEN:` markiert):**
 
@@ -311,7 +338,7 @@ Den Bericht bitte an den Entwickler der Mod schicken. Ob es den Eingriff später
 - `tests/python/test_core.py` – Gastgeber-Logik (Lobby, gemeinsames Unternehmen, Bereit/Start, Drop-in, Reihenfolge, Rückstand inkl. eigener Aktionen nach dem Speichern, Welt-Abgleich, Neuladen, Desync-Erkennung, Determinismus-Test: bestanden, Abweichung, Befehl ohne Wirkung, Fehler, Zeitüberschreitung).
 - `tests/python/test_exchange.py` – Lesen/Schreiben der Userdata-Tabellen (Lua-Tabellen-Parser, Format aus `probe`, halb geschriebene Dateien, Spielstand-Suche).
 - `tests/python/test_mod_rules.py` – Mod-Regeln: Längen in `modinfo.json`, Dateinamen klein, UTF-8 ohne BOM, keine Skripte im Mod-Ordner, Lua-Syntax, keine globalen Variablen.
-- `tests/python/test_e2e.py` – **komplette Sitzung**: zwei echte Bridges über TCP + zwei simulierte Spieler mit der echten Mod-Logik: Lobby mit Unternehmensname, Start, Spielstand-Übertragung, gemeinsames Bauen, gemeinsames Unternehmen (Gastgeber stellt den Bus des Mitspielers um), Anwesenheit, Lockstep, Tempo-Wunsch, Gelände → automatischer Karten-Abgleich, künstlicher Desync → automatische Neusynchronisation. Dazu zwei Sitzungen mit Determinismus-Test (gleiche Simulation → bestanden; absichtlich würfelnde Simulation beim Mitspieler → erkannt, Karte neu verteilt, Spiel geht weiter).
+- `tests/python/test_e2e.py` – **komplette Sitzung**: zwei echte Bridges über TCP + zwei simulierte Spieler mit der echten Mod-Logik: Lobby mit Unternehmensname, Start, Spielstand-Übertragung, gemeinsames Bauen, gemeinsames Unternehmen (Gastgeber stellt den Bus des Mitspielers um), Anwesenheit, Lockstep, Tempo-Wunsch, Gelände → automatischer Karten-Abgleich, künstlicher Desync → automatische Neusynchronisation. Dazu Sitzungen im Gleichtakt (Bauen, Fahrzeug, Tempo-Taste; alle Prüfungen gleich; würfelnde Simulation → erkannt, Karte neu verteilt) und zwei Sitzungen mit Determinismus-Test (gleiche Simulation → bestanden; absichtlich würfelnde Simulation beim Mitspieler → erkannt, Karte neu verteilt, Spiel geht weiter).
 
 Benötigt: Python 3.8+, Lua 5.1 (oder LuaJIT).
 

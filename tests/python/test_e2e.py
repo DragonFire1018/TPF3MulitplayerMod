@@ -129,6 +129,49 @@ class EndToEndTest(unittest.TestCase):
         self.assertGreaterEqual(h["reloads"], 2, dump())
         self.assertGreaterEqual(c["reloads"], 2, dump())
 
+    def test_takt_lockstep(self):
+        """Gleichtakt (wie OpenTTD): beide laden dieselbe Karte, dann laufen die
+        Spiele frei im Tempo des Gastgebers. Bauen und Fahrzeuge kommen mit
+        ihrem Spielzeitpunkt an und werden im Simulationsteil genau dann
+        ausgeführt; die exakten Prüfungen sind alle gleich."""
+        h, c, lobby, dump = self.run_session("takt", 32)
+        step = lobby["host_core"]["step"]
+        self.assertEqual(step["style"], "takt", dump())
+        self.assertTrue(h["stepOn"] and c["stepOn"], dump())
+        self.assertEqual((h["reloads"], c["reloads"]), (1, 1), dump())
+        # flüssig: die Spiele laufen fast immer (nicht nur einzelne Schritte)
+        for r in (h, c):
+            self.assertGreater(r["taktFrames"], 100, dump())
+            self.assertGreater(r["ranFree"] / r["taktFrames"], 0.6, dump())
+            self.assertGreater(r["maxGt"], 10000, dump())
+            self.assertTrue(r["taktStats"]["engineOk"], dump())
+            self.assertFalse(r["taktStats"]["fallback"], dump())
+        # Bauen und Fahrzeuge kommen an
+        self.assertIn("TRACK:1000,0-1000,800", c["summary"]["edges"], dump())
+        self.assertIn("station/rail/station.con@1000,800", h["summary"]["cons"], dump())
+        self.assertEqual(h["summary"]["edges"], c["summary"]["edges"], dump())
+        self.assertEqual(h["summary"]["cons"], c["summary"]["cons"], dump())
+        self.assertEqual(len(h["summary"]["vehicles"]), len(c["summary"]["vehicles"]), dump())
+        self.assertGreaterEqual(h["noBuildZones"] or 0, 1, dump())
+        self.assertGreaterEqual(c["noBuildZones"] or 0, 1, dump())
+        # exakte Prüfungen: alle gleich, kein Desync, nichts zu spät
+        self.assertGreaterEqual(step["stats"]["checks"], 1, dump())
+        self.assertEqual(step["stats"]["checksOk"], step["stats"]["checks"], dump())
+        self.assertEqual(lobby["host_core"]["desyncs"], 0, dump())
+        self.assertEqual(h["taktStats"]["late"] + c["taktStats"]["late"], 0, dump())
+        # Tempo-Taste des Mitspielers -> Tempo 2 für alle
+        self.assertEqual(step["speed"], 2, dump())
+        self.assertEqual((h["stepSpeed"], c["stepSpeed"]), (2, 2), dump())
+
+    def test_takt_lockstep_detects_divergence(self):
+        """Gleichtakt, aber die Simulation des Mitspielers würfelt: die exakte
+        Prüfung erkennt das, alle laden die Karte neu."""
+        h, c, lobby, dump = self.run_session("takt_noise", 32)
+        self.assertGreaterEqual(lobby["host_core"]["desyncs"], 1, dump())
+        self.assertTrue(any("Desync bei Ben" in e for e in lobby["host_core"]["events"]), dump())
+        self.assertGreaterEqual(h["reloads"], 2, dump())
+        self.assertGreaterEqual(c["reloads"], 2, dump())
+
     def run_session(self, mode, duration):
         tmp = tempfile.mkdtemp(prefix="lanmp_e2e_")
         dirs = {k: os.path.join(tmp, k) for k in ("host_ex", "host_save", "client_ex", "client_save")}
@@ -141,7 +184,8 @@ class EndToEndTest(unittest.TestCase):
         async def scenario():
             host = HostRuntime("Anna", dirs["host_ex"], dirs["host_save"], port=port, bind="127.0.0.1",
                                discovery_port=False, quiet=True, lobby=True, web_port=hweb,
-                               step_mode=mode.startswith("steps"))
+                               step_mode=mode.startswith(("steps", "takt")),
+                               step_style="takt" if mode.startswith("takt") else "runden")
             await host.start()
             client = ClientRuntime("Ben", dirs["client_ex"], dirs["client_save"], port=port, quiet=True,
                                    discovery_port=free_port(), web_port=cweb, auto_connect=False)

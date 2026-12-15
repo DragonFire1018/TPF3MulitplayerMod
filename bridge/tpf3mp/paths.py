@@ -31,7 +31,7 @@ CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".tpf3mp_bridge.json")
 
 # Einstellungsdatei zum Selbst-Ausfüllen, neben den Startdateien (.bat/.sh)
 SETTINGS_NAME = "LAN-MP Einstellungen.txt"
-SETTINGS_KEYS = ("userdata", "spielstaende", "name", "host", "lockstep", "zufall", "reihenfolge", "spielordner", "vorlauf", "ausfuehrlich")
+SETTINGS_KEYS = ("userdata", "spielstaende", "name", "host", "lockstep", "zufall", "reihenfolge", "spielordner", "vorlauf", "ausfuehrlich", "takt")
 
 
 def package_dir():

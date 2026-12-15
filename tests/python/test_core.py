@@ -7,8 +7,8 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "bridge"))
 
-from tpf3mp.core import (DETTEST_PLAN, HOST_PID, MISMATCH_LIMIT, SAVE_NAME, HostCore,  # noqa: E402
-                         compare_fingerprints)
+from tpf3mp.core import (DETTEST_PLAN, HOST_PID, MISMATCH_LIMIT, SAVE_NAME, STEP_STALL_RESEND,  # noqa: E402
+                         STEP_STALL_SYNC, HostCore, compare_fingerprints, format_step_trace)
 
 
 class Clock:
@@ -492,6 +492,179 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TaktTest(unittest.TestCase):
+    """Gleichtakt (Standard): die Spiele laufen frei, der Gastgeber vergibt
+    Grenzen in Spielzeit; Aktionen tragen ihren Spielzeitpunkt."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.clock = Clock()
+        self.core = HostCore("Anna", players_file=os.path.join(self.tmp, "players.json"), clock=self.clock,
+                             lobby=True, step_mode=True)
+
+    def start(self):
+        ben = self.core.join("Ben")[0]
+        out = self.core.start_game()
+        token = [m for m in to(out, HOST_PID) if m["t"] == "save_request"][0]["token"]
+        self.clock.t += 5
+        self.core.on_save_ready(self.clock.t)
+        self.core.step_host_load()
+        self.core.sync_files_sent(ben)
+        self.core.handle(ben, {"t": "hello", "active": True, "token": token})
+        out = self.core.handle(HOST_PID, {"t": "hello", "active": True, "token": token,
+                                          "saved": {"inst": "h0", "lseq": 0, "gseq": 0}})
+        starts = [m for p, m in out if m["t"] == "step_start"]
+        self.assertEqual(len(starts), 2)
+        self.start_msg = starts[0]
+        return ben, starts[0]["e"]
+
+    def pos(self, pid, e, gt, **kw):
+        return self.core.handle(pid, dict({"t": "tpos", "e": e, "gt": gt}, **kw))
+
+    def grants(self, dt=0.05):
+        self.clock.t += dt
+        return {p: m for p, m in self.core.tick() if m["t"] == "grant"}
+
+    def test_start_says_takt_with_parameters(self):
+        _ben, e = self.start()
+        m = self.start_msg
+        self.assertEqual(m["style"], "takt")
+        self.assertEqual(m["checkMs"], 15000)
+        # 1x, Schritt 200 ms: anhalten 450 ms vor der Grenze, weiter ab 650 ms
+        self.assertEqual((m["m"], m["r"], m["busy"], m["lead"], m["step"]), (450, 650, 600, 2300, 200))
+        self.assertEqual(self.core.step_state()["style"], "takt")
+
+    def test_no_grant_until_everyone_reports_then_slowest_plus_lead(self):
+        ben, e = self.start()
+        self.pos(HOST_PID, e, 10000)
+        self.assertEqual(self.grants(), {})
+        self.assertIn("Ben", self.core.step_state()["waiting"])
+        self.pos(ben, e, 9600)
+        g = self.grants()
+        self.assertEqual((g[HOST_PID]["g"], g[ben]["g"]), (11900, 11900))
+        self.assertEqual((g[ben]["m"], g[ben]["r"], g[ben]["e"]), (450, 650, e))
+        # unverändert: erst nach einer Sekunde wieder
+        self.assertEqual(self.grants(), {})
+        # Ben holt auf: Grenze steigt (ab r/2)
+        self.pos(ben, e, 10000)
+        self.assertEqual(self.grants()[HOST_PID]["g"], 12300)
+        self.assertEqual(set(self.grants(1.0)), {HOST_PID, ben})
+
+    def test_others_stay_behind_the_one_who_builds(self):
+        ben, e = self.start()
+        self.pos(HOST_PID, e, 10000)
+        self.pos(ben, e, 9000, busy=True)
+        g = self.grants()
+        self.assertEqual(g[HOST_PID]["g"], 9000 - 600)
+        self.assertEqual(g[HOST_PID]["why"], "bleibt hinter Ben")
+        self.assertEqual(g[ben]["g"], 9000 + 2300)
+        self.assertEqual(self.core.step_state()["takt"]["leader"], ben)
+        # Anna baut jetzt auch: Ben bleibt bauend, solange er als "baut" gemeldet ist
+        self.pos(HOST_PID, e, 10000, busy=True)
+        self.grants()
+        self.assertEqual(self.core.step_state()["takt"]["leader"], ben)
+        # Ben meldet sich nicht mehr als "baut": jetzt ist Anna dran
+        self.clock.t += 0.5
+        self.pos(HOST_PID, e, 10000, busy=True)
+        self.pos(ben, e, 9200)
+        g = self.grants()
+        self.assertEqual(self.core.step_state()["takt"]["leader"], HOST_PID)
+        self.assertEqual(g[ben]["g"], 10000 - 600)
+        self.assertEqual(g[ben]["why"], "bleibt hinter Anna")
+
+    def test_hold_marks_the_area_and_the_op_runs_at_its_time(self):
+        ben, e = self.start()
+        self.pos(HOST_PID, e, 9000)
+        self.pos(ben, e, 10100)
+        self.grants()
+        area = {"x": 1, "y": 2, "r": 300}
+        # Bauzeitpunkt aus dem Spiel (timeBuilt) etwas früher als Bens Spielzeit jetzt
+        out = self.core.handle(ben, {"t": "step_hold", "e": e, "gt": 9400, "area": area})
+        self.assertEqual(to(out, HOST_PID), [{"t": "zone", "from": ben, "area": area}])
+        g = self.grants()
+        self.assertEqual(g[HOST_PID]["g"], 9200)           # 9400 - 1 Schritt
+        self.assertEqual(g[HOST_PID]["why"], "Ben baut gerade")
+        self.assertEqual(self.core.step_state()["takt"]["leader"], ben)
+        out = self.core.handle(ben, {"t": "op", "kind": "build", "data": {}, "e": e, "gtm": 9400})
+        op = to(out, HOST_PID)[0]
+        self.assertEqual((op["at"], op["e"]), (9400, e))
+        self.assertEqual(self.core.step["holds"], {})
+        # ohne Zeitpunkt (alte Mod): kurz nach dem Schnellsten
+        out = self.core.handle(ben, {"t": "op", "kind": "build", "data": {}, "e": e})
+        self.assertEqual(to(out, HOST_PID)[0]["at"], 9000 + 200)
+
+    def test_late_op_skips_the_checks_in_between(self):
+        ben, e = self.start()
+        fp = {"gt": "15.000", "money": "5", "persons": "7"}
+
+        def check(n, persons):
+            self.core.handle(HOST_PID, {"t": "step_check", "e": e, "n": n, "fp": fp})
+            return self.core.handle(ben, {"t": "step_check", "e": e, "n": n, "fp": dict(fp, persons=persons)})
+
+        self.core.handle(HOST_PID, {"t": "tlate", "e": e, "gseq": 4, "at": 14000, "gt": 15400})
+        self.assertEqual(self.core.step_stats["late"], 1)
+        self.assertEqual(check(15000, "8"), [])                # liegt im Fenster: zählt nicht
+        self.assertEqual(self.core.step_stats["checks"], 0)
+        out = check(30000, "7")
+        self.assertTrue(to(out, ben)[0]["ok"])
+        self.assertEqual(self.core.step_stats["checksOk"], 1)
+        out = check(45000, "8")
+        self.assertFalse(to(out, ben)[0]["ok"])
+        self.assertTrue(any("Prüfung bei Spielzeit 45 s bei Ben anders" in ev for ev in self.core.events))
+
+    def test_stalled_player_gets_start_again_then_sync(self):
+        ben, e = self.start()
+        self.pos(HOST_PID, e, 10000)
+        self.pos(ben, e, 5000)               # dürfte bis 7300 laufen, kommt aber nicht voran
+        self.grants()
+        self.clock.t += STEP_STALL_RESEND + 0.5
+        self.pos(HOST_PID, e, 10000)
+        self.pos(ben, e, 5000)
+        out = self.core.tick()
+        again = [m for p, m in out if p == ben and m["t"] == "step_start"]
+        self.assertEqual(len(again), 1)
+        self.assertTrue(again[0].get("again"))
+        self.assertEqual(again[0]["e"], e)
+        self.clock.t += STEP_STALL_SYNC
+        self.pos(HOST_PID, e, 10000)
+        self.pos(ben, e, 5000)
+        self.core.tick()
+        self.assertEqual(self.core.step_phase, "sync")
+
+    def test_pause_is_not_a_stall(self):
+        ben, e = self.start()
+        self.core.handle(ben, {"t": "speed_request", "speed": 0})
+        self.pos(HOST_PID, e, 10000)
+        self.pos(ben, e, 5000)
+        for _ in range(5):
+            self.clock.t += STEP_STALL_SYNC / 4
+            self.core.tick()
+        self.assertEqual(self.core.step_phase, "run")
+
+    def test_trace_and_report_lines(self):
+        ben, e = self.start()
+        self.pos(HOST_PID, e, 10000)
+        self.pos(ben, e, 9000, busy=True)
+        self.grants()
+        line = self.core._takt_report_line(self.clock())
+        self.assertIn("Gleichtakt (Tempo 1x", line)
+        self.assertIn("Ben (p2) 9.0 s", line)
+        self.assertIn("bauend: Ben", line)
+        txt = format_step_trace("Ben (p2)", {"style": "takt", "e": e, "speed": 1, "stepSpeed": 1, "takt": {
+            "gtm": 9000, "grant": 11300, "held": True, "why": "bleibt hinter Anna", "engineOk": True,
+            "sent": 1, "pending": 0, "applied": 3, "late": 0, "checks": 2, "stepMs": 200, "holds": 4}})
+        self.assertIn("Spielzeit 9.0 s, Grenze 11.3 s", txt)
+        self.assertIn("WARTET (bleibt hinter Anna)", txt)
+        self.assertIn("Simulationsteil bereit", txt)
+
+    def test_style_can_be_switched_to_rounds(self):
+        _ben, e = self.start()
+        out = self.core.set_step_style("runden")
+        self.assertEqual(self.core.step_style, "runden")
+        self.assertEqual(self.core.step_phase, "sync")      # neuer Anfang mit derselben Karte
+        self.assertTrue(out)
+
+
 class StepLockstepTest(unittest.TestCase):
     """Schritt-Lockstep: Abgleich mit Neuladen beim Gastgeber, Runden, Aktionen
     an Rundengrenzen, exakte Prüfung, Tempo."""
@@ -501,7 +674,7 @@ class StepLockstepTest(unittest.TestCase):
         self.clock = Clock()
         # Vorlauf 1: jede Runde erst nach allen Bestätigungen (genau prüfbar)
         self.core = HostCore("Anna", players_file=os.path.join(self.tmp, "players.json"), clock=self.clock,
-                             lobby=True, step_mode=True, step_window=1)
+                             lobby=True, step_mode=True, step_window=1, step_style="runden")
 
     def start_with(self, *names):
         """Lobby -> Start -> alle laden die Karte -> Gastgeber lädt sie auch -> Runden."""
@@ -688,7 +861,7 @@ class StepLockstepTest(unittest.TestCase):
 
     def test_no_periodic_world_sync_in_step_mode(self):
         core = HostCore("Anna", players_file=os.path.join(self.tmp, "p2.json"), clock=self.clock,
-                        lobby=True, step_mode=True, world_sync_minutes=1)
+                        lobby=True, step_mode=True, world_sync_minutes=1, step_style="runden")
         self.core = core
         (ben,), _e = self.start_with("Ben")
         self.clock.t += 3600
@@ -782,7 +955,7 @@ class StepLockstepTest(unittest.TestCase):
 
     def test_det_flags_go_into_the_save(self):
         core = HostCore("Anna", players_file=os.path.join(self.tmp, "p3.json"), clock=self.clock,
-                        lobby=True, step_mode=True, det_order=True)
+                        lobby=True, step_mode=True, det_order=True, step_style="runden")
         core.join("Ben")
         req = [m for m in to(core.start_game(), HOST_PID) if m["t"] == "save_request"][0]
         self.assertEqual(req["det"], {"random": True, "order": True})
@@ -844,7 +1017,8 @@ class StepLockstepTest(unittest.TestCase):
         self.assertIn("save_request", types(out, HOST_PID))
 
     def test_toggle_during_play(self):
-        core = HostCore("Anna", players_file=os.path.join(self.tmp, "p2.json"), clock=self.clock, lobby=True)
+        core = HostCore("Anna", players_file=os.path.join(self.tmp, "p2.json"), clock=self.clock, lobby=True,
+                        step_style="runden")
         ben = core.join("Ben")[0]
         out = core.start_game()
         token = to(out, HOST_PID)[-1]["token"]
@@ -855,7 +1029,7 @@ class StepLockstepTest(unittest.TestCase):
         self.assertTrue(core.players[ben].active)
         out = core.set_step_mode(True)
         self.assertEqual(core.step_phase, "sync")
-        self.assertIn({"t": "step_mode", "on": True, "speed": 1}, to(out, ben))
+        self.assertIn({"t": "step_mode", "on": True, "speed": 1, "style": "runden"}, to(out, ben))
         self.assertTrue(to(out, ben)[-1].get("stepMode"))       # Spielerliste trägt den Modus
         out = core.set_step_mode(False)
         self.assertIsNone(core.step_phase)

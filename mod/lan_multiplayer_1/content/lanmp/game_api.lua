@@ -22,7 +22,7 @@
 --
 -- Schnittstelle (alle Positionen als { x=, y=, z= }):
 --   clock() / wallClock()
---   getGameTime() / getGameSpeed() / setGameSpeed(s) / getMoney() / bookMoney(amount, cb(ok))
+--   getGameTime() / getGameTimeMs() / getGameSpeed() / setGameSpeed(s) / getMoney() / bookMoney(amount, cb(ok))
 --   getCamera() / setCamera(cam) / getCursorPos()
 --   getEdgesInArea(area) / getConstructionsInArea(area) / entityExists(id)
 --   applyBuild(op, cb(ok, err))
@@ -30,9 +30,10 @@
 --   buyVehicle(rec, cb(ok, id)) / sellVehicle(id, cb) / setVehicleLine(v, l, stop, cb)
 --   renameEntity(id, name, cb) / createLine(rec, cb(ok, id)) / updateLine(id, rec, cb)
 --   deleteLine(id, cb) / replaceVehicle(id, config, cb)
---   isBuildEvent(id, name) / eventArea(id, name, param) / eventCost(param)
+--   isBuildEvent(id, name) / eventArea(id, name, param) / eventCost(param) / eventTime(param)
 --   isTerrainChange(param)
---   setMarker(id, pos, r, color, filled) / clearMarker(id)
+--   setMarker(id, pos, r, color, filled, noBuild) / clearMarker(id)
+--   sendEngine(param, cb(ok))   (Gleichtakt: an den Simulationsteil, engine_exec.lua)
 --   persist(tbl, cb(ok)) / saveGame(name, cb(ok)) / loadGame(name) / saveGameNames()
 --   userDataFolder() / log(msg) / diagnose() / pushUi(name, param)
 --   performSimulationSteps(n, cb(ok, err)) / simFingerprint(opts)   (Determinismus-Test,
@@ -126,6 +127,15 @@ end
 function A.getGameTime()
   local t = try("getGameTime", function()
     return api.engine.getComponent(api.engine.util.getWorld(), CT("GAME_TIME")).gameTime / 1000
+  end)
+  return t or 0
+end
+
+-- Spielzeit als ganze Zahl (GameTime.gameTime, ms): der Gleichtakt rechnet
+-- damit, Fließkomma-Sekunden könnten zwischen den PCs verschieden runden.
+function A.getGameTimeMs()
+  local t = try("getGameTimeMs", function()
+    return api.engine.getComponent(api.engine.util.getWorld(), CT("GAME_TIME")).gameTime
   end)
   return t or 0
 end
@@ -763,6 +773,16 @@ function A.listVehicles()
         stop = tv.stopIndex or 0,
         name = nameC and nameC.name or nil,
         config = { models = vehicleModels(tv.transportVehicleConfig) },
+        -- TransportVehiclePart.purchaseTime: "Game time when this part was
+        -- purchased" – der Kaufzeitpunkt (Gleichtakt: dann kaufen alle)
+        bought = (function()
+          local t
+          for _, part in ipairs(list(tv.transportVehicleConfig.vehicles)) do
+            local pt = tonumber(part.purchaseTime)
+            if pt and (not t or pt > t) then t = pt end
+          end
+          return t
+        end)(),
       }
     end)
     if ok and rec then res[id] = rec elseif not ok then note("readVehicle", false, rec) end
@@ -986,6 +1006,22 @@ function A.eventArea(id, name, param)
   return { x = cx, y = cy, r = math.sqrt((maxX - cx) ^ 2 + (maxY - cy) ^ 2) + 150 }
 end
 
+-- Construction.timeBuilt: "the in-game time when the construction was first
+-- placed" – genau der Simulationsschritt, in dem das Bauwerk entstand.
+-- OFFEN: Für Gleise/Straßen ohne Bauwerk nennt die Referenz keinen Zeitpunkt;
+-- dann gilt die Spielzeit beim Ereignis.
+function A.eventTime(param)
+  local t
+  pcall(function()
+    for _, id2 in ipairs(list(param.result)) do
+      local c = comp(id2, "CONSTRUCTION")
+      local tb = c and tonumber(c.timeBuilt)
+      if tb and (not t or tb > t) then t = tb end
+    end
+  end)
+  return t
+end
+
 -- ProposalData.costs: "Total cost of the proposal, in game currency."
 function A.eventCost(param)
   local ok, c = pcall(function() return param.data.costs end)
@@ -1027,11 +1063,15 @@ end
 -- Markierungen im Gelände (Position/Baubereich der Mitspieler) ---------------------------
 -- api.gui.mission.setZoneCircle(key, center, radius, draw, drawColor, prohibitBuilding)
 
-function A.setMarker(id, pos, r, colorRGB, filled)
-  try("setMarker", function()
+-- prohibitBuilding (6. Argument): im Kreis kann man nicht bauen. Der
+-- Gleichtakt sperrt so die Stelle, an der ein Mitspieler gerade gebaut hat,
+-- bis seine Aktion hier angekommen ist. OFFEN: ob die Sperre auch außerhalb
+-- von Missionen greift, sagt die Referenz nicht.
+function A.setMarker(id, pos, r, colorRGB, filled, noBuild)
+  try(noBuild and "setMarker(Bauverbot)" or "setMarker", function()
     local c = colorRGB or { 1, 0.5, 0 }
     api.gui.mission.setZoneCircle(id, api.type.Vec2f.new(pos.x, pos.y), r, true,
-      api.type.Vec4f.new(c[1] or 1, c[2] or 0.5, c[3] or 0, filled and 0.25 or 0.8), false, false)
+      api.type.Vec4f.new(c[1] or 1, c[2] or 0.5, c[3] or 0, filled and 0.25 or 0.8), noBuild and true or false, false)
   end)
 end
 
@@ -1052,6 +1092,19 @@ function A.persist(tbl, cb)
     return true
   end)
   if not ok and cb then cb(false) end
+end
+
+-- Gleichtakt: Ereignis an den Simulationsteil des eigenen Game-Scripts
+-- (handleEvent -> engine_exec.lua). Wie persist ein Befehl, der im nächsten
+-- Simulationsschritt ausgeführt wird.
+function A.sendEngine(param, cb)
+  local ok = try("sendEngine", function()
+    api.cmd.sendCommand(api.cmd.makeScriptingSendEventCmd("lanmp", "lanmp", "lanmpExec", param),
+      function(_, success) if cb then cb(success and true or false) end end)
+    return true
+  end)
+  if not ok and cb then cb(false) end
+  return ok == true
 end
 
 -- app.saveGame(name, callBack, isMapEditor)

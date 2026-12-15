@@ -19,10 +19,18 @@ name =
 # Nur beim Beitreten: IP des Gastgebers (sonst Auswahl in der Lobby)
 host =
 
-# Nur beim Gastgeber: Schritt-Lockstep (experimentell) gleich einschalten.
-# "ja" = alle Spiele rechnen dieselben Simulationsschritte im Takt des
-# Gastgebers. Laesst sich auch in der Lobby im Browser umschalten.
+# Nur beim Gastgeber: Lockstep (wie OpenTTD) gleich einschalten.
+# "ja" = alle Spiele laufen exakt gleich im Takt des Gastgebers.
+# Laesst sich auch in der Lobby im Browser umschalten.
 lockstep =
+
+# Nur beim Gastgeber: Art des Lockstep.
+#   takt = gleich   -> Gleichtakt (Standard seit 0.5.14): die Spiele laufen
+#                      fluessig, Aktionen der anderen erscheinen im selben
+#                      Simulationsschritt wie beim Bauenden
+#   takt = runden   -> alter Schritt-Lockstep (0.5.9 bis 0.5.13): das Spiel
+#                      steht, der Gastgeber gibt Runden vor
+takt =
 
 # Nur beim Gastgeber, nur im Schritt-Lockstep: Gleichlauf-Hilfen fuer die
 # Skripte des Spiels (Staedte, Industrien ...).
@@ -39,9 +47,11 @@ reihenfolge =
 #   spielordner = C:\Program Files (x86)\Steam\steamapps\common\Transport Fever 3
 spielordner =
 
-# Nur beim Gastgeber, nur im Schritt-Lockstep: wie viele Runden der Takt dem
-# langsamsten PC voraus sein darf. 1 = jede Runde erst nach allen
+# Nur beim Gastgeber, nur im Lockstep: wie weit der Schnellste dem
+# langsamsten PC voraus sein darf. Runden: 1 = jede Runde erst nach allen
 # Bestaetigungen (genauer, aber zaeh), 2 = Standard (fluessiger), bis 5.
+# Gleichtakt: mindestens 2,3 s bei 1x; groessere Werte (je 0,75 s) helfen
+# bei langsamen PCs oder WLAN, damit seltener jemand kurz anhalten muss.
 vorlauf =
 
 # Protokoll: Alles steht in "LAN-MP Protokoll.txt" neben dieser Datei

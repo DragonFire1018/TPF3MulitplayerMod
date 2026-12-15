@@ -33,31 +33,36 @@ local UD = require "userdata_fs"
 
 local role, exDir, saveDir, outFile, duration = arg[1], arg[2], arg[3], arg[4], tonumber(arg[5] or "25")
 local scenario = arg[6] or "full"
-local noise = (scenario == "dettest_noise" or scenario == "steps_noise") and role == "client"
+local noise = (scenario == "dettest_noise" or scenario == "steps_noise" or scenario == "takt_noise")
+  and role == "client"
+local takt = scenario == "takt" or scenario == "takt_noise"
 local DT = 0.05
 
 local world, session
 local function newSession(store)
   session = Session.new({ api = world:api(), backend = UD.new(exDir), store = store or {},
     config = { syncPeriod = 3, terrainSyncDelay = 1.5 } })
+  -- Gleichtakt: Zustand des Game-Scripts (wie stateRO:get() im Spiel)
+  if takt then session.readEngine = function() return world:engineState() end end
   session:writeProbe()
 end
 
 if role == "host" then
-  world = W.new({ nextId = 1, saveDir = saveDir })
+  world = W.new({ nextId = 1, saveDir = saveDir, discrete = takt })
   -- Bestand vor Sitzungsbeginn ("Spielstand des Gastgebers")
   world:buildConstruction("station/rail/station.con", { x = 0, y = 0 })
   world:buildConstruction("station/rail/station.con", { x = 1000, y = 0 })
   world:buildConstruction("depot/train_depot.con", { x = 50, y = 50 })
   world:buildTrack({ x = 0, y = 0 }, { x = 1000, y = 0 })
 else
-  world = W.new({ nextId = 90000, saveDir = saveDir })
+  world = W.new({ nextId = 90000, saveDir = saveDir, discrete = takt })
 end
 newSession()
 
 local done = {}
 local activeAt = nil
 local resyncs, desyncInjected, reloads = 0, nil, 0
+local prevLogs = {}
 local syncFrames, activeFrames = 0, 0
 local function once(name, cond, fn)
   if not done[name] and cond then done[name] = true; fn() end
@@ -97,9 +102,10 @@ while world.clockValue < duration do
   if world.reloadRequested then
     local name = world.reloadRequested
     resyncs = resyncs + session.stats.resyncs
+    for _, l in ipairs(session.logLines or {}) do prevLogs[#prevLogs + 1] = l end
     local clockValue = world.clockValue
     world = W.load(saveDir .. "/" .. name .. ".sav", { saveDir = saveDir, idShift = 1000 * (reloads + 1),
-      noise = noise })
+      noise = noise, discrete = takt })
     world.clockValue = clockValue
     reloads = reloads + 1
     newSession(world.persisted)
@@ -141,6 +147,49 @@ while world.clockValue < duration do
       end)
       -- Tempo-Taste des Spiels: wird zum Wunsch an den Gastgeber, das Spiel bleibt angehalten
       once("clientSpeed", stepDone > 25, function() done.speedPress = true end)
+    end
+  elseif takt then
+    local inTakt = session.step ~= nil and session.step.style == "takt" and session.step.takt ~= nil
+    if inTakt and others > 0 then
+      done.taktFrames = (done.taktFrames or 0) + 1
+      if world.speed ~= 0 then done.ranFree = (done.ranFree or 0) + 1 end
+      done.taktSince = done.taktSince or t
+      done.maxGt = math.max(done.maxGt or 0, world.gtMs or 0)
+      done.taktStats = { holds = session.step.takt.holds, late = session.step.takt.late,
+        applied = session.step.takt.applied, checks = session.step.takt.checks,
+        engineOk = session.step.takt.engineOk, fallback = session.step.takt.fallback,
+        stepMs = session.step.takt.stepMs }
+    end
+    local since = done.taktSince
+    -- Wie im Spiel: vor dem Bauen/Kaufen wird gezielt (Werkzeug, Fenster) –
+    -- das sind Eingaben, die den Spieler als "baut gerade" melden
+    local function aiming(from, to, id)
+      if since and t > since + from and t < since + to and (done.aimAt or 0) + 0.2 <= t then
+        done.aimAt = t
+        session:onGuiEvent(id, "builder.proposalCreate", {}, world.clockValue)
+      end
+    end
+    if role == "host" then
+      aiming(1.2, 2.37, "trackBuilder")
+      once("hostTrack", since ~= nil and t > since + 2.37, function()
+        local _, param = world:buildTrack({ x = 1000, y = 0 }, { x = 1000, y = 800 }, 20000)
+        localEvent("trackBuilder", param)
+      end)
+    else
+      aiming(4.3, 6.03, "constructionBuilder")
+      once("clientStation", since ~= nil and t > since + 6.03, function()
+        local _, p1 = world:buildConstruction("station/rail/station.con", { x = 1000, y = 800 }, 150000)
+        localEvent("constructionBuilder", p1)
+      end)
+      aiming(6.5, 8.1, "depotWindow")
+      once("clientFleet", since ~= nil and t > since + 8.1, function()
+        local line = world:createLineLocal("Client-Linie",
+          { findCon("station", 0, 0), findCon("station", 1000, 0) })
+        local v = world:buyVehicleLocal(findCon("depot", 50, 50), { { model = "client_bus.mdl" } }, 100000)
+        world.vehicles[v].line = line
+      end)
+      -- Tempo-Taste des Spiels: wird zum Wunsch an den Gastgeber
+      once("clientSpeed", since ~= nil and t > since + 11.0, function() done.speedPress = true end)
     end
   elseif scenario == "dettest" or scenario == "dettest_noise" then
     if role == "host" then
@@ -240,13 +289,15 @@ f:write(json.encode({
   company = vm.company, vehicles = vm.vehicles,
   presence = presence, sync = vm.sync, gt = world.gt,
   timediff = session.timesync.lastDiff,
-  logs = session.logLines,
+  logs = session.logLines, prevLogs = prevLogs,
   resyncs = resyncs + session.stats.resyncs, reloads = reloads, desyncInjected = desyncInjected,
   syncRatio = activeFrames > 0 and syncFrames / activeFrames or 0,
   userSpeed = session:isHost() and session.pacer.userSpeed or session.timesync.hostSpeed,
   terrainEvents = session.stats.terrain or 0,
   dettestResult = session.dettestResult, speed = world.speed,
   stepOn = session.stepOn, stepDone = session.step and session.step.done or nil, maxTurn = done.maxTurn,
-  ranFree = done.ranFree, stepSpeed = session.stepSpeed, sims = world.sims, money = world.money,
+  ranFree = done.ranFree, taktFrames = done.taktFrames, maxGt = done.maxGt, taktStats = done.taktStats,
+  gtMs = world.gtMs, stepsRun = world.stepsRun, engineEvents = world.engineEvents,
+  noBuildZones = world.noBuildZones, stepSpeed = session.stepSpeed, sims = world.sims, money = world.money,
 }))
 f:close()

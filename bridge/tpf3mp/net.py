@@ -240,7 +240,7 @@ class HostRuntime:
     def __init__(self, name, exchange_dir, save_dir, port=DEFAULT_PORT, bind="0.0.0.0",
                  discovery_port=None, quiet=False, lobby=False, web_port=None, world_sync_minutes=0,
                  step_mode=False, det_random=True, det_order=False, game=None, log_file=None, verbose="normal",
-                 step_window=None):
+                 step_window=None, step_style="takt"):
         self.out = Printer(quiet, verbose)
         if log_file:
             self.out.open(log_file)
@@ -248,7 +248,7 @@ class HostRuntime:
         announce_exchange(self)
         self.core = HostCore(name, players_file=os.path.join(exchange_dir, "players.json"), on_log=self.out,
                              lobby=lobby, world_sync_minutes=world_sync_minutes, step_mode=step_mode,
-                             det_random=det_random, det_order=det_order, host_game=game,
+                             det_random=det_random, det_order=det_order, host_game=game, step_style=step_style,
                              **({"step_window": step_window} if step_window else {}))
         self.core.on_trace = self.out.detail
         self.verbose = verbose
@@ -292,7 +292,7 @@ class HostRuntime:
                                    company=self.core.company,
                                    connected=True, hostAddress=f"{local_ip()}:{self.port}",
                                    lobbyStarted=self.core.started, bridgeVersion=__version__,
-                                   stepMode=self.core.step_mode)
+                                   stepMode=self.core.step_mode, stepStyle=self.core.step_style)
 
     # Browser-Lobby -----------------------------------------------------------
     def web_state(self):
@@ -328,6 +328,8 @@ class HostRuntime:
             self.dispatch(self.core.handle(HOST_PID, {"t": "dettest_request"}))
         elif name == "stepmode":
             self.dispatch(self.core.set_step_mode(bool(data.get("on"))))
+        elif name == "stepstyle":
+            self.dispatch(self.core.set_step_style(str(data.get("style") or "")))
         elif name == "speed":
             self.dispatch(self.core.handle(HOST_PID, {"t": "speed_request", "speed": data.get("speed")}))
         else:

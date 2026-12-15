@@ -83,8 +83,14 @@
       <div id="companyName" style="font-weight:bold"></div>
       <div class="muted" id="worldSync" style="margin-top:6px"></div>
       <div id="stepBox" style="margin-top:8px">
-        <label id="stepToggle" class="hidden" title="Experimentell: alle Spiele stehen still und rechnen im Takt des Gastgebers dieselben Simulationsschritte (offizieller Befehl „Simulationsschritte“). Jeder Abgleich lädt bei allen – auch beim Gastgeber – dieselbe Karte.">
-          <input type="checkbox" id="stepMode" onchange="post('stepmode', {on: this.checked})"> Schritt-Lockstep (experimentell, wie OpenTTD)
+        <label id="stepToggle" class="hidden" title="Alle Spiele rechnen exakt dasselbe (wie OpenTTD). Jeder Abgleich lädt bei allen – auch beim Gastgeber – dieselbe Karte.">
+          <input type="checkbox" id="stepMode" onchange="post('stepmode', {on: this.checked})"> Lockstep (wie OpenTTD)
+        </label>
+        <label id="styleRow" class="hidden" style="margin-left:10px" title="Gleichtakt: die Spiele laufen flüssig wie allein, Aktionen der anderen erscheinen kurz später, aber im selben Simulationsschritt. Runden: die Spiele stehen still und rechnen Runden des Gastgebers (alter Weg, zäher).">
+          Art: <select id="stepStyle" onchange="post('stepstyle', {style: this.value})">
+            <option value="takt">Gleichtakt (flüssig)</option>
+            <option value="runden">Runden (alt)</option>
+          </select>
         </label>
         <div class="muted" id="stepInfo"></div>
         <div class="row hidden" id="speedRow" style="margin-top:6px">
@@ -184,12 +190,21 @@ function sendChat() { const t = $('chatText').value; if (t.trim()) { post('chat'
 function stepText(st, isHost) {
   if (!st || !st.on) return isHost ? 'Normaler Takt: jedes Spiel läuft selbst, der Gastgeber gleicht die Spielzeit an.' : '';
   const sp = st.speed === 0 ? 'Pause' : (st.speed || 1) + 'x';
-  if (!isHost) return `Schritt-Lockstep an · Tempo ${sp}` + (st.turn != null ? ` · Runde ${st.turn}` : '');
+  const name = st.style === 'runden' ? 'Schritt-Lockstep (Runden)' : 'Gleichtakt';
+  if (!isHost) return `${name} an · Tempo ${sp}` + (st.turn != null ? ` · Runde ${st.turn}` : '');
   const ph = {sync: 'alle laden die Karte', hostload: 'Gastgeber lädt die Karte'}[st.phase];
-  if (ph) return `Schritt-Lockstep: Abgleich – ${ph} …`;
-  if (st.phase !== 'run') return 'Schritt-Lockstep an – beginnt mit dem Spielstart.';
+  if (ph) return `${name}: Abgleich – ${ph} …`;
+  if (st.phase !== 'run') return `${name} an – beginnt mit dem Spielstart.`;
   const s = st.stats || {};
-  let t = `Schritt-Lockstep läuft · Runde ${st.turn} · ${st.steps} Schritte je Runde · Tempo ${sp}`;
+  let t;
+  if (st.style === 'runden') {
+    t = `Schritt-Lockstep läuft · Runde ${st.turn} · ${st.steps} Schritte je Runde · Tempo ${sp}`;
+  } else {
+    const tk = st.takt || {};
+    const pos = Object.entries(tk.gt || {}).map(([pid, g]) => `${pid} ${g == null ? '–' : (g / 1000).toFixed(1) + ' s'}`).join(', ');
+    t = `Gleichtakt läuft · Tempo ${sp} · Spielzeit ${pos}`;
+    if (tk.leader) t += ` · baut: ${tk.leader}`;
+  }
   if (st.msPerStep) t += ` · 1 Schritt = ${Math.round(st.msPerStep)} ms Spielzeit`;
   if (st.waiting) t += ` · wartet auf ${st.waiting}`;
   t += ` · exakte Prüfungen ${s.checksOk || 0}/${s.checks || 0} gleich`;
@@ -260,6 +275,8 @@ function render() {
     const st = S.step || {};
     $('stepToggle').classList.toggle('hidden', !isHost);
     if (document.activeElement !== $('stepMode')) $('stepMode').checked = !!st.on;
+    $('styleRow').classList.toggle('hidden', !isHost);
+    if (document.activeElement !== $('stepStyle') && st.style) $('stepStyle').value = st.style;
     $('speedRow').classList.toggle('hidden', !st.on || !S.started);
     $('stepInfo').textContent = stepText(st, isHost);
     const dt = S.dettest || {};

@@ -8,9 +8,14 @@
 --   * Lockstep-Takt: niemand läuft dem anderen davon.
 --   * Regelmäßige Prüfsummen erkennen Abweichungen (Desync) -> automatische
 --     Neusynchronisation.
---   * Schritt-Lockstep (umschaltbar, experimentell): das Spiel steht still,
---     der Gastgeber gibt Runden vor, jede Runde rechnet hier eine feste Anzahl
---     Simulationsschritte (stepTick). Aktionen wirken an Rundengrenzen.
+--   * Lockstep (umschaltbar), zwei Arten:
+--     - Gleichtakt (Standard): das Spiel läuft flüssig im normalen Tempo, der
+--       Gastgeber gibt nur eine Grenze vor, bis zu der es laufen darf.
+--       Fremde Aktionen führt der Simulationsteil (engine_exec.lua) genau zu
+--       ihrer Spielzeit aus – auf jedem PC im selben Simulationsschritt
+--       (taktTick).
+--     - Runden: das Spiel steht still, der Gastgeber gibt Runden vor, jede
+--       Runde rechnet hier eine feste Anzahl Simulationsschritte (stepTick).
 
 local json = require "/lanmp/json.lua"
 local util = require "/lanmp/util.lua"
@@ -23,7 +28,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.13"
+Session.VERSION = "0.5.14"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -42,6 +47,15 @@ local STEP_EXCHANGE = 0.02        -- s: Austausch im Schritt-Lockstep (sonst 0,2
 local STEP_WAIT_REPORT = 5        -- s ohne Fortschritt: melden, worauf die Mod wartet
 local STEP_DONE_RESEND = 2        -- s ohne neue Runde: eigenes "turn_done" wiederholen (falls verloren)
 local STEP_TRACE_EVERY = 2        -- s: Zustand der Runden an die Bridge (Konsolenfenster)
+local TAKT_POS_EVERY = 0.1        -- s: eigene Spielzeit an den Gastgeber
+local TAKT_ACTIVE = 1.0           -- s nach einer Eingabe gilt man als "baut gerade"
+local TAKT_READ_EVERY = 0.03      -- s: Ergebnisse des Simulationsteils lesen
+local TAKT_ACK_EVERY = 0.25       -- s: gelesene Ergebnisse dem Simulationsteil bestätigen
+local TAKT_ENGINE_WAIT = 3000     -- ms Spielzeit ohne Antwort des Simulationsteils -> Notbetrieb
+local TAKT_EPOCH_RESEND = 2       -- s: Epoche erneut ansagen, solange der Simulationsteil schweigt
+local TAKT_TIME_SLACK = 10000     -- ms: so weit darf timeBuilt/purchaseTime von der Spielzeit abweichen
+local TAKT_BUILD_DELAY = 0.15     -- s nach "builder.proposalApply", bis eingelesen wird (Gleichtakt)
+local TAKT_MARK_WAIT = 30         -- s: Bauverbotszone einer noch nicht ausgeführten Aktion
 
 -- opts: api (Adapter), backend (Userdata-Zugriff für den Austausch, siehe
 --       exchange.lua), store (persistente Tabelle aus dem Spielstand), config
@@ -145,11 +159,15 @@ end
 
 -- Senden ------------------------------------------------------------------
 
-function Session:sendOp(kind, data)
+-- gtm (Gleichtakt): Spielzeit in ms, zu der die Aktion in diesem Spiel
+-- geschah – dann führen alle anderen sie aus.
+function Session:sendOp(kind, data, gtm)
   self.lseq = self.lseq + 1
   local s = self.step
+  if s and s.style == "takt" and gtm == nil then gtm = self.api.getGameTimeMs() end
   self.ex:send({ t = "op", lseq = self.lseq, inst = self.instance, kind = kind, data = data,
-    gt = self.api.getGameTime(), bnd = s and s.done or nil, e = s and s.epoch or nil })
+    gt = self.api.getGameTime(), bnd = s and s.done or nil, e = s and s.epoch or nil,
+    gtm = s and s.style == "takt" and gtm or nil })
   self.store.sync.inst, self.store.sync.lseq = self.instance, self.lseq
   self.persistDirty = true
   self.stats.sent = self.stats.sent + 1
@@ -182,7 +200,10 @@ end
 function Session:handle(msg, now)
   local t = msg.t
   if t == "op" then
-    if self:isActive() and self.started then
+    local s = self.step
+    if s and s.style == "takt" and msg.e == s.epoch then
+      self:taktReceive(s, msg, now)
+    elseif self:isActive() and self.started then
       msg.recvAt = now
       self.applyQueue[#self.applyQueue + 1] = msg
     end
@@ -241,10 +262,28 @@ function Session:handle(msg, now)
         .. (s and ("eigene " .. tostring(s.epoch)) or "keine Runden gestartet") .. ")")
       self.ex:send({ t = "step_unknown", e = msg.e, n = msg.n, have = s and s.epoch or "keine" })
     end
+  elseif t == "grant" then
+    local s = self.step
+    if s and s.style == "takt" and msg.e == s.epoch then
+      s.takt.grant = { g = tonumber(msg.g) or 0, m = tonumber(msg.m) or 450, r = tonumber(msg.r) or 650,
+        why = msg.why, at = now }
+      if msg.speed ~= nil then self.stepSpeed = msg.speed end
+    elseif msg.e ~= nil and self.unknownEpoch ~= msg.e then
+      self.unknownEpoch = msg.e
+      self:log("Gleichtakt: Grenze einer unbekannten Epoche empfangen ("
+        .. (s and ("eigene " .. tostring(s.epoch)) or "kein Gleichtakt gestartet") .. ")")
+      self.ex:send({ t = "step_unknown", e = msg.e, have = s and s.epoch or "keine" })
+    end
+  elseif t == "zone" then
+    -- Ein Mitspieler hat gerade gebaut: dort bis zur Ausführung nicht bauen
+    if type(msg.area) == "table" and msg.from then
+      self.buildMarks[msg.from] = { area = msg.area, ["until"] = now + TAKT_MARK_WAIT, noBuild = true }
+    end
   elseif t == "step_start" then
     self:onStepStart(msg, now)
   elseif t == "step_pause" then
-    if self.step then self:log("Schritt-Lockstep: Abgleich (" .. tostring(msg.reason) .. ") – Runden ruhen") end
+    if self.step then self:log("Lockstep: Abgleich (" .. tostring(msg.reason) .. ") – Runden/Takt ruhen") end
+    self:taktStop()
     self.step = nil
     -- Mitspieler laden gleich die Karte des Gastgebers: eigene Bauten bis
     -- dahin gehen verloren (der Gastgeber nimmt im Abgleich keine an)
@@ -433,6 +472,8 @@ end
 function Session:onGuiEvent(id, name, param, now)
   if not self.started then return end
   local isBuild = self.api.isBuildEvent and self.api.isBuildEvent(id, name) or name == "builder.proposalApply"
+  local s = self.step
+  if s and s.style == "takt" then self:taktActivity(s, id, name, now) end
   if name == "builder.proposalCreate" or isBuild then
     self.presence:setLocalTool(id, now)
   end
@@ -451,11 +492,23 @@ function Session:onGuiEvent(id, name, param, now)
       local c = self.api.getCursorPos() or self.api.getCamera()
       if c then area = { x = c.x, y = c.y, r = 600 } end
     end
-    if area then
+    if area and s and s.style == "takt" then
+      -- Gleichtakt: Zeitpunkt der Aktion in diesem Spiel. Für Bauwerke nennt das
+      -- Spiel ihn exakt (timeBuilt), sonst gilt die Spielzeit jetzt.
+      local gtNow = self.api.getGameTimeMs()
+      local at = self:taktPlausible(self.api.eventTime and self.api.eventTime(param), gtNow, "timeBuilt")
+      self.dirtyAreas[#self.dirtyAreas + 1] = { area = area, at = now, gtm = at or gtNow }
+      -- niemand sonst darf diese Spielzeit erreichen, bevor die Aktion bei ihm ist
+      self.ex:send({ t = "step_hold", e = s.epoch, gt = at or gtNow, area = area })
+      self.stepHold = true
+      if self:tracing() then
+        self:log(string.format("Gleichtakt: eigene Bauaktion bei Spielzeit %.1f s (%s)", (at or gtNow) / 1000,
+          at and "timeBuilt" or "Ereignis"))
+      end
+    elseif area then
       self.dirtyAreas[#self.dirtyAreas + 1] = { area = area, at = now }
       -- Schritt-Lockstep: der Gastgeber soll keine neue Runde vergeben, bevor
       -- diese Aktion bei ihm ist – dann wenden alle sie an derselben Grenze an
-      local s = self.step
       if s and self.stepOn then
         self.ex:send({ t = "step_hold", e = s.epoch, bnd = s.done })
         self.stepHold = true
@@ -495,12 +548,13 @@ function Session:captureLocal(now, force)
   if not self:isActive() then return end
   -- 1) Bereiche nach Bauaktionen
   local keep = {}
+  local delay = (self.step and self.step.style == "takt") and TAKT_BUILD_DELAY or BUILD_EVENT_DELAY
   for _, d in ipairs(self.dirtyAreas) do
     -- nur nicht, während gerade eine Fremd-Aktion ausgeführt wird (wartende
     -- Fremd-Aktionen ändern die Welt noch nicht)
-    if now - d.at >= BUILD_EVENT_DELAY and (force or not self.current) then
+    if now - d.at >= delay and (force or not self.current) then
       local op = self.infra:scanArea(d.area, false)
-      if op then self:sendOp("build", op) end
+      if op then self:sendOp("build", op, d.gtm) end
     else
       keep[#keep + 1] = d
     end
@@ -509,7 +563,13 @@ function Session:captureLocal(now, force)
 
   -- 2) Fahrzeuge/Linien (1x pro Sekunde, nicht während Fremd-Operationen)
   if (force or not self:busy()) and (force or self:every("fleet", self.stepOn and 0.25 or 1.0, now)) then
-    for _, op in ipairs(self.fleet:scan()) do self:sendOp("fleet", op) end
+    local takt = self.step and self.step.style == "takt"
+    local gtNow = takt and self.api.getGameTimeMs() or nil
+    for _, op in ipairs(self.fleet:scan()) do
+      -- Gleichtakt: ein Kauf hat einen exakten Zeitpunkt (purchaseTime)
+      local at = takt and op.bought and self:taktPlausible(op.bought, gtNow, "purchaseTime") or nil
+      self:sendOp("fleet", op, at or gtNow)
+    end
   end
 
   -- 3) Sicherheitsnetz: Bereich um die Kamera regelmäßig prüfen
@@ -593,7 +653,7 @@ function Session:updateMarkers(now)
     local info = self:playerInfo(pid)
     if now < m["until"] then
       local id = "lanmp_build_" .. pid
-      self.api.setMarker(id, m.area, m.area.r, info and info.color or { 1, 0.5, 0 }, true)
+      self.api.setMarker(id, m.area, m.area.r, info and info.color or { 1, 0.5, 0 }, true, m.noBuild)
       live[id] = true
     else
       self.buildMarks[pid] = nil
@@ -901,9 +961,10 @@ function Session:onStepModeChange(on, now)
   self.ex.flushInterval = on and STEP_EXCHANGE or 0.1
   if on then
     self.api.setGameSpeed(0)
-    self:log("Schritt-Lockstep an: das Spiel steht still und rechnet nur die Runden des Gastgebers")
+    self:log("Lockstep an: das Spiel wartet, bis alle dieselbe Karte geladen haben")
     return
   end
+  self:taktStop()
   self.step = nil
   self.syncLosesBuilds, self.syncBuildWarned = nil, nil
   if self.store.stepMode then self.store.stepMode = nil; self.persistDirty = true end
@@ -915,10 +976,22 @@ function Session:onStepModeChange(on, now)
     self.pacer:setUserSpeed(speed)
     self.api.setGameSpeed(speed)
   end
-  self:log("Schritt-Lockstep aus: die Spiele laufen wieder selbst")
+  self:log("Lockstep aus: die Spiele laufen wieder selbst")
 end
 
 function Session:onStepStart(msg, now)
+  local style = msg.style == "takt" and "takt" or "runden"
+  if style == "takt" and self.step and self.step.epoch == msg.e and self.step.style == "takt" then
+    -- Start kam noch einmal (der Gastgeber sah keinen Fortschritt): weiterlaufen
+    local t = self.step.takt
+    t.checkMs = tonumber(msg.checkMs) or t.checkMs
+    if not t.engineOk then t.epochSentAt = nil end
+    if msg.speed ~= nil then self.stepSpeed = msg.speed end
+    self:log("Gleichtakt: Start der laufenden Epoche erneut erhalten – Grenze " ..
+      (t.grant and string.format("%.1f s", t.grant.g / 1000) or "noch keine") ..
+      ", Spielzeit " .. string.format("%.1f s", self.api.getGameTimeMs() / 1000))
+    return
+  end
   if not (self.step and self.step.epoch == msg.e) then
     -- Alle Rechner stehen jetzt auf demselben Spielstand: Infrastruktur und
     -- Fuhrpark neu einlesen. Der Stand vom Sitzungsstart kann leer oder veraltet
@@ -931,9 +1004,12 @@ function Session:onStepStart(msg, now)
     self.infra:fullScan()
     self.fleet:baseline()
   end
+  self:taktStop()
+  self.taktPrev = nil
   self.step = { epoch = msg.e, done = 0, issued = 0, turns = {}, total = 0, stepping = false,
     measure = true, gt = nil, oob = 0, checkEvery = math.max(1, tonumber(msg.checkEvery) or 25),
-    stepsPerTurn = tonumber(msg.steps) }
+    stepsPerTurn = tonumber(msg.steps), style = style }
+  if style == "takt" then self.step.takt = self:taktNew(msg, now) end
   if msg.speed ~= nil then self.stepSpeed = msg.speed end
   -- Fremd-Aktionen einer früheren Epoche stecken im geladenen Spielstand oder
   -- kommen als Rückstand dieser Epoche neu
@@ -947,6 +1023,15 @@ function Session:onStepStart(msg, now)
   end
   self.applyQueue = keep
   self.api.setGameSpeed(0)
+  if style == "takt" then
+    -- Rückstand an den Simulationsteil (wird beim nächsten Tick weitergegeben)
+    for _, m in ipairs(keep) do self:taktReceive(self.step, m, now) end
+    self.applyQueue = {}
+    self.notice = "Gleichtakt läuft – alle Spiele laufen flüssig und rechnen dasselbe."
+    self:log("Gleichtakt beginnt (Epoche " .. tostring(msg.e) .. ", Spielzeit "
+      .. string.format("%.1f s", self.api.getGameTimeMs() / 1000) .. ")")
+    return
+  end
   self.notice = "Schritt-Lockstep läuft – alle Rechner rechnen dieselben Simulationsschritte."
   self:log("Schritt-Lockstep: Runden beginnen (Epoche " .. tostring(msg.e) .. ")")
 end
@@ -1042,10 +1127,20 @@ function Session:sendStepTrace(now)
     speed = okSpeed and speed or "?", stepSpeed = self.stepSpeed, gt = okGt and gt or "?",
     inRead = self.ex.inRead, inSeq = st.inSeq, outSeq = self.ex.outSeq, exErrors = self.ex.errors,
     exError = self.ex.lastError, doneResent = self.stats.doneResent, oob = self.stats.oob,
-    lostBuilds = self.stats.lostBuilds })
+    lostBuilds = self.stats.lostBuilds, style = s and s.style or nil, takt = s and s.takt and (function()
+      local t = s.takt
+      return { gtm = self.api.getGameTimeMs(), grant = t.grant and t.grant.g or false,
+        why = t.grant and t.grant.why or nil, held = t.held, selfHold = t.selfHold or nil,
+        sent = t.sentCount, pending = #t.pending, engineOk = t.engineOk, fallback = t.fallback or nil,
+        stepMs = t.stepMs, maxStep = t.maxStep, applied = t.applied, checks = t.checks, late = t.late,
+        holds = t.holds, busy = (t.activeAt ~= nil and now - t.activeAt < TAKT_ACTIVE) or nil }
+    end)() or nil })
 end
 
 function Session:stepTick(now)
+  if self.step and self.step.style == "takt" then return self:taktTick(now, self.step) end
+  -- Ergebnisse des Simulationsteils aus dem eben beendeten Gleichtakt noch lesen
+  if self.taktPrev then self:taktReadEngine(self.taktPrev, now) end
   -- Das Spiel steht still. Eine Tempo-Taste des Spiels wird zum Wunsch an
   -- den Gastgeber, das Spiel wird sofort wieder angehalten.
   local speed = self.api.getGameSpeed()
@@ -1164,6 +1259,358 @@ function Session:stepTick(now)
   end)
 end
 
+-- Gleichtakt --------------------------------------------------------------------
+--
+-- Das Spiel läuft selbst im Tempo des Gastgebers. Er gibt eine Grenze vor
+-- ("grant": bis Spielzeit g ms); ist das Spiel kurz davor (m), hält es an und
+-- läuft weiter, sobald wieder genug Luft ist (r). Fremde Aktionen gehen mit
+-- ihrem Zeitpunkt an den Simulationsteil (engine_exec.lua), der sie genau
+-- dann ausführt; seine Ergebnisse und Messwerte stehen im Zustand des
+-- Game-Scripts (self.readEngine). Eigene Aktionen gehen mit ihrem Zeitpunkt
+-- an den Gastgeber (sendOp gtm). Antwortet der Simulationsteil nicht, führt
+-- der GUI-Teil die Aktionen aus (Notbetrieb, nicht ganz im selben Schritt).
+
+function Session:taktNew(msg, now)
+  return {
+    checkMs = tonumber(msg.checkMs) or 15000,
+    grant = nil, held = true, selfHold = false, why = nil,
+    pending = {},                 -- empfangen, noch nicht an den Simulationsteil gegeben
+    sent = {}, sentCount = 0,     -- dort, Ergebnis offen: gseq -> { at, kind, data, from }
+    unexec = {}, maxRecv = 0,     -- für die Spielstand-Angabe "fremde Aktionen bis gseq"
+    resSeen = 0, chkSeen = 0, ackAt = nil, ackRes = 0, ackChk = 0,
+    engineOk = false, epochSentAt = nil, startGt = self.api.getGameTimeMs(), fallback = false,
+    posAt = nil, activeAt = nil, speedSet = nil, speedSetAt = nil, lastSeen = nil,
+    holds = 0, late = 0, applied = 0, checks = 0, events = {}, eventNames = 0,
+  }
+end
+
+-- Zeitpunkt aus dem Spiel (timeBuilt/purchaseTime) nur nehmen, wenn er zur
+-- Spielzeit passt (gleiche Einheit, gerade eben)
+function Session:taktPlausible(v, gtNow, what)
+  v = tonumber(v)
+  if not v then return nil end
+  if v <= gtNow and gtNow - v <= TAKT_TIME_SLACK then return math.floor(v) end
+  self.timeWarned = self.timeWarned or {}
+  if not self.timeWarned[what] then
+    self.timeWarned[what] = true
+    self:log(string.format("Gleichtakt: %s (%s) passt nicht zur Spielzeit (%s ms) – nehme die Spielzeit",
+      what, tostring(v), tostring(gtNow)))
+  end
+  return nil
+end
+
+-- Eingabe im Spiel: wer etwas tut, ist "Bauender" – die anderen bleiben dann
+-- hinter ihm, damit seine Aktionen bei ihnen rechtzeitig ankommen
+function Session:taktActivity(s, id, name, now)
+  local t = s.takt
+  t.activeAt = now
+  if self:tracing() and t.eventNames < 40 then
+    local key = tostring(id) .. "/" .. tostring(name)
+    if not t.events[key] then
+      t.events[key] = true
+      t.eventNames = t.eventNames + 1
+      self:log("Gleichtakt: Eingabe " .. key .. " – gilt als 'baut gerade'")
+    end
+  end
+  if not t.posAt or now - t.posAt > 0.05 then self:taktReport(s, now, self.api.getGameTimeMs(), true) end
+end
+
+function Session:taktReceive(s, msg, now)
+  local t = s.takt
+  t.pending[#t.pending + 1] = msg
+  if msg.kind == "build" and msg.from then
+    local area = Infra.opArea(msg.data)
+    if area then
+      self.buildMarks[msg.from] = { area = area, ["until"] = now + TAKT_MARK_WAIT, noBuild = true }
+    end
+  end
+end
+
+local function byTime(a, b)
+  local x, y = tonumber(a.at) or 0, tonumber(b.at) or 0
+  if x ~= y then return x < y end
+  return (a.gseq or 0) < (b.gseq or 0)
+end
+
+function Session:taktForward(s, now)
+  local t = s.takt
+  if #t.pending == 0 then return end
+  local list = {}
+  for _, msg in ipairs(t.pending) do
+    local op = { gseq = msg.gseq, at = math.floor(tonumber(msg.at) or 0), kind = msg.kind, data = msg.data,
+      all = msg.all and true or nil }
+    if msg.kind == "fleet" then op.ids = self.fleet:idsFor(msg.data) end
+    if msg.gseq then
+      if not t.sent[msg.gseq] then t.sentCount = t.sentCount + 1 end
+      t.sent[msg.gseq] = { at = op.at, kind = msg.kind, data = msg.data, from = msg.from, all = msg.all }
+      t.unexec[msg.gseq] = true
+      if msg.gseq > t.maxRecv then t.maxRecv = msg.gseq end
+    end
+    list[#list + 1] = op
+  end
+  t.pending = {}
+  if t.fallback then
+    for _, op in ipairs(list) do
+      local sent = op.gseq and t.sent[op.gseq]
+      self.applyQueue[#self.applyQueue + 1] = { gseq = op.gseq, at = op.at, kind = op.kind, data = op.data,
+        from = sent and sent.from }
+    end
+    table.sort(self.applyQueue, byTime)
+    return
+  end
+  self.api.sendEngine({ k = "ops", e = s.epoch, ops = list })
+  if self:tracing() then
+    self:log(string.format("Gleichtakt: %d Aktion(en) an den Simulationsteil (erste bei Spielzeit %.1f s, jetzt %.1f s)",
+      #list, list[1].at / 1000, self.api.getGameTimeMs() / 1000))
+  end
+end
+
+-- Fremde Aktionen bis gseq stecken im Spielstand: alle empfangenen bis dahin
+-- sind ausgeführt (der Simulationsteil führt nach Zeit aus, nicht nach gseq)
+function Session:taktSyncGseq(t)
+  local low
+  for g in pairs(t.unexec) do
+    if not low or g < low then low = g end
+  end
+  local done = low and (low - 1) or t.maxRecv
+  if done > (self.appliedGseq or 0) then
+    self.appliedGseq = done
+    self.store.sync.gseq = done
+    self.persistDirty = true
+  end
+end
+
+function Session:taktReadEngine(s, now)
+  local t = s.takt
+  if not self.readEngine or t.fallback then return end
+  if t.readAt and now - t.readAt < TAKT_READ_EVERY then return end
+  t.readAt = now
+  local ok, st = pcall(self.readEngine)
+  local ex = ok and type(st) == "table" and st.exec or nil
+  if type(ex) ~= "table" or ex.e ~= s.epoch then return end
+  if not t.engineOk then
+    t.engineOk = true
+    self:log(string.format("Gleichtakt: Simulationsteil bereit (ab Spielzeit %.1f s)", (tonumber(ex.ready) or 0) / 1000))
+  end
+  t.stepMs, t.maxStep = tonumber(ex.stepMs), tonumber(ex.maxStep)
+  if t.maxStep and t.stepMs and t.maxStep > t.stepMs * 1.5 and not t.skipWarned then
+    t.skipWarned = true
+    self:log(string.format("Gleichtakt: der Simulationsteil kam einmal erst nach %d ms Spielzeit dran (ein Schritt = %d ms)"
+      .. " – Aktionen könnten dann um diese Zeit abweichen", t.maxStep, t.stepMs))
+  end
+  for _, r in ipairs(type(ex.res) == "table" and ex.res or {}) do
+    if (tonumber(r.id) or 0) > t.resSeen then
+      t.resSeen = r.id
+      self:taktResult(s, r, now)
+    end
+  end
+  for _, c in ipairs(type(ex.checks) == "table" and ex.checks or {}) do
+    if (tonumber(c.id) or 0) > t.chkSeen then
+      t.chkSeen = c.id
+      self:taktCheck(s, c)
+    end
+  end
+  if (t.resSeen > t.ackRes or t.chkSeen > t.ackChk) and (not t.ackAt or now - t.ackAt >= TAKT_ACK_EVERY) then
+    t.ackAt, t.ackRes, t.ackChk = now, t.resSeen, t.chkSeen
+    self.api.sendEngine({ k = "ack", res = t.resSeen, chk = t.chkSeen })
+  end
+end
+
+function Session:taktResult(s, r, now)
+  local t = s.takt
+  local op = r.gseq and t.sent[r.gseq] or nil
+  if op then
+    t.sent[r.gseq] = nil
+    t.sentCount = t.sentCount - 1
+  end
+  if r.gseq then t.unexec[r.gseq] = nil end
+  self:taktSyncGseq(t)
+  t.applied = t.applied + 1
+  if r.ok then
+    self.stats.applied = self.stats.applied + 1
+  else
+    self.stats.failed = self.stats.failed + 1
+    self:log(string.format("Aktion #%s von %s (%s) fehlgeschlagen: %s", tostring(r.gseq),
+      tostring(op and op.from), tostring(r.kind), tostring(r.err)))
+  end
+  if op and op.kind == "build" then
+    -- still einlesen: der Bau ist nicht unser eigener
+    local area = Infra.opArea(op.data)
+    if area then self.infra:scanArea(area, true) end
+    local m = op.from and self.buildMarks[op.from]
+    if m and m.noBuild then
+      m["until"], m.noBuild = now + MARKER_TTL, nil
+    end
+  elseif op and op.kind == "fleet" then
+    self.fleet:noteApplied(op.data, r.mapped)
+  end
+  self.ex:send({ t = "applyResult", gseq = r.gseq, ok = r.ok and true or false, err = r.err })
+  if r.late and not (op and op.all) then
+    t.late = t.late + 1
+    self.stats.lateApply = (self.stats.lateApply or 0) + 1
+    self.ex:send({ t = "tlate", e = s.epoch, gseq = r.gseq, at = r.at, gt = r.gt })
+    self:log(string.format("Gleichtakt: Aktion #%s kam zu spät an (geplant %.1f s, ausgeführt %.1f s Spielzeit)",
+      tostring(r.gseq), (tonumber(r.at) or 0) / 1000, (tonumber(r.gt) or 0) / 1000))
+  elseif self:tracing() then
+    self:log(string.format("Gleichtakt: Aktion #%s (%s) von %s bei Spielzeit %.1f s ausgeführt (%s)", tostring(r.gseq),
+      tostring(r.kind), tostring(op and op.from), (tonumber(r.gt) or 0) / 1000, r.ok and "ok" or "Fehler"))
+  end
+end
+
+function Session:taktCheck(s, c)
+  local t = s.takt
+  t.checks = t.checks + 1
+  self.ex:send({ t = "step_check", e = s.epoch, n = c.n, gt = c.gt, fp = c.fp,
+    moneyPending = self.moneyPending ~= 0 and self.moneyPending or nil })
+end
+
+-- Ist eine fremde Aktion fällig, deren Ergebnis hier noch nicht gelesen ist?
+-- Dann nicht einlesen – sie sähe wie eine eigene aus. Bleibt ein Ergebnis aus,
+-- wird die Aktion nach 5 s aufgegeben (sonst würde nie mehr eingelesen).
+function Session:taktDue(t, gt, now)
+  local horizon = gt + (t.stepMs or 200)
+  local due = false
+  for g, op in pairs(t.sent) do
+    if op.at <= horizon then
+      op.dueAt = op.dueAt or now
+      if now - op.dueAt > 5 and not t.fallback then
+        t.sent[g] = nil
+        t.sentCount = t.sentCount - 1
+        t.unexec[g] = nil
+        self:log("Gleichtakt: keine Rückmeldung des Simulationsteils zu Aktion #" .. tostring(g) .. " – aufgegeben")
+      else
+        due = true
+      end
+    end
+  end
+  return due
+end
+
+-- Eine fremde Bauaktion wird bis horizon fällig?
+function Session:taktBuildDue(t, horizon)
+  for _, op in pairs(t.sent) do
+    if op.kind == "build" and op.at <= horizon then return true end
+  end
+  for _, m in ipairs(t.pending) do
+    if m.kind == "build" and (tonumber(m.at) or 0) <= horizon then return true end
+  end
+  return false
+end
+
+function Session:taktFallback(s, now, reason)
+  local t = s.takt
+  if t.fallback then return end
+  t.fallback = true
+  self:log("Gleichtakt: " .. reason .. " – Notbetrieb: fremde Aktionen führt der GUI-Teil aus "
+    .. "(nicht ganz im selben Schritt, ohne exakte Prüfungen)")
+  self.notice = "Gleichtakt im Notbetrieb (Simulationsteil antwortet nicht) – Aktionen der anderen können leicht abweichen."
+  self.api.sendEngine({ k = "stop" })
+  for g, op in pairs(t.sent) do
+    self.applyQueue[#self.applyQueue + 1] = { gseq = g, at = op.at, kind = op.kind, data = op.data, from = op.from }
+  end
+  table.sort(self.applyQueue, byTime)
+  self.ex:send({ t = "step_wait", e = s.epoch, n = 0, secs = 0, what = "Simulationsteil antwortet nicht – Notbetrieb" })
+end
+
+function Session:taktFallbackApply(s, now, gt)
+  if self.current then
+    if now - self.current.startedAt > APPLY_TIMEOUT then self:finishApply(false, "Zeitüberschreitung") end
+    return
+  end
+  local msg = self.applyQueue[1]
+  if not msg or (tonumber(msg.at) or 0) > gt then return end
+  table.remove(self.applyQueue, 1)
+  local t = s.takt
+  if msg.gseq and t.sent[msg.gseq] then
+    t.sent[msg.gseq] = nil
+    t.sentCount = t.sentCount - 1
+  end
+  if msg.gseq then t.unexec[msg.gseq] = nil end
+  self:applyNow(msg, now)
+end
+
+-- Tempo: laufen bis kurz vor die Grenze, dann anhalten, bis wieder Luft ist.
+-- Eine Tempo-Taste des Spiels wird zum Wunsch an den Gastgeber.
+function Session:taktSpeed(s, now, gt)
+  local t = s.takt
+  local g = t.grant
+  local speed = tonumber(self.stepSpeed) or 1
+  local wasHeld = t.held
+  if not g then
+    t.held = true
+  elseif speed > 0 then
+    local dist = g.g - gt
+    if t.held then
+      if dist >= g.r then t.held = false end
+    elseif dist <= g.m then
+      t.held = true
+      t.holds = t.holds + 1
+    end
+  end
+  -- eigene Bauaktion noch nicht eingelesen, aber eine fremde wird gleich fällig:
+  -- kurz anhalten (sonst läse das Einlesen die fremde mit ein)
+  t.selfHold = #self.dirtyAreas > 0 and g ~= nil and self:taktBuildDue(t, gt + g.m + (t.stepMs or 200))
+  local want = (speed <= 0 or t.held or t.selfHold) and 0 or speed
+  if wasHeld ~= t.held and self:tracing() and g then
+    self:log(string.format(t.held and "Gleichtakt: halte an bei Spielzeit %.1f s (Grenze %.1f s%s)"
+      or "Gleichtakt: laufe weiter ab Spielzeit %.1f s (Grenze %.1f s%s)", gt / 1000, g.g / 1000,
+      g.why and (", " .. g.why) or ""))
+  end
+  local cur = self.api.getGameSpeed()
+  if t.lastSeen ~= nil and cur ~= t.lastSeen and cur ~= t.speedSet
+      and now - (t.speedSetAt or -math.huge) > 0.5 then
+    -- jemand hat im Spiel das Tempo geändert
+    if cur ~= speed then self:requestSpeed(cur, now) end
+    t.speedSet = nil
+  end
+  t.lastSeen = cur
+  if want ~= t.speedSet or (cur ~= want and now - (t.speedSetAt or -math.huge) > 1.0) then
+    self.api.setGameSpeed(want)
+    t.speedSet, t.speedSetAt = want, now
+  end
+end
+
+function Session:taktReport(s, now, gt, force)
+  local t = s.takt
+  if not force and t.posAt and now - t.posAt < TAKT_POS_EVERY then return end
+  t.posAt = now
+  self.ex:send({ t = "tpos", e = s.epoch, gt = gt,
+    busy = (t.activeAt ~= nil and now - t.activeAt < TAKT_ACTIVE) or nil,
+    held = t.held or nil, stepMs = t.stepMs })
+end
+
+-- Gleichtakt endet (Abgleich, aus, neue Epoche): der Simulationsteil hört auf.
+-- Seine letzten Ergebnisse werden noch gelesen (taktPrev), damit der
+-- Spielstand richtig sagt, welche fremden Aktionen er enthält.
+function Session:taktStop()
+  local s = self.step
+  if not (s and s.style == "takt") then return end
+  if not s.takt.fallback then self.api.sendEngine({ k = "stop" }) end
+  self.taktPrev = s
+end
+
+function Session:taktTick(now, s)
+  local t = s.takt
+  local gt = self.api.getGameTimeMs()
+  self:sendStepTrace(now)
+  if not t.fallback and not t.engineOk and (not t.epochSentAt or now - t.epochSentAt >= TAKT_EPOCH_RESEND) then
+    t.epochSentAt = now
+    self.api.sendEngine({ k = "epoch", e = s.epoch, checkMs = t.checkMs })
+  end
+  self:taktReadEngine(s, now)
+  if not t.engineOk and not t.fallback and gt - t.startGt > TAKT_ENGINE_WAIT then
+    self:taktFallback(s, now, string.format("der Simulationsteil hat nach %.1f s Spielzeit nicht geantwortet",
+      (gt - t.startGt) / 1000))
+  end
+  self:taktForward(s, now)
+  if t.fallback then self:taktFallbackApply(s, now, gt) end
+  -- eigene Änderungen einlesen – nicht, solange eine fällige fremde Aktion
+  -- hier noch nicht als ausgeführt gelesen ist
+  if not self:taktDue(t, gt, now) then self:stepCapture(now) end
+  self:taktReport(s, now, gt)
+  self:taktSpeed(s, now, gt)
+end
+
 -- Daten für die Oberfläche ----------------------------------------------------
 
 function Session:viewModel(now)
@@ -1186,7 +1633,14 @@ function Session:viewModel(now)
   end
   local sync, speed
   local s = self.step
-  if self.stepOn then
+  if self.stepOn and s and s.style == "takt" then
+    local t = s.takt
+    sync = string.format("Gleichtakt · Spielzeit %.1f s", self.api.getGameTimeMs() / 1000)
+      .. (t.held and t.grant and (" · wartet kurz" .. (t.grant.why and (" (" .. t.grant.why .. ")") or "")) or "")
+      .. (not t.grant and " · wartet auf den Start" or "")
+      .. (t.fallback and " · Notbetrieb" or "")
+    speed = self.stepSpeed
+  elseif self.stepOn then
     if s then
       local behind = s.issued - s.done
       sync = string.format("Schritt-Lockstep · Runde %d · %s Schritte/Runde%s", s.done, tostring(s.stepsPerTurn or "?"),

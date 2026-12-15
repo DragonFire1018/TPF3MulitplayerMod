@@ -8,6 +8,7 @@ local Fleet = require "/lanmp/fleet.lua"
 local TimeSync = require "/lanmp/timesync.lua"
 local Exchange = require "/lanmp/exchange.lua"
 local W = require "fake_world"
+local EngineExec = require "/lanmp/engine_exec.lua"
 
 local passed, failed = 0, 0
 local function test(name, fn)
@@ -853,6 +854,108 @@ test("einsetzen: nur einmal je Lua-Zustand, nur was gewünscht ist", function()
   eq(D2.install(env, { random = true, order = true, gameTime = function() return 7 end }), { "Reihenfolge" })
   truthy(env.pairs ~= pairs)
   eq(#logs, 1)
+end)
+
+print("Gleichtakt: Simulationsteil")
+-- Welt mit festen 200-ms-Schritten; der Simulationsteil steckt in ihr (w.exec)
+local function taktWorld(nextId)
+  local w = W.new({ nextId = nextId or 1, discrete = true })
+  w.exec:onEvent({ k = "epoch", e = "E1", checkMs = 1000 }, w.gtMs)
+  return w
+end
+
+local function trackOp(nextId)
+  local a = W.new({ nextId = nextId or 7000 })
+  local ia = Infra.new(a:api()); ia:fullScan()
+  local _, param = a:buildTrack({ x = 0, y = 0, z = 0 }, { x = 100, y = 0, z = 0 })
+  return ia:scanArea(a:api().eventArea("trackBuilder", "builder.proposalApply", param))
+end
+
+test("Aktion wird genau im Schritt ihrer Spielzeit ausgeführt", function()
+  local w = taktWorld()
+  w:simulate(3)                                -- Spielzeit jetzt 600 ms
+  w.exec:onEvent({ k = "ops", e = "E1", ops = { { gseq = 1, at = 1000, kind = "build", data = trackOp() } } }, w.gtMs)
+  w:simulate(2)                                -- 600, 800: noch nicht
+  eq(#w:summary().edges, 0)
+  w:simulate(1)                                -- 1000: jetzt, vor dem Rechnen dieses Schritts
+  eq(#w:summary().edges, 1)
+  local r = w.exec.out.res[1]
+  eq({ r.gseq, r.at, r.gt, r.ok, r.late }, { 1, 1000, 1000, true, nil })
+  eq(w.exec.out.stepMs, 200)
+end)
+
+test("zu spät angekommene Aktion wird sofort ausgeführt und gemeldet", function()
+  local w = taktWorld()
+  w:simulate(6)                                -- letzter Schritt bei 1000 ms
+  w.exec:onEvent({ k = "ops", e = "E1", ops = { { gseq = 2, at = 400, kind = "build", data = trackOp() } } }, w.gtMs)
+  w:simulate(1)
+  local r = w.exec.out.res[1]
+  eq({ r.at, r.gt, r.late }, { 400, 1200, 1000 })
+  -- Rückstand beim Beginn (all) ist nicht "zu spät"
+  w.exec:onEvent({ k = "ops", e = "E1", ops = { { gseq = 3, at = 0, all = true, kind = "build", data = trackOp(8000) } } },
+    w.gtMs)
+  w:simulate(1)
+  eq(w.exec.out.res[2].late, nil)
+end)
+
+test("Reihenfolge nach Zeit, dann gseq; fremde Epoche wird ignoriert", function()
+  local w = taktWorld()
+  w.exec:onEvent({ k = "ops", e = "E1", ops = {
+    { gseq = 5, at = 400, kind = "x" }, { gseq = 4, at = 400, kind = "x" }, { gseq = 3, at = 600, kind = "x" } } }, 0)
+  w.exec:onEvent({ k = "ops", e = "ALT", ops = { { gseq = 9, at = 0, kind = "x" } } }, 0)
+  w:simulate(4)
+  local order = {}
+  for _, r in ipairs(w.exec.out.res) do order[#order + 1] = r.gseq end
+  eq(order, { 4, 5, 3 })
+  eq(w.exec.out.res[1].ok, false)              -- unbekannte Aktion: Fehler statt Absturz
+end)
+
+test("Prüfungen bei vollen Vielfachen; ack räumt, stop behält Ergebnisse", function()
+  local w = taktWorld()
+  w:simulate(12)                               -- 0 .. 2200 ms
+  local ns = {}
+  for _, c in ipairs(w.exec.out.checks) do ns[#ns + 1] = c.n end
+  eq(ns, { 1000, 2000 })
+  truthy(w.exec.out.checks[1].fp.persons, "Messwerte der Simulation")
+  w.exec:onEvent({ k = "ops", e = "E1", ops = { { gseq = 1, at = 2400, kind = "x" } } }, w.gtMs)
+  w:simulate(1)
+  local last = w.exec.out.res[1].id
+  w.exec:onEvent({ k = "ack", res = last, chk = w.exec.out.checks[1].id }, w.gtMs)
+  eq({ #w.exec.out.res, #w.exec.out.checks }, { 0, 1 })
+  -- erneut angesagte Epoche: Warteschlange bleibt
+  w.exec:onEvent({ k = "ops", e = "E1", ops = { { gseq = 2, at = 5000, kind = "x" } } }, w.gtMs)
+  w.exec:onEvent({ k = "epoch", e = "E1", checkMs = 1000 }, w.gtMs)
+  eq(w.exec:pending(), 1)
+  w.exec:onEvent({ k = "stop" }, w.gtMs)
+  eq({ w.exec:pending(), #w.exec.out.checks }, { 0, 1 })
+  local st = w:engineState()
+  eq(st.exec.e, "E1")
+end)
+
+test("Fahrzeugkauf: Simulationsteil kauft, GUI-Seite übernimmt die Zuordnung (kein Echo)", function()
+  local a, b = W.new({ nextId = 1 }), W.new({ nextId = 5001, discrete = true })
+  local s1, s2, d = setupNetwork(a); setupNetwork(b)
+  b.exec:onEvent({ k = "epoch", e = "E1", checkMs = 0 }, b.gtMs)
+  local fa = Fleet.new(a:api(), nil, {}); fa:setPlayer("p2"); fa:baseline()
+  local fb = Fleet.new(b:api(), nil, {}); fb:setPlayer("p1"); fb:baseline()
+  local line = a:createLineLocal("RE 1", { s1, s2 })
+  local v = a:buyVehicleLocal(d, { { model = "br218.mdl", reversed = false } })
+  a.vehicles[v].line = line
+  local ops = fa:scan()
+  local wire = {}
+  for i, op in ipairs(ops) do
+    wire[i] = { gseq = i, at = 400, kind = "fleet", data = op, ids = fb:idsFor(op) }
+  end
+  b.exec:onEvent({ k = "ops", e = "E1", ops = json.decode(json.encode(wire)) }, b.gtMs)
+  b:simulate(3)
+  eq(#b.exec.out.res, 2)
+  for i, r in ipairs(b.exec.out.res) do
+    truthy(r.ok, "Anwenden fehlgeschlagen: " .. tostring(r.err))
+    fb:noteApplied(ops[i], r.mapped)
+  end
+  eq(b:summary().vehicles, a:summary().vehicles)
+  eq(fb:count(), 1)
+  eq(#fb:scan(), 0, "kein Echo erwartet")
 end)
 
 print(string.format("\n%d bestanden, %d fehlgeschlagen", passed, failed))
