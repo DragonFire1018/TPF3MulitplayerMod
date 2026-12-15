@@ -28,7 +28,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.14"
+Session.VERSION = "0.5.15"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -49,7 +49,7 @@ local STEP_DONE_RESEND = 2        -- s ohne neue Runde: eigenes "turn_done" wied
 local STEP_TRACE_EVERY = 2        -- s: Zustand der Runden an die Bridge (Konsolenfenster)
 local TAKT_POS_EVERY = 0.1        -- s: eigene Spielzeit an den Gastgeber
 local TAKT_ACTIVE = 1.0           -- s nach einer Eingabe gilt man als "baut gerade"
-local TAKT_READ_EVERY = 0.03      -- s: Ergebnisse des Simulationsteils lesen
+local TAKT_READ_EVERY = 0.1       -- s: Ergebnisse des Simulationsteils lesen (state:get() kopiert den ganzen Zustand)
 local TAKT_ACK_EVERY = 0.25       -- s: gelesene Ergebnisse dem Simulationsteil bestätigen
 local TAKT_ENGINE_WAIT = 3000     -- ms Spielzeit ohne Antwort des Simulationsteils -> Notbetrieb
 local TAKT_EPOCH_RESEND = 2       -- s: Epoche erneut ansagen, solange der Simulationsteil schweigt
@@ -1387,7 +1387,7 @@ function Session:taktReadEngine(s, now)
   t.readAt = now
   local ok, st = pcall(self.readEngine)
   local ex = ok and type(st) == "table" and st.exec or nil
-  if type(ex) ~= "table" or ex.e ~= s.epoch then return end
+  if type(ex) ~= "table" or ex.e ~= s.epoch or not ex.active then return end
   if not t.engineOk then
     t.engineOk = true
     self:log(string.format("Gleichtakt: Simulationsteil bereit (ab Spielzeit %.1f s)", (tonumber(ex.ready) or 0) / 1000))

@@ -856,6 +856,25 @@ test("einsetzen: nur einmal je Lua-Zustand, nur was gewünscht ist", function()
   eq(#logs, 1)
 end)
 
+test("einsetzen ohne rawget/rawset (wie in den Lua-Zuständen des Spiels)", function()
+  local D2 = dofile("mod/lan_multiplayer_1/content/lanmp/determinism.lua")
+  local env = { math = { random = function() return 0.5 end, randomseed = function() end },
+    pairs = pairs, next = next, debug = debug }
+  local oldGet, oldSet = rawget, rawset
+  rawget, rawset = nil, nil
+  local ok, res = pcall(D2.install, env, { random = true, order = true, gameTime = function() return 3 end })
+  local okIter, keys = pcall(function()
+    local ks = {}
+    for k in env.pairs({ b = 1, a = 2, c = 3 }) do ks[#ks + 1] = k end
+    return ks
+  end)
+  rawget, rawset = oldGet, oldSet
+  truthy(ok, "einsetzen: " .. tostring(res))
+  eq(res, { "Zufall", "Reihenfolge" })
+  truthy(okIter, "pairs: " .. tostring(keys))
+  eq(keys, { "a", "b", "c" })
+end)
+
 print("Gleichtakt: Simulationsteil")
 -- Welt mit festen 200-ms-Schritten; der Simulationsteil steckt in ihr (w.exec)
 local function taktWorld(nextId)
@@ -930,6 +949,27 @@ test("Prüfungen bei vollen Vielfachen; ack räumt, stop behält Ergebnisse", fu
   eq({ w.exec:pending(), #w.exec.out.checks }, { 0, 1 })
   local st = w:engineState()
   eq(st.exec.e, "E1")
+end)
+
+test("jeder Aufruf mit frischem Exec: alles Nötige steht im Zustand des Skripts", function()
+  -- Im Spiel laufen update() und handleEvent() in verschiedenen Lua-Zuständen
+  -- ("Sim Pool 1…10"); die Welt baut deshalb für jeden Aufruf ein neues Exec
+  -- aus einer Kopie des Zustands. Ohne Gleichtakt wird nichts geschrieben.
+  local w = W.new({ nextId = 1, discrete = true })
+  w:simulate(3)
+  eq(w.stateSets, 0, "ohne Epoche kein state:set")
+  w.exec:onEvent({ k = "epoch", e = "E1", checkMs = 0 }, w.gtMs)
+  local op = { gseq = 1, at = w.gtMs + 400, kind = "build", data = trackOp() }
+  w.exec:onEvent({ k = "ops", e = "E1", ops = { op } }, w.gtMs)
+  eq(w.exec:pending(), 1)
+  w:simulate(4)
+  eq(w.exec:pending(), 0)
+  eq(#w.exec.out.res, 1)
+  truthy(w.exec.out.res[1].ok, tostring(w.exec.out.res[1].err))
+  eq(w.exec.out.res[1].gt, op.at)
+  eq(#w:summary().edges, 1)
+  local st = w:engineState()
+  eq({ st.exec.e, st.exec.active }, { "E1", true })
 end)
 
 test("Fahrzeugkauf: Simulationsteil kauft, GUI-Seite übernimmt die Zuordnung (kein Echo)", function()

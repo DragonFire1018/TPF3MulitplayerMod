@@ -81,10 +81,10 @@ Dafür braucht es keinen Mitspieler: Spiel mit Mod laden, `LAN-MP Gastgeber.bat`
    - „kein Austauschordner beschreibbar“: das Spiel hat keinen der drei Ordner angenommen. Die Tafel nennt unter „Schreiben dort“ die Fehlermeldung je Ordner – bitte die Zeile `[LAN-MP] Kann in keinen Austauschordner schreiben …` aus dem Spiel-Log melden.
    - „Bridge nicht verbunden“: die Mod kann schreiben, aber keine Bridge antwortet.
    - „keine Daten vom Game-Script“: das Game-Script der Mod läuft nicht. Steht im Spiel-Log eine Zeile mit `[LAN-MP]`?
-2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.14“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
-3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.14) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
+2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.15“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
+3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.15) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
 4. **Austauschordner** (siehe Tafel, z.B. `…\local\mod_presets`): dort liegen `probe.lua`, `status.lua` und kurzlebige `in_…`/`out_…`-Dateien (in `mod_presets` jeweils mit `lanmp_` davor). Die Bridge meldet im Konsolenfenster „Die Mod schreibt in …“, wenn sie dorthin wechselt.
-5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.14 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
+5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.15 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
 
 Was sich allein **nicht** prüfen lässt: das Übertragen von Bauten an andere PCs, den Karten-Abgleich und den Determinismus-Test. Dafür braucht es mindestens einen Mitspieler.
 
@@ -162,6 +162,12 @@ Seit 0.5.14 läuft der Lockstep standardmäßig im **Gleichtakt**. Ziel: Beide S
 - Kauft man ein Fahrzeug **ohne vorher etwas anzuklicken** (gibt es im Spiel kaum), gilt dasselbe.
 - **Notbetrieb:** Meldet sich der Simulationsteil nicht (3 s Spielzeit nach Beginn), führt die GUI-Seite die Aktionen selbst aus, so gut sie kann (nicht ganz im selben Schritt). Die Tafel und das Protokoll zeigen „NOTBETRIEB“.
 - Offen ist, ob das Spiel die Zeitpunkte in Millisekunden angibt (sonst nimmt die Mod die aktuelle Spielzeit und meldet es einmal), ob `update` wirklich jeden Schritt läuft (die Mod misst das und warnt), und ob Bauverbotszonen außerhalb von Missionen wirken.
+
+**Absturz in 0.5.14 (behoben in 0.5.15):** Eine Sekunde nach „Gleichtakt beginnt“ stürzte das Spiel auf beiden PCs ab. Dafür gab es drei Gründe:
+
+- Die GUI-Seite hatte sich den Lesezugriff auf den Zustand des Game-Scripts (`stateRO`) aus dem ersten Bild gemerkt und im Gleichtakt später benutzt. Das Spiel gibt ihn aber nur für den laufenden Aufruf. Seit 0.5.15 liest die Mod ihn nur noch innerhalb von `guiUpdate`/`guiHandleEvent`.
+- Die Simulation hat mehrere Lua-Zustände (im Spiel-Log „Sim Pool 1“ bis „Sim Pool 10“), und `update`/`handleEvent` laufen mal im einen, mal im anderen. Der Simulationsteil hält seit 0.5.15 nichts mehr in Lua-Variablen. Warteschlange, Messwerte und Zuordnungen stehen im Zustand des Skripts.
+- `rawget`/`rawset` gibt es in den Lua-Zuständen des Spiels nicht. Die Gleichlauf-Hilfen (Zufall, Reihenfolge) brachen deshalb seit 0.5.10 im Spiel mit „attempt to call global 'rawget'“ ab und waren nie aktiv. Seit 0.5.15 kommen sie ohne aus.
 
 **Anzeige:** Die Lobby zeigt „Gleichtakt läuft · Tempo · Spielzeit jedes PCs · baut: …“. Im Konsolenfenster des Gastgebers steht alle 2 s die Spielzeit und Grenze jedes PCs, wer gerade baut und auf wen gewartet wird. Dazu schickt jede Mod eine Zeile (Spielzeit, Grenze, WARTET (Grund), Simulationsteil bereit, Aktionen offen/ausgeführt/zu spät).
 
@@ -286,7 +292,7 @@ Den Bericht bitte an den Entwickler der Mod schicken. Ob es den Eingriff später
 | Kasse | eine gemeinsame; Einnahmen können zwischen zwei Abgleichen leicht abweichen. Im Schritt-Lockstep gleicht der Gastgeber sie bei jeder Prüfung an (seit 0.5.10). |
 | Mehr als 2 Spieler | vorgesehen (bis 8 Farben), getestet ist der Ablauf mit 2 |
 | Determinismus-Test | fertig, mit simulierter Welt getestet (gleich und absichtlich ungleich); im echten Spiel bestanden (1110 Schritte) |
-| Gleichtakt (Lockstep, Standard seit 0.5.14) | fertig, mit simulierter Welt in festen Schritten getestet (Bauen und Fahrzeuge im selben Schritt, alle Prüfungen gleich, absichtlich ungleich erkannt, Tempo-Taste); **im echten Spiel noch nicht erprobt** |
+| Gleichtakt (Lockstep, Standard seit 0.5.14) | fertig, mit simulierter Welt in festen Schritten getestet (Bauen und Fahrzeuge im selben Schritt, alle Prüfungen gleich, absichtlich ungleich erkannt, Tempo-Taste). Im Spiel stürzte 0.5.14 beim Start ab (siehe oben), 0.5.15 ist **im echten Spiel noch nicht erprobt** |
 | Schritt-Lockstep („Runden (alt)“) | fertig, mit simulierter Welt getestet (gleich, absichtlich ungleich, Bauen, Tempo); im Spiel zäh, umschaltbar |
 
 **Was die Referenz offenlässt (im Spiel zu prüfen, im Code mit `OFFEN:` markiert):**

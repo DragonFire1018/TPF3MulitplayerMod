@@ -191,12 +191,19 @@ def format_takt_trace(name, m):
     return f"  Mod {name}: " + " · ".join(parts)
 
 
-def format_step_trace(name, m):
-    """Zustand der Runden aus Sicht einer Mod (Nachricht step_trace) als Zeile."""
+def format_step_trace(name, m, style=None):
+    """Zustand der Runden aus Sicht einer Mod (Nachricht step_trace) als Zeile.
+    style: Art des Gleichlaufs, falls bekannt (die Mod kennt sie erst mit der Epoche)."""
     if m.get("style") == "takt" and m.get("e"):
         return format_takt_trace(name, m)
     if not m.get("e"):
-        head = "keine Runden gestartet (Abgleich/Laden)"
+        style = m.get("style") or style
+        if style == "takt":
+            head = "Gleichtakt noch nicht gestartet (Abgleich/Laden)"
+        elif style == "runden":
+            head = "keine Runden gestartet (Abgleich/Laden)"
+        else:
+            head = "Gleichlauf noch nicht gestartet (Abgleich/Laden)"
     else:
         head = f"fertig {m.get('done')}, erhalten bis {m.get('issued')} ({m.get('turnsWaiting')} offen)"
     parts = [head]
@@ -1450,7 +1457,7 @@ class HostCore:
     def _step_handle(self, p, msg, t):
         st = self.step
         if t == "step_trace":
-            self.trace(format_step_trace(f"{p.name} ({p.pid})", msg))
+            self.trace(format_step_trace(f"{p.name} ({p.pid})", msg, self.step_style))
             return []
         if t == "speed_request":
             if not p.active:

@@ -121,7 +121,8 @@ function D.makeSortedPairs(origPairs, origNext)
   local function sortedPairs(t)
     if type(t) ~= "table" then return origPairs(t) end
     local mt = getmetatable(t)
-    if mt ~= nil and (type(mt) ~= "table" or rawget(mt, "__pairs") ~= nil) then return origPairs(t) end
+    -- (ohne rawget: die Lua-Zustände des Spiels haben es nicht, siehe D.install)
+    if mt ~= nil and (type(mt) ~= "table" or mt.__pairs ~= nil) then return origPairs(t) end
     -- schneller Weg: ohne Text-Schlüssel ist die Reihenfolge ohnehin gleich
     local hasString = false
     local k = origNext(t)
@@ -164,7 +165,7 @@ function D.makeSortedPairs(origPairs, origNext)
         i = i + 1
         local key = keys[i]
         if key == nil then return nil end
-        local v = rawget(t, key)
+        local v = t[key]
         if v ~= nil then return key, v end   -- unterwegs gelöschte Einträge auslassen
       end
     end
@@ -175,12 +176,15 @@ end
 
 -- In einen Lua-Zustand (env, z.B. _G) einsetzen. Nur einmal je Zustand.
 -- opts: random=true/false, order=true/false, gameTime=function, log=function
+-- Ohne rawget/rawset: Die Lua-Zustände der Simulation haben sie nicht (im
+-- Spiel 0.5.14: "attempt to call global 'rawget' (a nil value)" aus jedem
+-- "Sim Pool"); bis dahin waren die Hilfen im Spiel nie aktiv.
 function D.install(env, opts)
   env = env or _G
   local res = {}
-  local math_ = rawget(env, "math")
+  local math_ = env.math
   if opts.random and type(math_) == "table" and not D.randomInstalled then
-    local dbg = rawget(env, "debug")
+    local dbg = env.debug
     local random, randomseed = D.makeRandom({ gameTime = opts.gameTime,
       getinfo = type(dbg) == "table" and dbg.getinfo or nil, origSeed = math_.randomseed })
     D.origRandom, D.origRandomseed = math_.random, math_.randomseed
@@ -189,8 +193,8 @@ function D.install(env, opts)
     res[#res + 1] = "Zufall"
   end
   if opts.order and not D.orderInstalled then
-    D.origPairs = rawget(env, "pairs")
-    rawset(env, "pairs", D.makeSortedPairs(D.origPairs, rawget(env, "next")))
+    D.origPairs = env.pairs
+    env.pairs = D.makeSortedPairs(D.origPairs, env.next)
     D.orderInstalled = true
     res[#res + 1] = "Reihenfolge"
   end

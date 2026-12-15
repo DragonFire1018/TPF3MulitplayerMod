@@ -38,7 +38,11 @@ local function copy(t)
 	return r
 end
 
-local engineState = nil            -- Zustand des Skripts: { version, lanmp, exec }
+-- Lese-Zugriff auf den Zustand des Skripts. Das Spiel gibt ihn nur für den
+-- laufenden Aufruf von guiUpdate/guiHandleEvent; danach ist er ungültig.
+-- 0.5.14 hat ihn aus dem ersten Bild aufbewahrt und im Gleichtakt später
+-- benutzt – das Spiel stürzte eine Sekunde nach "Gleichtakt beginnt" ab.
+local curRO = nil
 
 local function createSession(stateRO)
 	local persisted = nil
@@ -50,7 +54,10 @@ local function createSession(stateRO)
 		store = copy(persisted or {}),
 		config = {},
 	})
-	session.readEngine = function() return stateRO:get() end
+	session.readEngine = function()
+		if curRO == nil then return nil end
+		return curRO:get()
+	end
 	-- Klappt das Schreiben in keinen Austauschordner (siehe Exchange.DIRS),
 	-- meldet writeProbe das und versucht es in Session:tick alle paar Sekunden erneut.
 	if session:writeProbe() then
@@ -121,21 +128,15 @@ local function installDeterminism(state)
 	if not okI then GameApi.log("[LAN-MP] Gleichlauf-Hilfen nicht möglich: " .. tostring(err)) end
 end
 
--- Simulationsteil des Gleichtakts (eigener Lua-Zustand der Simulation)
-local exec = nil
+-- Simulationsteil des Gleichtakts (engine_exec.lua). Die Simulation hat
+-- mehrere Lua-Zustände; was bleiben muss, steht deshalb im Zustand des
+-- Skripts (state.exec), nicht in Lua-Variablen.
 local subscribed = false
 local function engineLog(msg) GameApi.log("[LAN-MP] " .. msg) end
+local EXEC_OPTS = { api = GameApi, log = engineLog }
 
--- Zustand einmal je Lua-Zustand aus dem Spielstand übernehmen: state:set()
--- ersetzt immer den ganzen Zustand, die gespeicherten Mod-Daten müssen bleiben.
-local function loadEngineState(state)
-	if engineState then return end
-	local ok, st = pcall(function() return state:get() end)
-	engineState = { version = 1, lanmp = (ok and type(st) == "table" and st.lanmp) or nil }
-end
-
-local function writeEngineState(state)
-	state:set({ version = 1, lanmp = engineState.lanmp, exec = exec and exec.out or nil })
+local function stateIO(state)
+	return function() return state:get() end, function(t) state:set(t) end
 end
 
 function script.update(userParams, state, dt)
@@ -147,37 +148,31 @@ function script.update(userParams, state, dt)
 		state:subscribeToEvent("lanmpPersist")
 		state:subscribeToEvent("lanmpExec")
 	end
-	if exec then
-		local ok, changed = pcall(exec.update, exec, simGameTime())
-		if not ok then
-			engineLog("Gleichtakt (Simulation): Fehler " .. tostring(changed))
-		elseif changed then
-			loadEngineState(state)
-			writeEngineState(state)
-		end
-	end
+	local get, set = stateIO(state)
+	local okGt, gt = pcall(simGameTime)
+	if not okGt then return end
+	local ok, err = pcall(EngineExec.updateState, EXEC_OPTS, get, set, gt)
+	if not ok then engineLog("Gleichtakt (Simulation): Fehler " .. tostring(err)) end
 end
 
 function script.handleEvent(userParams, state, src, id, name, param)
 	if id ~= "lanmp" then return end
 	if name == "lanmpPersist" and type(param) == "table" then
-		loadEngineState(state)
-		engineState.lanmp = param
-		writeEngineState(state)
+		-- state:set() ersetzt den ganzen Zustand: lesen, Mod-Daten tauschen, schreiben
+		local ok, st = pcall(function() return state:get() end)
+		st = (ok and type(st) == "table") and st or {}
+		st.version = st.version or 1
+		st.lanmp = param
+		state:set(st)
 	elseif name == "lanmpExec" and type(param) == "table" then
-		loadEngineState(state)
-		exec = exec or EngineExec.new({ api = GameApi, log = engineLog })
+		local get, set = stateIO(state)
 		local okGt, gt = pcall(simGameTime)
-		local ok, err = pcall(exec.onEvent, exec, param, okGt and gt or 0)
+		local ok, err = pcall(EngineExec.eventState, EXEC_OPTS, get, set, param, okGt and gt or 0)
 		if not ok then engineLog("Gleichtakt (Simulation): Ereignis fehlgeschlagen: " .. tostring(err)) end
-		if exec.dirty then
-			exec.dirty = false
-			writeEngineState(state)
-		end
 	end
 end
 
-function script.guiUpdate(userParams, stateRO, guiState)
+local function guiUpdate(userParams, stateRO, guiState)
 	local now = GameApi.clock()
 	pushView(now)
 	if disabled then return end
@@ -206,7 +201,14 @@ function script.guiUpdate(userParams, stateRO, guiState)
 	if not ok then GameApi.log("[LAN-MP] Fehler: " .. tostring(err)) end
 end
 
-function script.guiHandleEvent(userParams, stateRO, guiState, src, id, name, param)
+function script.guiUpdate(userParams, stateRO, guiState)
+	curRO = stateRO
+	local ok, err = pcall(guiUpdate, userParams, stateRO, guiState)
+	curRO = nil
+	if not ok then GameApi.log("[LAN-MP] Fehler: " .. tostring(err)) end
+end
+
+local function guiHandleEvent(userParams, stateRO, guiState, src, id, name, param)
 	if id == "lanmp_ui" then
 		local action = uiActions[name]
 		if not action then return nil end
@@ -230,6 +232,15 @@ function script.guiHandleEvent(userParams, stateRO, guiState, src, id, name, par
 	if session then
 		pcall(session.onGuiEvent, session, id, name, param, GameApi.clock())
 	end
+end
+
+function script.guiHandleEvent(userParams, stateRO, guiState, src, id, name, param)
+	curRO = stateRO
+	local ok, res = pcall(guiHandleEvent, userParams, stateRO, guiState, src, id, name, param)
+	curRO = nil
+	if ok then return res end
+	GameApi.log("[LAN-MP] Fehler: " .. tostring(res))
+	return nil
 end
 
 -- Verweis aus der .gs.lua: "lan_multiplayer.script@guiUpdate" usw. Eine

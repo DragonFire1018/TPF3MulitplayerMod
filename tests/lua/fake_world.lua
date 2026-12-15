@@ -43,9 +43,44 @@ function W.new(opts)
   self.acc = 0
   self.stepsRun = 0
   if self.discrete then
-    self.exec = EngineExec.new({ api = self:api({ immediate = true }), log = function(m) self.logs[#self.logs + 1] = m end })
+    self:makeScriptState()
   end
   return self
+end
+
+-- Zustand des Game-Scripts (state:get()/state:set()) – wie im Spiel nur als
+-- Kopie: get() liefert eine Kopie, set() speichert eine Kopie. Der
+-- Simulationsteil hat keine eigenen Lua-Variablen (im Spiel laufen update()
+-- und handleEvent() in verschiedenen Lua-Zuständen, "Sim Pool 1…10"); jeder
+-- Aufruf baut sich ein frisches Exec aus dem Zustand.
+function W:makeScriptState()
+  local w = self
+  local stored = nil                      -- JSON-Text des Zustands
+  w.stateSets = 0
+  local function get()
+    if stored == nil then return nil end
+    return json.decode(stored)
+  end
+  local function set(t)
+    stored = json.encode(t)
+    w.stateSets = w.stateSets + 1
+  end
+  w.scriptGet, w.scriptSet = get, set
+  local opts = { api = self:api({ immediate = true }), log = function(m) w.logs[#w.logs + 1] = m end }
+  -- Hülle mit der alten Schnittstelle (für die Tests): onEvent/update/pending/out
+  w.exec = setmetatable({
+    onEvent = function(_, p, gt) return EngineExec.eventState(opts, get, set, p, gt) end,
+    update = function(_, gt) return EngineExec.updateState(opts, get, set, gt) end,
+    pending = function(_)
+      local st = get()
+      return (st and st.exec and st.exec.queue) and #st.exec.queue or 0
+    end,
+  }, { __index = function(_, k)
+    if k == "out" then
+      local st = get()
+      return (st and st.exec) or { seq = 0, res = {}, checks = {} }
+    end
+  end })
 end
 
 local function count(t)
@@ -72,8 +107,8 @@ end
 
 -- Zustand des Game-Scripts, wie ihn die GUI-Seite liest (stateRO:get())
 function W:engineState()
-  if not self.exec then return nil end
-  return json.decode(json.encode({ version = 1, exec = self.exec.out }))
+  if not self.scriptGet then return nil end
+  return self.scriptGet()
 end
 
 -- Ein Simulationsschritt (wie api.cmd.debug.makeGamePerformSimulationStepsCmd)
