@@ -42,7 +42,54 @@ function Fleet.new(api, log, store)
   self.vehicles = {}                -- lokale ID -> letzter bekannter Zustand
   self.lines = {}
   self.playerId = "p1"
+  -- Fremde Neuanlagen, deren Objekt hier (noch) keiner NID zugeordnet ist:
+  -- taucht es später auf, gehört es zu dieser NID und ist keine eigene
+  -- Aktion (sonst ginge es als neue Linie/neues Fahrzeug zurück – Echo).
+  self.expect = { l = {}, v = {} }
   return self
+end
+
+local EXPECT_MAX = 64
+
+-- Fremde Neuanlage vormerken (nid, Signatur)
+function Fleet:expectAdd(kind, nid, sig)
+  if not nid or self.store.map[kind][nid] then return end
+  local list = self.expect[kind]
+  for _, e in ipairs(list) do
+    if e.nid == nid then e.sig = sig; return end
+  end
+  list[#list + 1] = { nid = nid, sig = sig }
+  if #list > EXPECT_MAX then table.remove(list, 1) end
+end
+
+-- Vorgemerkte Neuanlage mit dieser Signatur? Dann ihre NID (und austragen).
+function Fleet:takeExpected(kind, sig)
+  local list = self.expect[kind]
+  for i, e in ipairs(list) do
+    if self.store.map[kind][e.nid] then
+      -- inzwischen anders zugeordnet: nicht mehr erwartet
+    elseif e.sig == sig then
+      table.remove(list, i)
+      return e.nid
+    end
+  end
+  return nil
+end
+
+-- nur die Zusammenstellung: den Namen setzt ein eigener Befehl, der beim
+-- ersten Einlesen womöglich noch nicht gewirkt hat
+local function vehicleSig(_, config)
+  return configSig(config)
+end
+
+-- Erwartung für eine Fremd-Aktion, falls sie ein Objekt anlegt
+function Fleet:expectOp(op)
+  if type(op) ~= "table" or not op.nid then return end
+  if op.op == "line.add" then
+    self:expectAdd("l", op.nid, lineSig({ name = op.name, stops = op.stops, color = op.color }))
+  elseif op.op == "vehicle.add" then
+    self:expectAdd("v", op.nid, vehicleSig(op.name, op.config))
+  end
 end
 
 function Fleet:setPlayer(pid) self.playerId = pid end
@@ -109,9 +156,16 @@ function Fleet:scan()
     local known = self.lines[id]
     local sig = lineSig(l)
     if not known then
-      local nid = self:newNid("l")
-      self:mapNid("l", nid, id)
-      ops[#ops + 1] = { op = "line.add", nid = nid, name = l.name, stops = l.stops, color = l.color }
+      local exp = self:takeExpected("l", sig)
+      if exp then
+        -- die Linie eines Mitspielers, die hier erst jetzt sichtbar wurde
+        self:mapNid("l", exp, id)
+        self.log("Fuhrpark: Linie " .. exp .. " eines Mitspielers ist jetzt da (keine eigene Aktion)")
+      else
+        local nid = self:newNid("l")
+        self:mapNid("l", nid, id)
+        ops[#ops + 1] = { op = "line.add", nid = nid, name = l.name, stops = l.stops, color = l.color }
+      end
       self.lines[id] = { rec = l, sig = sig }
     elseif known.sig ~= sig then
       ops[#ops + 1] = { op = "line.update", nid = self:nidOf("l", id), name = l.name, stops = l.stops,
@@ -134,10 +188,16 @@ function Fleet:scan()
     local known = self.vehicles[id]
     local lineNid = self:nidOf("l", v.line)
     if not known then
-      local nid = self:newNid("v")
-      self:mapNid("v", nid, id)
-      ops[#ops + 1] = { op = "vehicle.add", nid = nid, pos = v.pos, config = v.config,
-        name = v.name, lineNid = lineNid, stop = v.stop, bought = v.bought }
+      local exp = self:takeExpected("v", vehicleSig(v.name, v.config))
+      if exp then
+        self:mapNid("v", exp, id)
+        self.log("Fuhrpark: Fahrzeug " .. exp .. " eines Mitspielers ist jetzt da (keine eigene Aktion)")
+      else
+        local nid = self:newNid("v")
+        self:mapNid("v", nid, id)
+        ops[#ops + 1] = { op = "vehicle.add", nid = nid, pos = v.pos, config = v.config,
+          name = v.name, lineNid = lineNid, stop = v.stop, bought = v.bought }
+      end
       self.vehicles[id] = { line = v.line, stop = v.stop, name = v.name, cfg = configSig(v.config), config = v.config }
     else
       local nid = self:nidOf("v", id)
@@ -174,9 +234,11 @@ function Fleet:apply(op, done)
 
   if kind == "line.add" then
     if self:localId("l", op.nid) then return done(true) end
+    self:expectOp(op)
     api.createLine({ name = op.name, stops = op.stops, color = op.color }, function(ok, id)
       if ok and id then
         self:mapNid("l", op.nid, id)
+        self:takeExpected("l", lineSig({ name = op.name, stops = op.stops, color = op.color }))
         local rec = { name = op.name, stops = op.stops, color = op.color }
         self.lines[id] = { rec = rec, sig = lineSig(rec) }
       end
@@ -203,6 +265,7 @@ function Fleet:apply(op, done)
 
   elseif kind == "vehicle.add" then
     if self:localId("v", op.nid) then return done(true) end
+    self:expectOp(op)
     api.buyVehicle({ pos = op.pos, config = op.config, name = op.name }, function(ok, vid)
       if not (ok and vid) then return done(false, "Fahrzeug konnte nicht gekauft werden") end
       self:mapNid("v", op.nid, vid)
@@ -284,7 +347,11 @@ function Fleet:noteApplied(op, mapped)
   local id = type(mapped[k]) == "table" and mapped[k][op.nid] or nil
   if id then self:mapNid(k, op.nid, id) end
   id = self:localId(k, op.nid)
-  if not id then return end
+  if not id then
+    -- angelegt, aber (noch) nicht zuzuordnen: beim Auftauchen übernehmen
+    self:expectOp(op)
+    return
+  end
   if isLine then
     local l = (self.api.listLines() or {})[id]
     if l then self.lines[id] = { rec = l, sig = lineSig(l) } end

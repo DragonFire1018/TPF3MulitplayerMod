@@ -28,7 +28,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.17"
+Session.VERSION = "0.5.18"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -65,6 +65,12 @@ function Session.new(opts)
   self.config = opts.config or {}
   self.syncPeriod = self.config.syncPeriod or 20
   self.terrainSyncDelay = self.config.terrainSyncDelay or TERRAIN_SYNC_DELAY
+  -- Gleichtakt: fremde Aktionen führt der GUI-Teil aus (mit Rückruf), der
+  -- Simulationsteil misst nur. Im Spiel gesehen (0.5.17): im Simulationsschritt
+  -- sind Rückrufe gesperrt; ohne Rückruf erschienen dort Gleise, Straßen,
+  -- Signale und Haltestellen nicht, neue Linien/Fahrzeuge waren nicht
+  -- zuzuordnen. Nur Bahnhöfe/Depots kamen an.
+  self.taktGuiApply = self.config.taktGuiApply ~= false
   self.store = opts.store or {}
   self.store.version = 2
   self.store.fleet = self.store.fleet or {}
@@ -432,9 +438,15 @@ function Session:applyNow(msg, now)
   local ok, err = pcall(function()
     if msg.kind == "build" then
       local area = Infra.opArea(msg.data)
-      if area and msg.from then self.buildMarks[msg.from] = { area = area, ["until"] = now + MARKER_TTL } end
+      if area and msg.from then
+        -- war dort eine Bauverbotszone, bleibt sie noch kurz (bis der Bau sichtbar ist)
+        local prev = self.buildMarks[msg.from]
+        self.buildMarks[msg.from] = { area = area, ["until"] = now + MARKER_TTL,
+          noBuildUntil = (prev and prev.noBuild) and now + 1.5 or nil }
+      end
       self.api.applyBuild(msg.data, function(success, e)
         if area then self.infra:scanArea(area, true) end
+        if not success and type(msg.data) == "table" and msg.data.terrain then self:onTerrainApplyFailed(e, now) end
         done(success, e)
       end)
     else
@@ -455,7 +467,11 @@ function Session:finishApply(ok, err)
     self:log(string.format("Aktion von %s (%s) fehlgeschlagen: %s", tostring(msg.from),
       tostring(msg.kind), tostring(err)))
   end
-  if msg.gseq then
+  local s = self.step
+  if s and s.style == "takt" and s.takt then
+    -- Gleichtakt: ausgeführt wird nach Zeit, nicht nach gseq
+    self:taktSyncGseq(s.takt)
+  elseif msg.gseq then
     self.appliedGseq = msg.gseq
     self.store.sync.gseq = msg.gseq
     self.persistDirty = true
@@ -514,10 +530,22 @@ function Session:onGuiEvent(id, name, param, now)
         self.stepHold = true
       end
     end
-    -- Gelände lässt sich nur über den Karten-Abgleich übertragen (die
-    -- TF3-Referenz hat keinen Befehl, der einzelne Geländehöhen setzt).
+    -- Geländeformung: das Raster des Vorschlags direkt übertragen
+    -- (game_api.readTerrainMod/applyTerrain). Geht das nicht, bleibt nur der
+    -- Karten-Abgleich.
     if self.api.isTerrainChange and self.api.isTerrainChange(param) then
-      self:onTerrainChange(now)
+      local rec = self.terrainDirect ~= false and self.api.readTerrainMod and self.api.readTerrainMod(param) or nil
+      if rec and #rec.cells > 0 then
+        self.stats.terrain = (self.stats.terrain or 0) + 1
+        rec.area = area
+        local takt = s and s.style == "takt"
+        self:sendOp("build", { terrain = rec }, takt and self.api.getGameTimeMs() or nil)
+        if self:tracing() then
+          self:log(string.format("Geländeformung übertragen (%dx%d Raster, %d Zellen)", rec.w, rec.h, #rec.cells))
+        end
+      else
+        self:onTerrainChange(now)
+      end
     end
   end
 end
@@ -535,6 +563,17 @@ function Session:onTerrainChange(now)
     self.notice = "Gelände formen kann nur der Gastgeber übertragen – deine Änderung wird mit dem nächsten Karten-Abgleich zurückgesetzt."
   end
   self:log(self.notice)
+end
+
+-- Fremde Geländeformung ließ sich hier nicht nachbauen: dann eben über den
+-- Karten-Abgleich (der Gastgeber verteilt seine Karte), und künftig gleich so.
+function Session:onTerrainApplyFailed(err, now)
+  if self.terrainDirect ~= false then
+    self.terrainDirect = false
+    self:log("Geländeformung lässt sich nicht direkt übertragen (" .. tostring(err)
+      .. ") – Gelände kommt ab jetzt über den Karten-Abgleich")
+  end
+  self.terrainSyncAt = now + self.terrainSyncDelay
 end
 
 function Session:checkTerrainSync(now)
@@ -653,7 +692,8 @@ function Session:updateMarkers(now)
     local info = self:playerInfo(pid)
     if now < m["until"] then
       local id = "lanmp_build_" .. pid
-      self.api.setMarker(id, m.area, m.area.r, info and info.color or { 1, 0.5, 0 }, true, m.noBuild)
+      local noBuild = m.noBuild or (m.noBuildUntil ~= nil and now < m.noBuildUntil) or nil
+      self.api.setMarker(id, m.area, m.area.r, info and info.color or { 1, 0.5, 0 }, true, noBuild)
       live[id] = true
     else
       self.buildMarks[pid] = nil
@@ -1131,7 +1171,7 @@ function Session:sendStepTrace(now)
       local t = s.takt
       return { gtm = self.api.getGameTimeMs(), grant = t.grant and t.grant.g or false,
         why = t.grant and t.grant.why or nil, held = t.held, selfHold = t.selfHold or nil,
-        sent = t.sentCount, pending = #t.pending, engineOk = t.engineOk, fallback = t.fallback or nil,
+        sent = t.sentCount, pending = #t.pending, engineOk = t.engineOk, fallback = t.fallback or nil, gui = t.gui or nil,
         stepMs = t.stepMs, maxStep = t.maxStep, applied = t.applied, checks = t.checks, late = t.late,
         holds = t.holds, busy = (t.activeAt ~= nil and now - t.activeAt < TAKT_ACTIVE) or nil }
     end)() or nil })
@@ -1279,6 +1319,7 @@ function Session:taktNew(msg, now)
     unexec = {}, maxRecv = 0,     -- für die Spielstand-Angabe "fremde Aktionen bis gseq"
     resSeen = 0, chkSeen = 0, ackAt = nil, ackRes = 0, ackChk = 0,
     engineOk = false, epochSentAt = nil, startGt = self.api.getGameTimeMs(), fallback = false,
+    gui = self.taktGuiApply,      -- fremde Aktionen im GUI-Teil ausführen (Simulationsteil nur Prüfungen)
     posAt = nil, activeAt = nil, speedSet = nil, speedSetAt = nil, lastSeen = nil,
     holds = 0, late = 0, applied = 0, checks = 0, events = {}, eventNames = 0,
   }
@@ -1349,13 +1390,18 @@ function Session:taktForward(s, now)
     list[#list + 1] = op
   end
   t.pending = {}
-  if t.fallback then
+  if t.fallback or t.gui then
+    local gtNow = self.api.getGameTimeMs()
     for _, op in ipairs(list) do
       local sent = op.gseq and t.sent[op.gseq]
       self.applyQueue[#self.applyQueue + 1] = { gseq = op.gseq, at = op.at, kind = op.kind, data = op.data,
-        from = sent and sent.from }
+        from = sent and sent.from, all = op.all, recvGt = gtNow }
     end
     table.sort(self.applyQueue, byTime)
+    if t.gui and self:tracing() then
+      self:log(string.format("Gleichtakt: %d Aktion(en) empfangen (erste bei Spielzeit %.1f s, jetzt %.1f s) – "
+        .. "der GUI-Teil führt sie zu ihrem Zeitpunkt aus", #list, list[1].at / 1000, gtNow / 1000))
+    end
     return
   end
   self.api.sendEngine({ k = "ops", e = s.epoch, ops = list })
@@ -1473,7 +1519,7 @@ function Session:taktDue(t, gt, now)
   for g, op in pairs(t.sent) do
     if op.at <= horizon then
       op.dueAt = op.dueAt or now
-      if now - op.dueAt > 5 and not t.fallback then
+      if now - op.dueAt > 5 and not t.fallback and not t.gui then
         t.sent[g] = nil
         t.sentCount = t.sentCount - 1
         t.unexec[g] = nil
@@ -1505,13 +1551,18 @@ function Session:taktFallback(s, now, reason)
     .. "(nicht ganz im selben Schritt, ohne exakte Prüfungen)")
   self.notice = "Gleichtakt im Notbetrieb (Simulationsteil antwortet nicht) – Aktionen der anderen können leicht abweichen."
   self.api.sendEngine({ k = "stop" })
-  for g, op in pairs(t.sent) do
-    self.applyQueue[#self.applyQueue + 1] = { gseq = g, at = op.at, kind = op.kind, data = op.data, from = op.from }
+  if not t.gui then       -- im GUI-Betrieb stehen sie schon in der Warteschlange
+    for g, op in pairs(t.sent) do
+      self.applyQueue[#self.applyQueue + 1] = { gseq = g, at = op.at, kind = op.kind, data = op.data, from = op.from }
+    end
+    table.sort(self.applyQueue, byTime)
   end
-  table.sort(self.applyQueue, byTime)
   self.ex:send({ t = "step_wait", e = s.epoch, n = 0, secs = 0, what = "Simulationsteil antwortet nicht – Notbetrieb" })
 end
 
+-- Fremde Aktionen im GUI-Teil ausführen, sobald ihre Spielzeit erreicht ist
+-- (Standard, und im Notbetrieb). Die Bridge hält jeden hinter dem, der baut;
+-- kommt eine Aktion trotzdem erst nach ihrem Zeitpunkt an, zählt sie als spät.
 function Session:taktFallbackApply(s, now, gt)
   if self.current then
     if now - self.current.startedAt > APPLY_TIMEOUT then self:finishApply(false, "Zeitüberschreitung") end
@@ -1519,6 +1570,9 @@ function Session:taktFallbackApply(s, now, gt)
   end
   local msg = self.applyQueue[1]
   if not msg or (tonumber(msg.at) or 0) > gt then return end
+  -- eigene Bauaktionen, die noch nicht erfasst sind, zuerst senden: nach dem
+  -- Anwenden wird der Bereich still eingelesen und würde sie sonst schlucken
+  if msg.kind == "build" and #self.dirtyAreas > 0 then self:stepCapture(now, true) end
   table.remove(self.applyQueue, 1)
   local t = s.takt
   if msg.gseq and t.sent[msg.gseq] then
@@ -1526,6 +1580,28 @@ function Session:taktFallbackApply(s, now, gt)
     t.sentCount = t.sentCount - 1
   end
   if msg.gseq then t.unexec[msg.gseq] = nil end
+  t.applied = t.applied + 1
+  local at = tonumber(msg.at) or 0
+  if msg.recvGt and msg.recvGt > at and not msg.all then
+    t.late = t.late + 1
+    self.stats.lateApply = (self.stats.lateApply or 0) + 1
+    self.ex:send({ t = "tlate", e = s.epoch, gseq = msg.gseq, at = at, gt = msg.recvGt })
+    self:log(string.format("Gleichtakt: Aktion #%s kam zu spät an (geplant %.1f s, empfangen %.1f s Spielzeit)",
+      tostring(msg.gseq), at / 1000, msg.recvGt / 1000))
+  else
+    -- Liegt zwischen Zeitpunkt und Ausführung eine Prüfung, fehlt die Aktion
+    -- dort nur hier: diese Prüfung soll nicht zählen (sonst Abweichung und
+    -- eine falsche Kassen-Angleichung). Vor dem Lesen des Simulationsteils
+    -- geschickt, kommt das bei der Bridge vor der Prüfung an.
+    local cm = tonumber(t.checkMs) or 0
+    if cm > 0 and gt > at and not msg.all and math.floor(gt / cm) > math.floor(at / cm) then
+      self.ex:send({ t = "tlate", e = s.epoch, gseq = msg.gseq, at = at, gt = gt, quiet = true })
+    end
+    if self:tracing() then
+      self:log(string.format("Gleichtakt: wende Aktion #%s (%s) von %s bei Spielzeit %.1f s an (geplant %.1f s)",
+        tostring(msg.gseq), tostring(msg.kind), tostring(msg.from), gt / 1000, at / 1000))
+    end
+  end
   self:applyNow(msg, now)
 end
 
@@ -1597,13 +1673,15 @@ function Session:taktTick(now, s)
     t.epochSentAt = now
     self.api.sendEngine({ k = "epoch", e = s.epoch, checkMs = t.checkMs })
   end
+  -- erst fremde Aktionen ausführen, dann die Prüfungen des Simulationsteils
+  -- lesen und weitergeben (siehe taktFallbackApply: "tlate" vor der Prüfung)
+  self:taktForward(s, now)
+  if t.fallback or t.gui then self:taktFallbackApply(s, now, gt) end
   self:taktReadEngine(s, now)
   if not t.engineOk and not t.fallback and gt - t.startGt > TAKT_ENGINE_WAIT then
     self:taktFallback(s, now, string.format("der Simulationsteil hat nach %.1f s Spielzeit nicht geantwortet",
       (gt - t.startGt) / 1000))
   end
-  self:taktForward(s, now)
-  if t.fallback then self:taktFallbackApply(s, now, gt) end
   -- eigene Änderungen einlesen – nicht, solange eine fällige fremde Aktion
   -- hier noch nicht als ausgeführt gelesen ist
   if not self:taktDue(t, gt, now) then self:stepCapture(now) end

@@ -132,8 +132,8 @@ class EndToEndTest(unittest.TestCase):
     def test_takt_lockstep(self):
         """Gleichtakt (wie OpenTTD): beide laden dieselbe Karte, dann laufen die
         Spiele frei im Tempo des Gastgebers. Bauen und Fahrzeuge kommen mit
-        ihrem Spielzeitpunkt an und werden im Simulationsteil genau dann
-        ausgeführt; die exakten Prüfungen sind alle gleich."""
+        ihrem Spielzeitpunkt an und werden dann im GUI-Teil ausgeführt (mit
+        Rückruf); der Simulationsteil misst, die exakten Prüfungen sind alle gleich."""
         h, c, lobby, dump = self.run_session("takt", 32)
         step = lobby["host_core"]["step"]
         self.assertEqual(step["style"], "takt", dump())
@@ -146,12 +146,14 @@ class EndToEndTest(unittest.TestCase):
             self.assertGreater(r["maxGt"], 10000, dump())
             self.assertTrue(r["taktStats"]["engineOk"], dump())
             self.assertFalse(r["taktStats"]["fallback"], dump())
+            self.assertTrue(r["taktStats"]["gui"], dump())
         # Bauen und Fahrzeuge kommen an
         self.assertIn("TRACK:1000,0-1000,800", c["summary"]["edges"], dump())
         self.assertIn("station/rail/station.con@1000,800", h["summary"]["cons"], dump())
         self.assertEqual(h["summary"]["edges"], c["summary"]["edges"], dump())
         self.assertEqual(h["summary"]["cons"], c["summary"]["cons"], dump())
         self.assertEqual(len(h["summary"]["vehicles"]), len(c["summary"]["vehicles"]), dump())
+        self.assertEqual(h["summary"]["lines"], c["summary"]["lines"], dump())
         self.assertGreaterEqual(h["noBuildZones"] or 0, 1, dump())
         self.assertGreaterEqual(c["noBuildZones"] or 0, 1, dump())
         # exakte Prüfungen: alle gleich, kein Desync, nichts zu spät

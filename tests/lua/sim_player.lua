@@ -158,6 +158,7 @@ while world.clockValue < duration do
       done.taktStats = { holds = session.step.takt.holds, late = session.step.takt.late,
         applied = session.step.takt.applied, checks = session.step.takt.checks,
         engineOk = session.step.takt.engineOk, fallback = session.step.takt.fallback,
+        gui = session.step.takt.gui,
         stepMs = session.step.takt.stepMs }
     end
     local since = done.taktSince

@@ -612,6 +612,21 @@ class TaktTest(unittest.TestCase):
         self.assertFalse(to(out, ben)[0]["ok"])
         self.assertTrue(any("Prüfung bei Spielzeit 45 s bei Ben anders" in ev for ev in self.core.events))
 
+    def test_quiet_late_skips_check_without_counting_or_money_fix(self):
+        """0.5.18: der GUI-Teil führt eine fremde Aktion kurz nach ihrem
+        Zeitpunkt aus; lag eine Prüfung dazwischen, zählt sie still nicht (auch
+        keine Kassen-Angleichung, die Aktion bucht ja gleich noch)."""
+        ben, e = self.start()
+        fp = {"gt": "15.000", "money": "5000", "persons": "7"}
+        self.core.handle(ben, {"t": "tlate", "e": e, "gseq": 4, "at": 14900, "gt": 15100, "quiet": True})
+        self.assertEqual(self.core.step_stats["late"], 0)
+        self.assertEqual(self.core.step_stats["lateQuiet"], 1)
+        self.core.handle(HOST_PID, {"t": "step_check", "e": e, "n": 15000, "fp": fp})
+        out = self.core.handle(ben, {"t": "step_check", "e": e, "n": 15000, "fp": dict(fp, money="9000")})
+        self.assertEqual(out, [])
+        self.assertEqual(self.core.step_stats["checks"], 0)
+        self.assertFalse(any("weicht ab" in ev for ev in self.core.events))
+
     def test_stalled_player_gets_start_again_then_sync(self):
         ben, e = self.start()
         self.pos(HOST_PID, e, 10000)

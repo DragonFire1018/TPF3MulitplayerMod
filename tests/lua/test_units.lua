@@ -198,6 +198,38 @@ test("Linie + Fahrzeug werden übertragen", function()
   eq(#fb:scan(), 0, "kein Echo erwartet")
 end)
 
+test("Fremde Linie/Fahrzeug ohne Zuordnung: später auftauchend kein Echo (0.5.17: endlos neue Linien)", function()
+  local a, b = twoWorlds()
+  local s1, s2, d = setupNetwork(a)
+  local b1, b2 = setupNetwork(b)
+  local fa = Fleet.new(a:api(), nil, {}); fa:setPlayer("p1"); fa:baseline()
+  local apiB = b:api()
+  -- wie 0.5.17 im Simulationsschritt: angelegt, aber ohne Rückmeldung der ID
+  local blind = setmetatable({
+    createLine = function(rec, cb) apiB.createLine(rec, function(ok) cb(ok, nil) end) end,
+    buyVehicle = function(rec, cb) apiB.buyVehicle(rec, function(ok) cb(ok, nil) end) end,
+  }, { __index = apiB })
+  local fb = Fleet.new(blind, nil, {}); fb:setPlayer("p2"); fb:baseline()
+  local line = a:createLineLocal("RE 1", { s1, s2 })
+  a:buyVehicleLocal(d, { { model = "br218.mdl", reversed = false } })
+  local ops = fa:scan()
+  eq(#ops, 2)
+  for _, op in ipairs(ops) do
+    fb:apply(json.decode(json.encode(op)), function() end)
+    flush(b)
+  end
+  eq(b:summary().lines, a:summary().lines, "Linie ist beim Mitspieler angelegt")
+  eq(#fb:scan(), 0, "kein Echo: die neuen Objekte gehören zu den NIDs des Absenders")
+  truthy(fb:localId("l", ops[1].nid) and fb:localId("v", ops[2].nid), "NIDs zugeordnet")
+  -- eine wirklich eigene Linie geht weiterhin raus
+  b:createLineLocal("Eigene", { b2, b1 })
+  local mine = fb:scan()
+  eq(#mine, 1)
+  eq(mine[1].op, "line.add")
+  truthy(mine[1].nid:match("^p2:"))
+  local _ = line
+end)
+
 test("Gemeinsames Unternehmen: jeder darf alle Fahrzeuge und Linien ändern", function()
   -- beide Rechner starten vom selben Spielstand (gleiche IDs im Bestand)
   local a, b = W.new({ nextId = 1 }), W.new({ nextId = 1 })

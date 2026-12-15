@@ -340,12 +340,16 @@ function A.getConstructionsInArea(area)
   for _, id in ipairs(entitiesInArea(area, "CONSTRUCTION")) do
     local ok, rec = pcall(function()
       -- Nur Konstruktionen mit Besitzer (Spieler-Bauwerke). Städte und
-      -- Industrien haben keinen PLAYER_OWNED-Eintrag.
-      -- OFFEN: ob vom Spieler platzierte Assets einen Besitzer tragen, sagt
-      -- die Referenz nicht.
-      if comp(id, "PLAYER_OWNED") == nil then return nil end
+      -- Industrien haben keinen PLAYER_OWNED-Eintrag. Platzierte Assets
+      -- (Datei unter "asset/") zählen auch ohne Besitzer: im Spiel (0.5.17)
+      -- kamen sie beim Mitspieler nicht an.
+      -- OFFEN: ob Assets einen Besitzer tragen, sagt die Referenz nicht; mit
+      -- dem Asset-Pinsel gesetzte Bäume/Gruppen (ASSET_GROUP) sind womöglich
+      -- gar keine Konstruktionen – dafür gibt es keinen dokumentierten Befehl.
       local c = comp(id, "CONSTRUCTION")
       if not c then return nil end
+      local isAsset = type(c.fileName) == "string" and (c.fileName:find("^asset/") or c.fileName:find("/asset/", 1, true)) ~= nil
+      if comp(id, "PLAYER_OWNED") == nil and not isAsset then return nil end
       local tf = mat4ToList(c.transf)
       local nameC = comp(id, "NAME")
       return {
@@ -725,6 +729,7 @@ local function buildProposal(op, mode)
 end
 
 function A.applyBuild(op, cb)
+  if op.terrain then return A.applyTerrain(op.terrain, cb) end
   local ok, err = pcall(function()
     local function ordered(list, remembered)
       local r = {}
@@ -830,10 +835,12 @@ function A.listVehicles()
   return res
 end
 
--- Nächstes Depot (Konstruktion mit Depot) zur Position
-local function findDepot(pos)
+-- Nächstes Depot (Konstruktion mit Depot) zur Position. Flughäfen und Häfen
+-- sind groß und ihr Mittelpunkt liegt weit vom Hangar/Anleger: erst nah
+-- suchen, dann weiter.
+local function findDepotIn(pos, r)
   local best, bestD
-  for _, id in ipairs(entitiesInArea({ x = pos.x, y = pos.y, r = 300 }, "CONSTRUCTION")) do
+  for _, id in ipairs(entitiesInArea({ x = pos.x, y = pos.y, r = r }, "CONSTRUCTION")) do
     local c = comp(id, "CONSTRUCTION")
     local depots = c and list(c.depots) or {}
     if #depots > 0 then
@@ -843,6 +850,10 @@ local function findDepot(pos)
     end
   end
   return best
+end
+
+local function findDepot(pos)
+  return findDepotIn(pos, 300) or findDepotIn(pos, 1500)
 end
 
 local function makeVehicleConfig(config)
@@ -1110,6 +1121,65 @@ function A.isTerrainChange(param)
     return builds == 0
   end)
   return ok and r or false
+end
+
+-- Geländeformung übertragen ---------------------------------------------------
+-- Laut Referenz nimmt makeWorldBuildProposalCmd auch einen vollständigen
+-- api.type.Proposal; dessen terrain.baseHeightMod (GridVec2f: "Grid of
+-- terrain height modifications of the proposal") ist genau das, was das
+-- Geländewerkzeug ändert. Der Absender liest das Raster (Felder width,
+-- height, x0, y0; at(pos) -> Vec2f), der Empfänger baut es nach.
+-- OFFEN: GridVec2f hat laut Referenz keinen Setter. Versucht wird, den von
+-- at() gelieferten Vec2f zu ändern (falls er auf die Zelle verweist); ob das
+-- greift, wird sofort zurückgelesen. Greift es nicht, gibt es keinen
+-- dokumentierten Weg – dann bleibt der Karten-Abgleich.
+local TERRAIN_MAX_CELLS = 250000
+
+function A.readTerrainMod(param)
+  local ok, r = pcall(function()
+    local g = param.proposal.terrain.baseHeightMod
+    local w, h = g.width, g.height
+    if not (w > 0 and h > 0) or w * h > TERRAIN_MAX_CELLS then return nil end
+    local cells = {}       -- nur Zellen ungleich 0: { Index, x, y }
+    for y = 0, h - 1 do
+      for x = 0, w - 1 do
+        local v = g:at(api.type.Vec2i.new(x, y))
+        if v.x ~= 0 or v.y ~= 0 then cells[#cells + 1] = { y * w + x, v.x, v.y } end
+      end
+    end
+    return { x0 = g.x0, y0 = g.y0, w = w, h = h, cells = cells }
+  end)
+  if not ok then note("readTerrainMod", false, r) return nil end
+  return r
+end
+
+local terrainWritable = nil     -- nil: unbekannt, false: Raster nicht beschreibbar
+
+function A.applyTerrain(rec, cb)
+  local ok, err = pcall(function()
+    if terrainWritable == false then error("Geländeraster nicht beschreibbar", 0) end
+    local g = api.type.GridVec2f.new(rec.x0, rec.y0, rec.w, rec.h, 0)
+    for _, c in ipairs(rec.cells or {}) do
+      local i = c[1]
+      local pos = api.type.Vec2i.new(i % rec.w, math.floor(i / rec.w))
+      local v = g:at(pos)
+      v.x, v.y = c[2], c[3]
+      if terrainWritable == nil then
+        local back = g:at(pos)
+        terrainWritable = math.abs(back.x - c[2]) < 1e-4 and math.abs(back.y - c[3]) < 1e-4
+        note("terrainWritable", terrainWritable, (not terrainWritable) and "at() liefert eine Kopie" or nil)
+        if not terrainWritable then error("Geländeraster nicht beschreibbar", 0) end
+      end
+    end
+    local p = api.type.Proposal.new()
+    p.terrain.baseHeightMod = g
+    local cmd = api.cmd.makeWorldBuildProposalCmd(p, nil, true, true)
+    send(cmd, function(_, success)
+      if success then cb(true) else cb(false, "Geländeänderung abgelehnt") end
+    end)
+  end)
+  note("applyTerrain", ok, err)
+  if not ok then cb(false, tostring(err)) end
 end
 
 -- Markierungen im Gelände (Position/Baubereich der Mitspieler) ---------------------------

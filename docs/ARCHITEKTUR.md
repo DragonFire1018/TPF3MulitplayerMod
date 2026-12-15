@@ -61,9 +61,21 @@ Module werden mit `require "/lanmp/x.lua"` geladen (Pfad relativ zum `content`-O
 
 **Nicht in der Referenz – deshalb nicht benutzt:** einzelne Geländehöhen setzen (`GridVec2f` hat nur
 `new` und `at`; `makeWorldReplaceTerrainCmd` ersetzt das ganze Gelände wie im Karteneditor),
-Fahrzeuge versetzen, freier Dateizugriff. Reine Geländeformung wird erkannt (`proposal.terrain.baseHeightMod`
-ändert Höhen, der Vorschlag baut aber nichts: keine `toAdd`/`toRemove`, keine `addedSegments`/
-`removedSegments`/`edgeObjectsToAdd`) und löst einen Karten-Abgleich aus.
+Bodentexturen malen, Fahrzeuge versetzen, freier Dateizugriff. Reine Geländeformung wird erkannt
+(`proposal.terrain.baseHeightMod` ändert Höhen, der Vorschlag baut aber nichts: keine `toAdd`/`toRemove`,
+keine `addedSegments`/`removedSegments`/`edgeObjectsToAdd`). Seit 0.5.18 liest die Mod dann das Raster
+(`width`, `height`, `x0`, `y0`, `at`) und schickt es als Bau-Aktion `{ terrain = … }`; der Empfänger baut
+einen `api.type.Proposal` mit diesem Raster und schickt ihn mit `makeWorldBuildProposalCmd` (laut
+Referenz auch für `Proposal`). OFFEN: ob der Vec2f aus `at()` auf die Zelle verweist (sonst lässt sich
+das Raster nicht füllen) – das wird beim ersten Mal zurückgelesen; klappt es nicht, gibt es wie
+bisher einen Karten-Abgleich.
+
+**Gleichtakt seit 0.5.18:** Fremde Aktionen führt der GUI-Teil aus, sobald die eigene Spielzeit
+ihren Zeitpunkt erreicht (mit Rückruf). Im Simulationsschritt (`update`) sind Rückrufe gesperrt;
+ohne Rückruf kamen dort im Spiel (0.5.17) nur Bauwerke an, keine Kanten, und neue Linien/Fahrzeuge
+waren nicht zuzuordnen. Der Simulationsteil misst weiter die Prüfsummen. Erscheint eine fremde
+Linie/ein fremdes Fahrzeug erst nach dem Anwenden, ordnet `Fleet:scan` es der NID der fremden
+Aktion zu (gleiche Signatur), statt es als eigenes zu senden.
 
 ## Gemeinsames Unternehmen
 

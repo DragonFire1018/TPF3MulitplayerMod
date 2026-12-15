@@ -185,6 +185,55 @@ check(GameApi.isTerrainChange(stationWithTerrain) == false, "Gelände unter eine
 check(GameApi.isTerrainChange(noTerrain) == false, "ohne Höhenänderung keine Geländeformung")
 check(GameApi.isTerrainChange({}) == false, "unvollständiges Ereignis führt nicht zum Absturz")
 
+-- Geländeformung direkt übertragen: Raster lesen und als api.type.Proposal
+-- (terrain.baseHeightMod) nachbauen. writable: at() verweist auf die Zelle.
+local function mockGrid(writable)
+  return { new = function(x0, y0, w, h, v)
+    local g = { x0 = x0 or 0, y0 = y0 or 0, width = w or 0, height = h or 0, cells = {} }
+    function g:at(pos)
+      local i = pos.y * self.width + pos.x
+      self.cells[i] = self.cells[i] or { x = v or 0, y = v or 0 }
+      if writable then return self.cells[i] end
+      return { x = self.cells[i].x, y = self.cells[i].y }
+    end
+    return g
+  end }
+end
+api.type.Vec2i = { new = function(x, y) return { x = x, y = y } end }
+api.type.Proposal = { new = function() return { terrain = {} } end }
+local src = mockGrid(true).new(100, 200, 4, 3, 0)
+src:at({ x = 1, y = 2 }).x = 2.5
+src:at({ x = 3, y = 0 }).y = -1
+local rec = GameApi.readTerrainMod({ proposal = { terrain = { baseHeightMod = src } } })
+check(rec and rec.w == 4 and rec.h == 3 and rec.x0 == 100 and #rec.cells == 2, "Geländeraster wird gelesen (nur geänderte Zellen)")
+local function freshApi()
+  package.loaded["/lanmp/game_api.lua"] = nil
+  local m = require "/lanmp/game_api.lua"
+  package.loaded["/lanmp/game_api.lua"] = GameApi
+  return m
+end
+local origBuildCmd = rawget(api.cmd, "makeWorldBuildProposalCmd")
+local builtTerrain
+api.cmd.makeWorldBuildProposalCmd = function(p, ctx, ignore, player)
+  builtTerrain = p.terrain.baseHeightMod
+  return { kind = "terrain" }
+end
+api.type.GridVec2f = mockGrid(true)
+local ga = freshApi()
+res, resErr = nil, nil
+ga.applyBuild({ terrain = json.decode(json.encode(rec)) }, function(ok, e) res, resErr = ok, e end)
+check(res == true and builtTerrain and builtTerrain.x0 == 100 and builtTerrain:at({ x = 1, y = 2 }).x == 2.5
+  and builtTerrain:at({ x = 3, y = 0 }).y == -1 and builtTerrain:at({ x = 0, y = 0 }).x == 0,
+  "Geländeformung wird als Proposal mit gleichem Raster nachgebaut" .. (resErr and (" – " .. resErr) or ""))
+api.type.GridVec2f = mockGrid(false)
+builtTerrain = nil
+ga = freshApi()
+res, resErr = nil, nil
+ga.applyBuild({ terrain = json.decode(json.encode(rec)) }, function(ok, e) res, resErr = ok, e end)
+check(res == false and builtTerrain == nil and tostring(resErr):find("nicht beschreibbar", 1, true),
+  "Raster nicht beschreibbar: wird erkannt und gemeldet (dann Karten-Abgleich)")
+api.cmd.makeWorldBuildProposalCmd = origBuildCmd
+
 -- Determinismus-Test im echten Adapter: Debug-Befehl und Messwerte
 api.cmd.debug = strict("api.cmd.debug", {
   makeGamePerformSimulationStepsCmd = function(n) return { kind = "steps", n = n } end,

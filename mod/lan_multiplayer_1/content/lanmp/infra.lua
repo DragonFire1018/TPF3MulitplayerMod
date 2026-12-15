@@ -255,6 +255,10 @@ function Infra.opArea(op)
   for _, c in ipairs(op.consAdd or {}) do add(c.pos) end
   for _, c in ipairs(op.consRemove or {}) do add(c.pos) end
   for _, c in ipairs(op.consUpdate or {}) do add(c.pos); add(c.match and c.match.pos) end
+  if #pts == 0 and type(op.terrain) == "table" and type(op.terrain.area) == "table" then
+    local a = op.terrain.area
+    if tonumber(a.x) and tonumber(a.y) then return { x = a.x, y = a.y, r = tonumber(a.r) or 600 } end
+  end
   return util.boundingCircle(pts, 150)
 end
 

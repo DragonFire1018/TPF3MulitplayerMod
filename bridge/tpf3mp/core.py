@@ -1405,6 +1405,11 @@ class HostCore:
             return []
         st["late"].append((at, gt))
         st["late"] = st["late"][-200:]
+        if msg.get("quiet"):
+            # Seit 0.5.18 führt der GUI-Teil fremde Aktionen aus, kurz nach
+            # ihrem Zeitpunkt; lag eine Prüfung dazwischen, zählt sie nicht
+            self.step_stats["lateQuiet"] = self.step_stats.get("lateQuiet", 0) + 1
+            return []
         self.step_stats["late"] += 1
         self.log(f"Gleichtakt: Aktion #{msg.get('gseq')} kam bei {p.name} {(gt - at) / 1000.0:.1f} s "
                  "Spielzeit zu spät an – bis dahin kann sein Spiel abweichen")
