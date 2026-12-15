@@ -13,8 +13,8 @@ und schickt das beim Beitritt mit. Der Gastgeber vergleicht und warnt in der
 Lobby. Fehlt etwas (Spielordner nicht gefunden), gilt es als "unbekannt" und
 wird nicht verglichen.
 
-OFFEN: dass DLCs als Ordner unter "dlcs" liegen, ist aus der Forschung von
-MPFever übernommen (github.com/dkdknight/MPFever), hier nicht selbst geprüft.
+Idee aus der Forschung von MPFever (github.com/dkdknight/MPFever); im Spiel
+bestätigt (0.5.11, Steam): DLCs liegen als Ordner mit mod.json unter "dlcs".
 """
 import glob
 import os
