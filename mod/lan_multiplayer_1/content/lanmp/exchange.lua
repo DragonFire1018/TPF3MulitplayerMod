@@ -85,12 +85,16 @@ function Exchange:dir()
   return self.backend.dir and self.backend.dir() or nil
 end
 
+Exchange.STATUS_KEEP = 5      -- s: so lange gilt der letzte Status, wenn das Lesen fehlschlägt
+
 function Exchange.new(backend, instance)
   local self = setmetatable({}, Exchange)
   self.backend = backend
   self.inst = instance or "0"
   self.epoch = nil
   self.status = nil
+  self.statusAt = nil         -- Zeitpunkt (now) des letzten gelesenen Status
+  self.statusMisses = 0       -- Lesefehler, bei denen der alte Status blieb
   self.inRead = 0
   self.outSeq = 0
   self.outQueue = {}
@@ -146,12 +150,23 @@ function Exchange:refreshStatus(now)
     return false
   end
   self.lastStatusRead = now
-  local st = decodeJsonField(self.backend.load("status"))
+  local okLoad, raw = pcall(self.backend.load, "status")
+  local st = okLoad and decodeJsonField(raw) or nil
   if type(st) ~= "table" or not st.epoch then
+    -- Die Bridge ersetzt die Datei jede Sekunde. Liest das Spiel genau in
+    -- diesem Moment, kommt nichts oder nur ein Teil an. Im Lockstep wird bis
+    -- zu 50-mal pro Sekunde gelesen: Ein einzelner Fehlversuch darf den
+    -- Status nicht löschen (0.5.15: die Mod hielt den Lockstep dann für aus,
+    -- verwarf ihre Epoche, und alle luden die Karte neu).
+    if self.status and self.statusAt and now - self.statusAt < Exchange.STATUS_KEEP then
+      self.statusMisses = self.statusMisses + 1
+      return false
+    end
     self.status = nil
     return false
   end
   self.status = st
+  self.statusAt = now
   if tostring(st.epoch) ~= self.epoch then
     local first = self.epoch == nil
     self.epoch = tostring(st.epoch)

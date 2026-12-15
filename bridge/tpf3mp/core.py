@@ -188,6 +188,8 @@ def format_takt_trace(name, m):
     parts.append(f"Austausch: gelesen {m.get('inRead')}/{m.get('inSeq')}, geschrieben {m.get('outSeq')}")
     if m.get("exErrors"):
         parts.append(f"Austausch-Fehler {m.get('exErrors')} ({m.get('exError')})")
+    if m.get("statusMisses"):
+        parts.append(f"Status-Datei {m.get('statusMisses')}× nicht lesbar (überbrückt)")
     return f"  Mod {name}: " + " · ".join(parts)
 
 
@@ -221,6 +223,8 @@ def format_step_trace(name, m, style=None):
     parts.append(f"Austausch: gelesen {m.get('inRead')}/{m.get('inSeq')}, geschrieben {m.get('outSeq')}")
     if m.get("exErrors"):
         parts.append(f"Austausch-Fehler {m.get('exErrors')} ({m.get('exError')})")
+    if m.get("statusMisses"):
+        parts.append(f"Status-Datei {m.get('statusMisses')}× nicht lesbar (überbrückt)")
     for key, label in (("doneResent", "Meldung wiederholt"), ("oob", "Zeit außerhalb"),
                        ("lostBuilds", "Bauten im Abgleich")):
         if m.get(key):

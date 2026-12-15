@@ -352,6 +352,26 @@ test("Nachrichten der Bridge werden in Reihenfolge gelesen und gelöscht", funct
   eq(#m, 2); eq(m[2].t, "c")
 end)
 
+test("Status kurz nicht lesbar (Bridge ersetzt die Datei): der alte gilt weiter", function()
+  local b = memBackend()
+  local ex = Exchange.new(b, "abc")
+  ex.statusInterval = 0
+  b.files.status = { json = '{"epoch":"e1","inSeq":0,"stepMode":true}' }
+  ex:refreshStatus(0)
+  b.files.status = nil                      -- gerade ersetzt: nichts da
+  ex:refreshStatus(1)
+  truthy(ex.status and ex.status.stepMode, "Status nach einem Fehlversuch weg")
+  b.files.status = { json = '{"epoch":"e1","inSe' }   -- halb geschrieben
+  ex:refreshStatus(2)
+  truthy(ex.status and ex.status.stepMode, "Status nach halber Datei weg")
+  eq(ex.statusMisses, 2)
+  ex:refreshStatus(10)                      -- zu lange nichts: Bridge weg
+  eq(ex.status, nil)
+  b.files.status = { json = '{"epoch":"e1","inSeq":0,"stepMode":false}' }
+  ex:refreshStatus(11)
+  eq(ex.status.stepMode, false)
+end)
+
 test("Neustart der Mod: alte Nachrichten werden übersprungen", function()
   local b = memBackend()
   b.files.status = { json = '{"epoch":"e2","inSeq":3}' }

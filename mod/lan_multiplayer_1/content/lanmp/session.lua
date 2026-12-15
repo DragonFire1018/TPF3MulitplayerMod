@@ -28,7 +28,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.15"
+Session.VERSION = "0.5.16"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -1126,7 +1126,7 @@ function Session:sendStepTrace(now)
     queue = #self.applyQueue, nextAt = q and q.at, dirty = #self.dirtyAreas, hold = self.stepHold == true,
     speed = okSpeed and speed or "?", stepSpeed = self.stepSpeed, gt = okGt and gt or "?",
     inRead = self.ex.inRead, inSeq = st.inSeq, outSeq = self.ex.outSeq, exErrors = self.ex.errors,
-    exError = self.ex.lastError, doneResent = self.stats.doneResent, oob = self.stats.oob,
+    exError = self.ex.lastError, statusMisses = self.ex.statusMisses, doneResent = self.stats.doneResent, oob = self.stats.oob,
     lostBuilds = self.stats.lostBuilds, style = s and s.style or nil, takt = s and s.takt and (function()
       local t = s.takt
       return { gtm = self.api.getGameTimeMs(), grant = t.grant and t.grant.g or false,

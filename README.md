@@ -81,10 +81,10 @@ Dafür braucht es keinen Mitspieler: Spiel mit Mod laden, `LAN-MP Gastgeber.bat`
    - „kein Austauschordner beschreibbar“: das Spiel hat keinen der drei Ordner angenommen. Die Tafel nennt unter „Schreiben dort“ die Fehlermeldung je Ordner – bitte die Zeile `[LAN-MP] Kann in keinen Austauschordner schreiben …` aus dem Spiel-Log melden.
    - „Bridge nicht verbunden“: die Mod kann schreiben, aber keine Bridge antwortet.
    - „keine Daten vom Game-Script“: das Game-Script der Mod läuft nicht. Steht im Spiel-Log eine Zeile mit `[LAN-MP]`?
-2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.15“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
-3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.15) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
+2. **Lobby im Browser:** in der Zeile des Gastgebers steht **„Mod ✔ 0.5.16“**, sobald sich die Mod im Spiel gemeldet hat. „Mod fehlt“ heißt: Die Bridge läuft, aber vom Spiel kommt nichts. Wichtig: „im Spiel“ allein sagt das nicht, das zeigt die Lobby für den Gastgeber immer.
+3. **Konsolenfenster der Bridge:** `Mod von <Name> verbunden (Mod 0.5.16) – Spiel und Bridge sprechen miteinander`. Haben Mod und Bridge verschiedene Versionen, folgt eine Warnung.
 4. **Austauschordner** (siehe Tafel, z.B. `…\local\mod_presets`): dort liegen `probe.lua`, `status.lua` und kurzlebige `in_…`/`out_…`-Dateien (in `mod_presets` jeweils mit `lanmp_` davor). Die Bridge meldet im Konsolenfenster „Die Mod schreibt in …“, wenn sie dorthin wechselt.
-5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.15 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
+5. **Spiel-Log** (dasselbe Protokoll wie bei Fehlermeldungen): `[LAN-MP] Mod 0.5.16 geladen …` und `[LAN-MP] Sitzung aktiv als p1 (host)`.
 
 Was sich allein **nicht** prüfen lässt: das Übertragen von Bauten an andere PCs, den Karten-Abgleich und den Determinismus-Test. Dafür braucht es mindestens einen Mitspieler.
 
@@ -329,6 +329,7 @@ Den Bericht bitte an den Entwickler der Mod schicken. Ob es den Eingriff später
 - **Spiel bleibt dauerhaft pausiert, keine Einwohner** (bis 0.5.6): Der Gastgeber wartete auf einen zurückliegenden Mitspieler, und der hielt ebenfalls an, statt aufzuholen. Seit 0.5.7 holt der Mitspieler bis zur Spielzeit des Gastgebers auf, danach laufen beide weiter. Die Grenze, ab der der Gastgeber wartet, wächst mit dem Tempo (1,5 Spielsekunden mal Tempo). Bei 2x und 4x hält er deshalb nicht mehr ständig kurz an. Den Zustand zeigt die Tafel unter „Takt“.
 - **„Aktion … konnte nicht angewendet werden“** → Die Mod gleicht die Karte dann von selbst ab, sobald die Prüfsumme abweicht. Das dauert, weil der Gastgeber speichert und der Mitspieler neu lädt. Bitte die vollständige Meldung schicken: Seit 0.5.7 steht darin, welche Kanten und Vorlagen im Vorschlag waren. *Karte neu abgleichen* stößt den Abgleich sofort an.
 - **Nach einem Abgleich im Schritt-Lockstep „Bauvorschlag abgelehnt“ / „Fahrzeug konnte nicht gekauft werden“, danach „Gleise/Straßen: 0 statt …“** (0.5.8): Beim Speichern stand das Spiel still. Dadurch kam ein veralteter Mod-Zustand in den Spielstand, und schon enthaltene Aktionen wurden ein zweites Mal nachgebaut. Außerdem kannte die Mod des Mitspielers die Gleise der geladenen Karte nicht. Beides ist seit 0.5.9 behoben.
+- **Gleichtakt läuft, aber nach 10–30 s „… kennt die laufenden Runden nicht (keine)“ und alle laden die Karte neu** (0.5.15): Die Mod liest die Statusdatei der Bridge im Lockstep bis zu 50-mal pro Sekunde, die Bridge ersetzt sie jede Sekunde. Traf das Lesen genau diesen Moment, hielt die Mod den Lockstep kurz für ausgeschaltet und verwarf ihren Gleichtakt. Seit 0.5.16 gilt der letzte Status bei einem Fehlversuch bis zu 5 s weiter. Wie oft das vorkommt, steht im Konsolenfenster („Status-Datei N× nicht lesbar (überbrückt)“).
 - **Diagnose** in der Tafel listet jede Spiel-API-Funktion, die einen Fehler geliefert hat, mit der Fehlermeldung. Zusätzlich schreibt die Mod über `debugPrint` ins Spiel-Log.
 
 ## Entwicklung & Tests
