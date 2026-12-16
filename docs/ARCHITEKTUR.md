@@ -77,6 +77,12 @@ Vorschlag mit Kanten beim Ausführen ab, solange noch keine Nummerierung bestät
 nur bei einem Fehler beim Erstellen weitergewechselt, und „perList“ stand vorn. `position0/1` der
 neuen Kante werden gesetzt.
 
+**Seit 0.5.22 (Abgleich mit MPFever):** Reihenfolge der Nummerierungen „perList“, „edgesFirst“, „shared“
+(MPFever: "A script proposal numbers new nodes and new segments separately from -1"). Bestehende Knoten,
+an denen Kanten angeschlossen oder entfernt werden, kommen mit vorhandener `BASE_NODE_CONFIG` in
+`nodeConfigsToRemove`. Spuren nur aus der Straßenvorlage (seit 0.5.21). Scheitert das Erstellen des
+Befehls, wird nur der andere Kontext versucht, nicht jede Nummerierung.
+
 **Unterobjekte seit 0.5.20 (Idee aus MPFever):** Felder wie `proposal.streetProposal`, `seg.comp`,
 `seg.streetEdge`, `seg.playerOwned`, `node.comp`, `vehiclePart.part`, `journalEntry.category` und
 `proposal.terrain` werden ausgelesen, geändert und als Ganzes zurückgeschrieben

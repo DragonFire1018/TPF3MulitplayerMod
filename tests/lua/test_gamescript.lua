@@ -307,7 +307,7 @@ api.res = strict("api.res", {
 })
 -- Wie im Spiel: der Befehl lässt sich immer erstellen; ob die Nummerierung
 -- stimmt, zeigt erst das Ausführen (Rückruf mit success = false)
-local wanted, built, attempts = "edgesFirst", nil, 0
+local wanted, built, attempts = "perList", nil, 0
 local lastPlayerInitiated = nil
 local function numberingOk(sp)
   local E = #sp.edgesToAdd
@@ -363,15 +363,15 @@ local res, resErr
 GameApi.applyBuild({ edgesAdd = { street(0, 100), street(100, 200) } }, function(ok, e) res, resErr = ok, e end)
 local sp1 = built and built.streetProposal
 check(res == true and sp1 and #sp1.edgesToAdd == 2 and #sp1.nodesToAdd == 3 and attempts == 1
-  and sp1.edgesToAdd[1].entity == -1 and sp1.edgesToAdd[2].entity == -2 and sp1.nodesToAdd[1].entity == -3
-  and sp1.edgesToAdd[1].comp.node0 == -3 and sp1.edgesToAdd[1].comp.position1.x == 100,
-  "Straße: Kanten -1, -2, Knoten ab -3 (wie das Gleiswerkzeug des Spiels), Positionen gesetzt" ..
+  and sp1.edgesToAdd[1].entity == -1 and sp1.edgesToAdd[2].entity == -2 and sp1.nodesToAdd[1].entity == -1
+  and sp1.nodesToAdd[3].entity == -3 and sp1.edgesToAdd[1].comp.node0 == -1 and sp1.edgesToAdd[1].comp.position1.x == 100,
+  "Straße: Kanten und Knoten je ab -1 (wie MPFevers Nachbau per Skript), Positionen gesetzt" ..
   (resErr and (" – " .. resErr) or ""))
 check(lastPlayerInitiated == true, "nachgebaut als vom Spieler ausgelöster Bau (Städte rechnen wie beim Bauenden)")
 -- verlangt das Spiel eine andere Nummerierung, lehnt es beim Ausführen ab:
 -- dann die nächste versuchen (bis 0.5.18 nur, wenn das Erstellen scheiterte)
 local GA2 = freshApi()
-wanted, attempts, res = "perList", 0, nil
+wanted, attempts, res = "shared", 0, nil
 GA2.applyBuild({ edgesAdd = { street(300, 400), street(400, 500) } }, function(ok, e) res, resErr = ok, e end)
 check(res == true and attempts == 3, "abgelehnt beim Ausführen: nächste Nummerierung wird versucht (" .. attempts .. ")" ..
   (resErr and (" – " .. resErr) or ""))
@@ -379,10 +379,10 @@ attempts, res = 0, nil
 GA2.applyBuild({ edgesAdd = { street(500, 600) } }, function(ok, e) res, resErr = ok, e end)
 check(res == true and attempts == 1, "die bestätigte Nummerierung wird danach zuerst genommen")
 attempts, res = 0, nil
-wanted = "edgesFirst"
+wanted = "perList"
 GA2.applyBuild({ edgesAdd = { street(700, 800) } }, function(ok, e) res, resErr = ok, e end)
 check(res == false and attempts == 1, "nach Bestätigung: Ablehnung wird gemeldet, nicht endlos neu nummeriert")
-wanted = "edgesFirst"
+wanted = "perList"
 api.cmd.sendCommand = origSendB
 res = nil
 GameApi.applyBuild({ edgesAdd = { { p0 = { x = 0, y = 9, z = 0 }, p1 = { x = 9, y = 9, z = 0 }, t0 = { x = 9, y = 0, z = 0 },
@@ -635,7 +635,7 @@ G20.applyBuild({ edgesAdd = { sig }, objectsAdd = { { p0 = sig.p0, p1 = sig.p1, 
 local csp = copyBuilt and copyBuilt.streetProposal
 local cseg = csp and csp.edgesToAdd and csp.edgesToAdd[1]
 local ccomp = cseg and cseg.comp
-check(res == true and csp and #csp.edgesToAdd == 1 and #csp.nodesToAdd == 2 and ccomp.node0 == -2 and ccomp.node1 == -3
+check(res == true and csp and #csp.edgesToAdd == 1 and #csp.nodesToAdd == 2 and ccomp.node0 == -1 and ccomp.node1 == -2
   and ccomp.roadTemplate == "street/lanes.lua" and (csp.nodesToAdd[1].comp.position.x or csp.nodesToAdd[1].comp.position[1]) == 0
   and cseg.playerOwned.player == 7 and #csp.edgeObjectsToAdd == 1
   and ccomp.objects and ccomp.objects[1][1] == -400000000 and ccomp.objects[1][2] == 2,

@@ -625,7 +625,11 @@ end
 -- dann "shared", dann "perList"; versucht wird die nächste auch dann, wenn
 -- das Spiel den Vorschlag beim Ausführen ablehnt. Gemerkt wird eine
 -- Nummerierung erst, wenn ein Bau mit Kanten damit wirklich gelungen ist.
-local ID_MODES = { "edgesFirst", "shared", "perList" }
+-- 0.5.22: Abgleich mit MPFever, dessen Nachbau per SimpleProposal im Spiel
+-- erprobt ist: "A script proposal numbers new nodes and new segments
+-- separately from -1" – die Zählung -3/-4 der Referenz gilt für die
+-- Vorschläge des Bauwerkzeugs selbst. Deshalb wieder "perList" zuerst.
+local ID_MODES = { "perList", "edgesFirst", "shared" }
 local idMode = nil
 
 -- Kontext des Bauvorschlags. Alle Beispiele des Spiels für Bauwerke
@@ -673,12 +677,25 @@ local function buildProposal(op, mode)
       return id
     end
 
+    -- Bestehende Knoten, an denen sich Kanten ändern. Ihre Knoten-Konfiguration
+    -- (BASE_NODE_CONFIG, z. B. Weichen/Kreuzungen) nennt die Kanten dort; wie bei
+    -- MPFever wird sie mit entfernt (SimpleStreetProposal.nodeConfigsToRemove),
+    -- das Spiel legt sie neu an. Nur vorhandene: eine fehlende zu entfernen
+    -- ist laut MPFever ein Abbruch im Spiel.
+    local touched, touchedList = {}, {}
+    local function touch(id)
+      if type(id) == "number" and id >= 0 and not touched[id] then
+        touched[id] = true
+        touchedList[#touchedList + 1] = id
+      end
+    end
+
     local newNodes = {}
     local function nodeFor(p)
       local key = string.format("%.1f/%.1f/%.1f", p.x, p.y, p.z or 0)
       if newNodes[key] then return newNodes[key] end
       local existing = findNode(p)
-      if existing then newNodes[key] = existing; return existing end
+      if existing then newNodes[key] = existing; touch(existing); return existing end
       local n = api.type.NodeAndEntity.new()
       n.entity = newId("node")
       local nc = n.comp
@@ -693,6 +710,10 @@ local function buildProposal(op, mode)
       if removed[id] then return end
       removed[id] = true
       edgesToRemove[#edgesToRemove + 1] = id
+      pcall(function()
+        local be = api.engine.getComponent(id, CT("BASE_EDGE"))
+        if be then touch(be.node0); touch(be.node1) end
+      end)
     end
 
     -- 1) zu entfernende Kanten
@@ -835,6 +856,15 @@ local function buildProposal(op, mode)
     sp.edgesToRemove = edgesToRemove
     sp.edgeObjectsToRemove = objToRemove
     sp.edgeObjectsToAdd = objToAdd
+    local configs = {}
+    for _, id in ipairs(touchedList) do
+      local okC, nc = pcall(api.engine.getComponent, id, CT("BASE_NODE_CONFIG"))
+      if okC and nc then configs[#configs + 1] = id end
+    end
+    if #configs > 0 then
+      local okN, errN = pcall(function() sp.nodeConfigsToRemove = configs end)
+      note("nodeConfigsToRemove", okN, errN)
+    end
     -- zurückschreiben (siehe makeSegment: womöglich war sp eine Kopie)
     proposal.streetProposal = sp
 
