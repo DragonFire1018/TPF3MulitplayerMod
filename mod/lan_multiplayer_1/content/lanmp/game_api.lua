@@ -187,7 +187,10 @@ function A.bookMoney(amount, cb)
     local e = api.type.JournalEntry.new()
     e.amount = math.floor(amount + 0.5)
     e.time = -1
-    e.category.type = api.type.JournalEntry.Type.OTHER
+    -- Unterobjekt: lesen, ändern, zurückschreiben (siehe makeSegment)
+    local cat = e.category
+    cat.type = api.type.JournalEntry.Type.OTHER
+    e.category = cat
     send(api.cmd.makeJournalBookAssetCmd(player(), e), function(_, success)
       if cb then cb(success and true or false) end
     end)
@@ -344,6 +347,15 @@ local function readEdge(id)
   if okL and locked == true then rec.locked = true end
   local deco = readDecorations(e)
   if deco then rec.data.deco = deco end
+  if not isTrack then
+    local st = comp(id, "BASE_EDGE_STREET")
+    if st then
+      pcall(function()
+        local a0, a1 = tonumber(st.precedenceNode0), tonumber(st.precedenceNode1)
+        if a0 or a1 then rec.prec = { a0, a1 } end
+      end)
+    end
+  end
   local BT = enum("BaseEdgeType")
   if e.type == BT.BRIDGE then
     rec.data.bridge = try("bridgeTypeRep.getName", function() return api.res.bridgeTypeRep.getName(e.typeIndex) end)
@@ -497,13 +509,25 @@ local function makeSegment(e, entityId, node0, node1)
   local seg = api.type.SegmentAndEntity.new()
   seg.entity = entityId
   seg.type = e.kind == "TRACK" and 1 or 0
-  seg.comp.node0 = node0
-  seg.comp.node1 = node1
-  seg.comp.tangent0 = v3(e.t0)
-  seg.comp.tangent1 = v3(e.t1)
-  seg.comp.roadTemplate = e.data.template
-  seg.comp.roadType = tmpl.roadType
-  local okLanes, errLanes = pcall(function() seg.comp.laneConfigs = tmpl.laneConfigs end)
+  -- Unter-Objekte (comp, streetEdge, playerOwned) liest das Spiel womöglich
+  -- als Kopie: lesen, ändern, ganz zurückschreiben (so macht es auch MPFever,
+  -- und so steht es dort für comp, streetEdge und den streetProposal). Bis
+  -- 0.5.19 wurden die Felder direkt gesetzt – blieben sie in einer Kopie,
+  -- hatte die Kante keine Knoten.
+  local c = seg.comp
+  c.node0 = node0
+  c.node1 = node1
+  -- BaseEdge.position0/1: "World position of the start/end of the edge (at
+  -- node0/node1)" – bis 0.5.18 blieben sie leer (0/0/0)
+  pcall(function()
+    c.position0 = v3(e.p0)
+    c.position1 = v3(e.p1)
+  end)
+  c.tangent0 = v3(e.t0)
+  c.tangent1 = v3(e.t1)
+  c.roadTemplate = e.data.template
+  c.roadType = tmpl.roadType
+  local okLanes, errLanes = pcall(function() c.laneConfigs = tmpl.laneConfigs end)
   if not okLanes then error("Fahrspuren der Vorlage " .. e.data.template .. " nicht übernehmbar: " .. tostring(errLanes), 0) end
   -- Spuren des Absenders (Einbahn, Tempo, Oberleitung über ELECTRIC_TRAIN …)
   -- auf die Spuren der neuen Kante legen. Die Referenz kennt keinen
@@ -513,7 +537,7 @@ local function makeSegment(e, entityId, node0, node1)
   -- OFFEN: ob das Spiel die Spuren beim Bauen ohnehin aus der Vorlage nimmt.
   if type(e.lanes) == "table" and #e.lanes > 0 then
     local okL, errL = pcall(function()
-      local lanes = list(seg.comp.laneConfigs)
+      local lanes = list(c.laneConfigs)
       if #lanes ~= #e.lanes then return end
       for i, l in ipairs(e.lanes) do
         local lc = lanes[i]
@@ -528,15 +552,15 @@ local function makeSegment(e, entityId, node0, node1)
           lc.transportModes = modes
         end
       end
-      seg.comp.laneConfigs = lanes
+      c.laneConfigs = lanes
     end)
     if not okL then
       note("edgeLanes", false, errL)
-      pcall(function() seg.comp.laneConfigs = tmpl.laneConfigs end)
+      pcall(function() c.laneConfigs = tmpl.laneConfigs end)
     end
   end
-  if tonumber(e.dist) then pcall(function() seg.comp.distance = tonumber(e.dist) end) end
-  if e.locked then pcall(function() seg.comp.roadDevelopmentLocked = true end) end
+  if tonumber(e.dist) then pcall(function() c.distance = tonumber(e.dist) end) end
+  if e.locked then pcall(function() c.roadDevelopmentLocked = true end) end
   if type(e.data.deco) == "table" then
     local okD, errD = pcall(function()
       local deco = {}
@@ -544,25 +568,39 @@ local function makeSegment(e, entityId, node0, node1)
         local idx = api.res.edgeDecorationRep.find(d[1])
         if idx and idx >= 0 then deco[#deco + 1] = { idx, d[2] and true or false } end
       end
-      seg.comp.edgeDecorations = deco
+      c.edgeDecorations = deco
     end)
     if not okD then note("edgeDecorations", false, errD) end
   end
   local style = e.data.style or tmpl.streetStyle
-  if style then seg.comp.roadStyle = style end
+  if style then c.roadStyle = style end
   local BT = enum("BaseEdgeType")
-  seg.comp.type = BT.NORMAL
-  seg.comp.typeIndex = -1
+  c.type = BT.NORMAL
+  c.typeIndex = -1
   if e.data.bridge then
-    seg.comp.type = BT.BRIDGE
-    seg.comp.typeIndex = api.res.bridgeTypeRep.find(e.data.bridge)
+    c.type = BT.BRIDGE
+    c.typeIndex = api.res.bridgeTypeRep.find(e.data.bridge)
   elseif e.data.tunnel then
-    seg.comp.type = BT.TUNNEL
-    seg.comp.typeIndex = api.res.tunnelTypeRep.find(e.data.tunnel)
+    c.type = BT.TUNNEL
+    c.typeIndex = api.res.tunnelTypeRep.find(e.data.tunnel)
+  end
+  seg.comp = c
+  -- Vorfahrt an den Knoten (BaseEdgeStreet.precedenceNode0/1) wie beim Absender
+  if type(e.prec) == "table" then
+    pcall(function()
+      local se = seg.streetEdge
+      if tonumber(e.prec[1]) then se.precedenceNode0 = tonumber(e.prec[1]) end
+      if tonumber(e.prec[2]) then se.precedenceNode1 = tonumber(e.prec[2]) end
+      seg.streetEdge = se
+    end)
   end
   -- Stadtstraßen (vom Absender als town markiert) gehören niemandem
   if not e.town and e.owned ~= false then
-    pcall(function() seg.playerOwned.player = player() end)
+    pcall(function()
+      local po = seg.playerOwned
+      po.player = player()
+      seg.playerOwned = po
+    end)
   end
   return seg
 end
@@ -599,10 +637,20 @@ end
 -- constructionsToAdd), aber nicht eindeutig, ob Knoten und Kanten einen
 -- gemeinsamen Zähler haben. Im Spiel (bis v0.5.6) scheiterte makeWorldBuildProposalCmd
 -- mit "Unknown exception" – ob am gemeinsamen Zähler oder an den damals leeren
--- Fahrspuren (siehe makeSegment), ist offen. Versucht werden beide Varianten; die
--- angenommene wird für die folgenden Bauten zuerst genommen.
--- OFFEN: welche Variante das Spiel verlangt.
-local ID_MODES = { "perList", "shared" }
+-- Fahrspuren (siehe makeSegment), ist offen.
+--
+-- 0.5.19: Die Referenz (api.engine.Entity) sagt: "the base game's track
+-- builder gives new nodes the ids -3 and -4 and refers to them from the new
+-- edge's node0 / node1" – Kanten und Knoten teilen sich also einen Zähler,
+-- die Kanten zuerst (EdgeObject.edgeEntity: "must be a new edge in
+-- edgesToAdd, starting from -1"). Bis 0.5.18 kam zuerst "perList" (Knoten -1
+-- und Kante -1 gleichzeitig); der Befehl ließ sich erstellen, das Spiel
+-- lehnte ihn aber beim Ausführen ab – und eine andere Nummerierung wurde nie
+-- versucht. Jetzt: zuerst "edgesFirst" (Kanten -1..-E, Knoten ab -(E+1)),
+-- dann "shared", dann "perList"; versucht wird die nächste auch dann, wenn
+-- das Spiel den Vorschlag beim Ausführen ablehnt. Gemerkt wird eine
+-- Nummerierung erst, wenn ein Bau mit Kanten damit wirklich gelungen ist.
+local ID_MODES = { "edgesFirst", "shared", "perList" }
 local idMode = nil
 
 -- Kontext des Bauvorschlags. Alle Beispiele des Spiels für Bauwerke
@@ -658,7 +706,9 @@ local function buildProposal(op, mode)
       if existing then newNodes[key] = existing; return existing end
       local n = api.type.NodeAndEntity.new()
       n.entity = newId("node")
-      n.comp.position = v3(p)
+      local nc = n.comp
+      nc.position = v3(p)
+      n.comp = nc
       nodesToAdd[#nodesToAdd + 1] = n
       newNodes[key] = n.entity
       return n.entity
@@ -686,8 +736,9 @@ local function buildProposal(op, mode)
       local existing = findEdge(e.p0, e.p1)
       if not existing or removed[existing] then
         local id = newId("edge")
-        edgesToAdd[#edgesToAdd + 1] = makeSegment(e, id, nodeFor(e.p0), nodeFor(e.p1))
-        local t = { id = id, rec = e, objects = {} }
+        local seg = makeSegment(e, id, nodeFor(e.p0), nodeFor(e.p1))
+        edgesToAdd[#edgesToAdd + 1] = seg
+        local t = { id = id, rec = e, objects = {}, seg = seg }
         -- Ersetzt die neue Kante eine entfernte (Ausbau), bleiben deren Objekte
         -- hier erhalten – auch solche, die der Absender noch nicht kannte
         -- (gleichzeitig gesetzte Signale). Doppelte filtert Schritt 3.
@@ -697,7 +748,7 @@ local function buildProposal(op, mode)
             objToRemove[#objToRemove + 1] = x.entity
             local param, left = objectOnEdge({ p0 = cur.p0, param = x.param, left = x.left }, e.p0)
             t.objects[#t.objects + 1] = { model = x.model, param = param, left = left, oneWay = x.oneWay,
-              name = x.name }
+              name = x.name, kind = x.kind }
           end
         end
         newEdges[edgeKey(e.p0, e.p1)] = t
@@ -716,8 +767,9 @@ local function buildProposal(op, mode)
       if not cur then return nil end
       removeEdge(id)
       local nid = newId("edge")
-      edgesToAdd[#edgesToAdd + 1] = makeSegment(cur, nid, nodeFor(cur.p0), nodeFor(cur.p1))
-      t = { id = nid, rec = cur, objects = {} }
+      local seg = makeSegment(cur, nid, nodeFor(cur.p0), nodeFor(cur.p1))
+      edgesToAdd[#edgesToAdd + 1] = seg
+      t = { id = nid, rec = cur, objects = {}, seg = seg }
       for _, x in ipairs(cur.objects) do
         objToRemove[#objToRemove + 1] = x.entity
         t.objects[#t.objects + 1] = x
@@ -749,12 +801,28 @@ local function buildProposal(op, mode)
         end
         if not dup then
           t.objects[#t.objects + 1] = { model = o.model, param = param, left = left, oneWay = o.oneWay,
-            name = o.name }
+            name = o.name, kind = o.kind }
         end
       end
     end
+    -- Neue Objekte stehen auch in der Objektliste ihrer neuen Kante
+    -- (BaseEdge.objects: Paare aus Entität und EdgeObjectType), mit einer
+    -- vorläufigen Nummer je Objekt. OFFEN: die Referenz nennt diese Nummern
+    -- nicht; -400000000 - (Index in edgeObjectsToAdd, ab 0) ist die Form, die
+    -- MPFever im Spiel benutzt. Scheitert der Bau daran, baut applyBuild
+    -- zuletzt ohne Signale/Objekte.
+    local EOT = nil
+    if #newEdgeList > 0 then
+      local okE, en = pcall(enum, "EdgeObjectType")
+      if okE then EOT = en end
+    end
     for _, t in ipairs(newEdgeList) do
+      local refs = {}
       for _, x in ipairs(t.objects) do
+        local kindCode
+        if x.kind == "SIGNAL" or x.kind == "WAYPOINT" then kindCode = EOT and EOT.SIGNAL
+        else kindCode = EOT and (x.left and EOT.STOP_LEFT or EOT.STOP_RIGHT) end
+        refs[#refs + 1] = { -400000000 - #objToAdd, kindCode }
         local eo = api.type.SimpleStreetProposal.EdgeObject.new()
         eo.edgeEntity = t.id
         eo.param = x.param
@@ -765,13 +833,35 @@ local function buildProposal(op, mode)
         if x.name then eo.name = x.name end
         objToAdd[#objToAdd + 1] = eo
       end
+      if #refs > 0 and t.seg then
+        local okO, errO = pcall(function()
+          local c = t.seg.comp
+          c.objects = refs
+          t.seg.comp = c
+        end)
+        if not okO then note("edgeObjectRefs", false, errO) end
+      end
     end
 
+    -- edgesFirst: Kanten wurden -1..-E vergeben, Knoten -1..-N; Knoten nach
+    -- hinten schieben (-(E+1) ..)
+    if mode == "edgesFirst" and #edgesToAdd > 0 then
+      local shift = #edgesToAdd
+      for _, n in ipairs(nodesToAdd) do n.entity = n.entity - shift end
+      for _, seg in ipairs(edgesToAdd) do
+        local c = seg.comp
+        if c.node0 < 0 then c.node0 = c.node0 - shift end
+        if c.node1 < 0 then c.node1 = c.node1 - shift end
+        seg.comp = c
+      end
+    end
     sp.nodesToAdd = nodesToAdd
     sp.edgesToAdd = edgesToAdd
     sp.edgesToRemove = edgesToRemove
     sp.edgeObjectsToRemove = objToRemove
     sp.edgeObjectsToAdd = objToAdd
+    -- zurückschreiben (siehe makeSegment: womöglich war sp eine Kopie)
+    proposal.streetProposal = sp
 
     -- 4) Konstruktionen
     local consAdd, consRemove = {}, {}
@@ -877,6 +967,12 @@ local function proposalProblems(res)
 end
 
 -- Einen Bauvorschlag bauen und senden. cb(ok, fehlertext)
+--
+-- Versucht werden die Kombinationen aus Kontext (CTX_MODES) und Nummerierung
+-- (ID_MODES), die gemerkte zuerst. Die nächste kommt dran, wenn das Spiel den
+-- Befehl nicht erstellen kann ODER den Vorschlag beim Ausführen ablehnt –
+-- solange noch keine Nummerierung mit einem Kanten-Bau bestätigt ist.
+local idConfirmed = false
 local function sendBuild(op, cb)
   local function ordered(list_, remembered)
     local r = {}
@@ -884,36 +980,58 @@ local function sendBuild(op, cb)
     for _, m in ipairs(list_) do if m ~= remembered then r[#r + 1] = m end end
     return r
   end
-  local errors = {}
+  local combos = {}
   for _, cm in ipairs(ordered(CTX_MODES, ctxMode)) do
-    for _, mode in ipairs(ordered(ID_MODES, idMode)) do
-      local proposal, info = buildProposal(op, mode)
-      if proposal == nil then return cb(true) end
-      -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated)
-      local ctx = nil
-      if cm == "context" then ctx = newContext() end
-      -- playerInitiated = true wie beim Werkzeug des Bauenden: Das Stadt-Skript
-      -- des Spiels wertet nur vom Spieler ausgelöste Bauten aus (Ansehen,
-      -- Statistik, town_util.getProposalStats); mit false rechneten die Städte
-      -- beim Nachbauen anders als beim Bauenden (Befund von MPFever).
-      local okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, ctx, true, true)
-      if okCmd then
-        if idMode ~= mode then note("buildIdMode:" .. mode, true) end
-        if ctxMode ~= cm then note("buildContext:" .. cm, true) end
-        idMode, ctxMode = mode, cm
-        send(cmd, function(res, success)
-          if success then return cb(true) end
-          local why = proposalProblems(res)
-          cb(false, "Bauvorschlag abgelehnt (" .. info .. ")" .. (why and (": " .. why) or ""))
-        end)
-        return
-      end
+    for _, mode in ipairs(ordered(ID_MODES, idMode)) do combos[#combos + 1] = { cm, mode } end
+  end
+  local errors, rejected = {}, {}
+  local hasEdges = #(op.edgesAdd or {}) > 0 or #(op.objectsAdd or {}) > 0 or #(op.objectsRemove or {}) > 0
+  local function attempt(k)
+    local combo = combos[k]
+    if not combo then
+      if #rejected > 0 then return cb(false, table.concat(rejected, " | ")) end
+      error("Bauvorschlag nicht annehmbar " .. table.concat(errors, " | "), 0)
+    end
+    local cm, mode = combo[1], combo[2]
+    local proposal, info = buildProposal(op, mode)
+    if proposal == nil then return cb(true) end
+    -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated)
+    local ctx = nil
+    if cm == "context" then ctx = newContext() end
+    -- playerInitiated = true wie beim Werkzeug des Bauenden: Das Stadt-Skript
+    -- des Spiels wertet nur vom Spieler ausgelöste Bauten aus (Ansehen,
+    -- Statistik, town_util.getProposalStats); mit false rechneten die Städte
+    -- beim Nachbauen anders als beim Bauenden (Befund von MPFever).
+    local okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, ctx, true, true)
+    if not okCmd then
       -- nur die erste Zeile des Fehlers (ohne Stacktrace)
       errors[#errors + 1] = cm .. "/" .. mode .. ": " .. tostring(cmd):match("^[^\n]*")
       if #errors == 1 then errors[1] = "(" .. info .. ") " .. errors[1] end
+      return attempt(k + 1)
     end
+    send(cmd, function(res, success)
+      if success then
+        if hasEdges and not idConfirmed then
+          idConfirmed = true
+          note("buildIdMode:" .. mode, true)
+        end
+        if ctxMode ~= cm then note("buildContext:" .. cm, true) end
+        idMode, ctxMode = mode, cm
+        return cb(true)
+      end
+      local why = proposalProblems(res)
+      rejected[#rejected + 1] = "Bauvorschlag abgelehnt (" .. info .. ", " .. cm .. "/" .. mode .. ")" ..
+        (why and (": " .. why) or "")
+      -- ohne Kanten spielt die Nummerierung keine Rolle; mit bestätigter auch nicht
+      if not hasEdges or idConfirmed then return cb(false, rejected[#rejected]) end
+      -- nächste Nummerierung (gleicher Kontext)
+      for n = k + 1, #combos do
+        if combos[n][1] == cm then return attempt(n) end
+      end
+      cb(false, table.concat(rejected, " | "))
+    end)
   end
-  error("Bauvorschlag nicht annehmbar " .. table.concat(errors, " | "), 0)
+  attempt(1)
 end
 
 -- Eine Bauaktion in zwei Schritte teilen: erst Bauwerke (und Kanten, die
@@ -1217,11 +1335,19 @@ local function makeVehicleConfig(config, now)
     local part = api.type.TransportVehiclePart.new()
     local modelId = api.res.modelRep.find(m.model)
     if not modelId or modelId < 0 then error("Fahrzeugmodell fehlt: " .. tostring(m.model), 0) end
-    part.part.modelId = modelId
-    part.part.reversed = m.reversed and true or false
+    -- part.part ist ein Unterobjekt (VehiclePart): wie alle Unterobjekte
+    -- ausgelesen, geändert und als Ganzes zurückgeschrieben, sonst landen
+    -- die Werte evtl. nur in einer Kopie (siehe makeSegment)
+    local vp = part.part
+    vp.modelId = modelId
+    vp.reversed = m.reversed and true or false
     local loads = loadConfigs(modelId, m)
-    local okL, errL = pcall(function() part.part.compartment2loadConfig = loads end)
+    local okL, errL = pcall(function() vp.compartment2loadConfig = loads end)
     if not okL then note("vehicleLoadConfig", false, errL) end
+    if type(m.color) == "table" then
+      pcall(function() vp.color = api.type.Vec3f.new(m.color[1], m.color[2], m.color[3]) end)
+    end
+    part.part = vp
     pcall(function()
       local auto = {}
       if type(m.auto) == "table" and #m.auto > 0 then
@@ -1231,9 +1357,6 @@ local function makeVehicleConfig(config, now)
       end
       part.autoLoadConfig = auto
     end)
-    if type(m.color) == "table" then
-      pcall(function() part.part.color = api.type.Vec3f.new(m.color[1], m.color[2], m.color[3]) end)
-    end
     -- Kaufzeit des Absenders (so altert das Fahrzeug bei allen gleich);
     -- sonst jetzt, wie HandleVehicleChanges des Spiels ("purchaseTime <= 0
     -- get the current game time")
@@ -1604,7 +1727,9 @@ function A.applyTerrain(rec, cb)
       end
     end
     local p = api.type.Proposal.new()
-    p.terrain.baseHeightMod = g
+    local ter = p.terrain
+    ter.baseHeightMod = g
+    p.terrain = ter
     local cmd = api.cmd.makeWorldBuildProposalCmd(p, nil, true, true)
     send(cmd, function(_, success)
       if success then cb(true) else cb(false, "Geländeänderung abgelehnt") end

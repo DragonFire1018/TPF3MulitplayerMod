@@ -70,6 +70,20 @@ Referenz auch für `Proposal`). OFFEN: ob der Vec2f aus `at()` auf die Zelle ver
 das Raster nicht füllen) – das wird beim ersten Mal zurückgelesen; klappt es nicht, gibt es wie
 bisher einen Karten-Abgleich.
 
+**Nummerierung seit 0.5.20:** Neue Kanten bekommen −1 … −E, neue Knoten −(E+1) … (Referenz zu
+`api.engine.Entity`: das Gleiswerkzeug des Spiels gibt neuen Knoten −3 und −4). Lehnt das Spiel einen
+Vorschlag mit Kanten beim Ausführen ab, solange noch keine Nummerierung bestätigt ist, kommen
+„shared“ (ein Zähler in Vergabe-Reihenfolge) und „perList“ (je Liste ab −1) dran. Bis 0.5.19 wurde
+nur bei einem Fehler beim Erstellen weitergewechselt, und „perList“ stand vorn. `position0/1` der
+neuen Kante werden gesetzt.
+
+**Unterobjekte seit 0.5.20 (Idee aus MPFever):** Felder wie `proposal.streetProposal`, `seg.comp`,
+`seg.streetEdge`, `seg.playerOwned`, `node.comp`, `vehiclePart.part`, `journalEntry.category` und
+`proposal.terrain` werden ausgelesen, geändert und als Ganzes zurückgeschrieben
+(`local c = seg.comp; c.node0 = …; seg.comp = c`). OFFEN: ob das Spiel beim Lesen eine Kopie liefert,
+ist nicht dokumentiert; das Zurückschreiben schadet aber auch dann nicht, wenn es eine Referenz ist.
+Signale/Haltestellen auf neuen Kanten stehen zusätzlich als `{−400000000−k, Typ}` in `comp.objects`.
+
 **Nachbau seit 0.5.19:** Kanten tragen zusätzlich Spuren (`laneConfigs`: Tempo, Breite, Richtung,
 Versatz, Verkehrsarten), Gleisabstand (`distance`), Bauschutz (`roadDevelopmentLocked`) und
 Verzierungen (`edgeDecorations`, als Name aus `edgeDecorationRep`). Spuren und Abstand stehen außerhalb

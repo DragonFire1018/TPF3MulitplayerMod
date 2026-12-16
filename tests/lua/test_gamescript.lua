@@ -298,35 +298,62 @@ api.type.SegmentAndEntity = { new = function() return { comp = {}, playerOwned =
 api.type.NodeAndEntity = { new = function() return { comp = {} } end }
 api.type.Context = { new = function() return {} end }
 api.type.enum.BaseEdgeType = { NORMAL = 0, BRIDGE = 1, TUNNEL = 2 }
+api.type.enum.EdgeObjectType = { STOP_LEFT = 0, STOP_RIGHT = 1, SIGNAL = 2 }
 api.res = strict("api.res", {
   streetTemplateRep = {
     find = function(n) return n == "street/standard.lua" and 7 or -1 end,
     get = function(i) assert(i == 7); return { roadType = 0, laneConfigs = { "L1", "L2" }, streetStyle = "style/std" } end,
   },
 })
-local wanted, built, attempts = "perList", nil, 0
+-- Wie im Spiel: der Befehl lässt sich immer erstellen; ob die Nummerierung
+-- stimmt, zeigt erst das Ausführen (Rückruf mit success = false)
+local wanted, built, attempts = "edgesFirst", nil, 0
 local lastPlayerInitiated = nil
+local function numberingOk(sp)
+  local E = #sp.edgesToAdd
+  local seen = {}
+  for i, e in ipairs(sp.edgesToAdd) do
+    if wanted == "edgesFirst" and e.entity ~= -i then return false end
+    if wanted == "perList" and e.entity ~= -i then return false end
+    if wanted ~= "perList" then if seen[e.entity] then return false end; seen[e.entity] = true end
+  end
+  for i, n in ipairs(sp.nodesToAdd) do
+    if wanted == "edgesFirst" and n.entity ~= -(E + i) then return false end
+    if wanted == "perList" and n.entity ~= -i then return false end
+    if wanted == "shared" and seen[n.entity] then return false end
+    seen[n.entity] = true
+  end
+  if wanted == "shared" then
+    -- gemeinsamer Zähler in Vergabe-Reihenfolge (Kante, dann ihre Knoten)
+    local ids = {}
+    for id in pairs(seen) do ids[#ids + 1] = id end
+    table.sort(ids, function(a, b) return a > b end)
+    for i, id in ipairs(ids) do if id ~= -i then return false end end
+    if sp.edgesToAdd[1] and sp.edgesToAdd[2] and sp.edgesToAdd[2].entity == -2 then return false end
+  end
+  return true
+end
 api.cmd.makeWorldBuildProposalCmd = function(proposal, ctx, ignoreErrors, playerInitiated)
   attempts = attempts + 1
   lastPlayerInitiated = playerInitiated
   local sp = proposal.streetProposal
   local nodes = {}
-  for i, n in ipairs(sp.nodesToAdd) do
-    local expect = wanted == "perList" and -i or nil
-    if expect and n.entity ~= expect then error("Unknown exception") end
-    nodes[n.entity] = true
-  end
-  for i, e in ipairs(sp.edgesToAdd) do
-    if wanted == "perList" and e.entity ~= -i then error("Unknown exception") end
-    if wanted == "shared" and nodes[e.entity] then error("Unknown exception") end
+  for _, n in ipairs(sp.nodesToAdd) do nodes[n.entity] = true end
+  for _, e in ipairs(sp.edgesToAdd) do
     if not (nodes[e.comp.node0] and nodes[e.comp.node1]) then error("Unknown exception") end
     if type(e.comp.laneConfigs) ~= "table" or #e.comp.laneConfigs == 0 or e.comp.roadType == nil
-        or e.comp.type ~= 0 or e.comp.typeIndex ~= -1 or e.comp.roadStyle ~= "style/std" then
+        or e.comp.type ~= 0 or e.comp.typeIndex ~= -1 or e.comp.roadStyle ~= "style/std"
+        or not e.comp.position0 or not e.comp.position1 then
       error("Unknown exception")
     end
   end
   built = proposal
-  return { kind = "build", proposal = proposal }
+  return { kind = "build", proposal = proposal, valid = numberingOk(sp) }
+end
+local origSendB = api.cmd.sendCommand
+api.cmd.sendCommand = function(c, cb)
+  cmds[#cmds + 1] = c
+  if cb then cb({}, c.kind ~= "build" or c.valid ~= false) end
 end
 local function street(x0, x1)
   return { p0 = { x = x0, y = 0, z = 0 }, p1 = { x = x1, y = 0, z = 0 }, t0 = { x = x1 - x0, y = 0, z = 0 },
@@ -334,15 +361,29 @@ local function street(x0, x1)
 end
 local res, resErr
 GameApi.applyBuild({ edgesAdd = { street(0, 100), street(100, 200) } }, function(ok, e) res, resErr = ok, e end)
-check(res == true and built and #built.streetProposal.edgesToAdd == 2 and #built.streetProposal.nodesToAdd == 3
-  and attempts == 1, "Straße: Vorschlag mit Fahrspuren der Vorlage, Nummerierung je Liste" .. (resErr and (" – " .. resErr) or ""))
+local sp1 = built and built.streetProposal
+check(res == true and sp1 and #sp1.edgesToAdd == 2 and #sp1.nodesToAdd == 3 and attempts == 1
+  and sp1.edgesToAdd[1].entity == -1 and sp1.edgesToAdd[2].entity == -2 and sp1.nodesToAdd[1].entity == -3
+  and sp1.edgesToAdd[1].comp.node0 == -3 and sp1.edgesToAdd[1].comp.position1.x == 100,
+  "Straße: Kanten -1, -2, Knoten ab -3 (wie das Gleiswerkzeug des Spiels), Positionen gesetzt" ..
+  (resErr and (" – " .. resErr) or ""))
 check(lastPlayerInitiated == true, "nachgebaut als vom Spieler ausgelöster Bau (Städte rechnen wie beim Bauenden)")
-wanted, attempts, res = "shared", 0, nil
-GameApi.applyBuild({ edgesAdd = { street(300, 400) } }, function(ok, e) res, resErr = ok, e end)
-check(res == true and attempts == 2, "lehnt das Spiel die Nummerierung ab, klappt es mit der anderen")
+-- verlangt das Spiel eine andere Nummerierung, lehnt es beim Ausführen ab:
+-- dann die nächste versuchen (bis 0.5.18 nur, wenn das Erstellen scheiterte)
+local GA2 = freshApi()
+wanted, attempts, res = "perList", 0, nil
+GA2.applyBuild({ edgesAdd = { street(300, 400), street(400, 500) } }, function(ok, e) res, resErr = ok, e end)
+check(res == true and attempts == 3, "abgelehnt beim Ausführen: nächste Nummerierung wird versucht (" .. attempts .. ")" ..
+  (resErr and (" – " .. resErr) or ""))
 attempts, res = 0, nil
-GameApi.applyBuild({ edgesAdd = { street(500, 600) } }, function(ok, e) res, resErr = ok, e end)
-check(res == true and attempts == 1, "die angenommene Nummerierung wird danach zuerst genommen")
+GA2.applyBuild({ edgesAdd = { street(500, 600) } }, function(ok, e) res, resErr = ok, e end)
+check(res == true and attempts == 1, "die bestätigte Nummerierung wird danach zuerst genommen")
+attempts, res = 0, nil
+wanted = "edgesFirst"
+GA2.applyBuild({ edgesAdd = { street(700, 800) } }, function(ok, e) res, resErr = ok, e end)
+check(res == false and attempts == 1, "nach Bestätigung: Ablehnung wird gemeldet, nicht endlos neu nummeriert")
+wanted = "edgesFirst"
+api.cmd.sendCommand = origSendB
 res = nil
 GameApi.applyBuild({ edgesAdd = { { p0 = { x = 0, y = 9, z = 0 }, p1 = { x = 9, y = 9, z = 0 }, t0 = { x = 9, y = 0, z = 0 },
   t1 = { x = 9, y = 0, z = 0 }, kind = "STREET", data = { template = "mod_strasse.lua" } } } },
@@ -427,8 +468,10 @@ end
 res, resErr = nil, nil
 G19.applyBuild({ consAdd = { { fileName = "station/rail/modular_station.con", transf = tf, pos = { x = 50, y = 60, z = 0 },
   params = { length = 2 } } }, edgesAdd = { street(0, 100) } }, function(ok, e) res, resErr = ok, e end)
-check(res == true and #sentBuilds == 3 and sentBuilds[2].cons == 1 and sentBuilds[2].edges == 0
-  and sentBuilds[3].cons == 0 and sentBuilds[3].edges == 1 and tostring(resErr):find("zwei Schritten", 1, true),
+-- (der gemeinsame Vorschlag wird mit allen drei Nummerierungen versucht)
+local nb = #sentBuilds
+check(res == true and nb == 5 and sentBuilds[nb - 1].cons == 1 and sentBuilds[nb - 1].edges == 0
+  and sentBuilds[nb].cons == 0 and sentBuilds[nb].edges == 1 and tostring(resErr):find("zwei Schritten", 1, true),
   "abgelehnter Bau mit Bauwerk und Kanten: in zwei Schritten nachgebaut (" .. tostring(resErr) .. ")")
 api.cmd.sendCommand = function(c, cb)
   if c.kind ~= "build" then if cb then cb({}, true) end; return end
@@ -490,7 +533,20 @@ api.engine.util.octree = { findEntitiesInCircle = function(c, r, typ)
   return {}
 end }
 api.type.TransportVehicleConfig = { new = function() return {} end }
-api.type.TransportVehiclePart = { new = function() return { part = {} } end }
+-- part.part kommt (wie womöglich im Spiel) beim Lesen als Kopie
+api.type.TransportVehiclePart = { new = function()
+  local store = { part = {} }
+  return setmetatable({}, {
+    __index = function(_, k)
+      local v = store[k]
+      if k ~= "part" then return v end
+      local r = {}
+      for kk, vv in pairs(v) do r[kk] = vv end
+      return r
+    end,
+    __newindex = function(_, k, v) store[k] = v end,
+  })
+end }
 api.type.LoadConfig = { new = function() return {} end }
 api.res.modelRep = { find = function(n) return ({ ["loco.mdl"] = 11, ["wagon.mdl"] = 12 })[n] or -1 end,
   get = function(id) return { metadata = { transportVehicle = { compartments = { {}, {} } } } } end }
@@ -544,6 +600,49 @@ api.engine.system.streetConnectorSystem = nil
 api.cmd.sendCommand = origSend
 api.engine.getComponent = origGet2
 api.engine.util.octree = nil
+
+-- Wie das Spiel womöglich: Unter-Objekte (streetProposal, comp, playerOwned,
+-- streetEdge) kommen beim Lesen als Kopie; nur Zurückschreiben wirkt.
+local function copyOnRead(fields)
+  local store = {}
+  for k, v in pairs(fields) do store[k] = v end
+  local function shallow(t)
+    if type(t) ~= "table" then return t end
+    local r = {}
+    for k, v in pairs(t) do r[k] = v end
+    return r
+  end
+  return setmetatable({}, {
+    __index = function(_, k) return shallow(store[k]) end,
+    __newindex = function(_, k, v) store[k] = v end,
+  })
+end
+local origSP, origSeg, origNode = api.type.SimpleProposal, api.type.SegmentAndEntity, api.type.NodeAndEntity
+api.type.SimpleProposal = { new = function() return copyOnRead({ streetProposal = {} }) end,
+  ConstructionEntity = origSP.ConstructionEntity }
+api.type.SegmentAndEntity = { new = function() return copyOnRead({ comp = {}, playerOwned = {}, streetEdge = {} }) end }
+api.type.NodeAndEntity = { new = function() return copyOnRead({ comp = {} }) end }
+api.type.SimpleStreetProposal = { EdgeObject = { new = function() return {} end } }
+local copyBuilt
+api.cmd.makeWorldBuildProposalCmd = function(proposal) copyBuilt = proposal; return { kind = "build" } end
+api.cmd.sendCommand = function(c, cb) if cb then cb({}, true) end end
+local G20 = freshApi()
+local sig = street(0, 100)
+sig.data.template = "street/lanes.lua"
+res, resErr = nil, nil
+G20.applyBuild({ edgesAdd = { sig }, objectsAdd = { { p0 = sig.p0, p1 = sig.p1, param = 0.5, left = false,
+  model = "signal.mdl", kind = "SIGNAL" } } }, function(ok, e) res, resErr = ok, e end)
+local csp = copyBuilt and copyBuilt.streetProposal
+local cseg = csp and csp.edgesToAdd and csp.edgesToAdd[1]
+local ccomp = cseg and cseg.comp
+check(res == true and csp and #csp.edgesToAdd == 1 and #csp.nodesToAdd == 2 and ccomp.node0 == -2 and ccomp.node1 == -3
+  and ccomp.roadTemplate == "street/lanes.lua" and (csp.nodesToAdd[1].comp.position.x or csp.nodesToAdd[1].comp.position[1]) == 0
+  and cseg.playerOwned.player == 7 and #csp.edgeObjectsToAdd == 1
+  and ccomp.objects and ccomp.objects[1][1] == -400000000 and ccomp.objects[1][2] == 2,
+  "Kopie beim Lesen: Straßenteil, Kante, Knoten und Besitzer werden zurückgeschrieben; Signal steht in der Objektliste" ..
+  (resErr and (" – " .. resErr) or ""))
+api.type.SimpleProposal, api.type.SegmentAndEntity, api.type.NodeAndEntity = origSP, origSeg, origNode
+api.cmd.sendCommand = origSend
 
 pushes = {}
 script.guiHandleEvent({}, stateRO, {}, "", "lanmp_ui", "diagnose", nil)
