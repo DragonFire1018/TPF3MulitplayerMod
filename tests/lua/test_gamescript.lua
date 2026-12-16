@@ -294,7 +294,7 @@ check(paused, "Spielstand mit Test-Auftrag: Pause schon beim ersten guiUpdate")
 -- Vorlage; Knoten und Kanten werden je Liste ab -1 nummeriert, und lehnt das
 -- Spiel das ab, wird die gemeinsame Nummerierung versucht (und gemerkt).
 api.type.SimpleProposal = { new = function() return { streetProposal = {} } end }
-api.type.SegmentAndEntity = { new = function() return { comp = {}, playerOwned = {} } end }
+api.type.SegmentAndEntity = { new = function() return { comp = {}, playerOwned = {}, streetEdge = {} } end }
 api.type.NodeAndEntity = { new = function() return { comp = {} } end }
 api.type.Context = { new = function() return {} end }
 api.type.enum.BaseEdgeType = { NORMAL = 0, BRIDGE = 1, TUNNEL = 2 }
@@ -495,6 +495,21 @@ api.res.streetTemplateRep.get = function(i)
   return { roadType = 0, laneConfigs = { { speed = 10, width = 3, forward = true }, { speed = 10, width = 3, forward = true } },
     streetStyle = "style/std" }
 end
+-- LaneConfig wie im Spiel: transportModes ab Index 0, Kopie beim Lesen
+api.type.LaneConfig = { new = function()
+  local store = { tm = {} }
+  for j = 0, 15 do store.tm[j] = false end
+  return setmetatable({}, {
+    __index = function(_, k)
+      if k == "transportModes" then local c = {}; for j = 0, 15 do c[j] = store.tm[j] end; return c end
+      return store[k]
+    end,
+    __newindex = function(_, k, v)
+      if k == "transportModes" then for j = 0, 15 do store.tm[j] = v[j] == true end else store[k] = v end
+    end,
+  })
+end }
+api.type.PlayerOwned = { new = function() return {} end }
 local gotSeg
 api.cmd.makeWorldBuildProposalCmd = function(proposal)
   gotSeg = proposal.streetProposal.edgesToAdd[1]
@@ -508,9 +523,16 @@ e1.dist, e1.locked, e1.town = 5, true, true
 res, resErr = nil, nil
 G19.applyBuild({ edgesAdd = { e1 } }, function(ok, e) res, resErr = ok, e end)
 local lanes = gotSeg and gotSeg.comp.laneConfigs
-check(res == true and lanes and lanes[1].speed == 10 and lanes[2].forward == true and lanes[2].transportModes == nil
+check(res == true and lanes and #lanes == 2 and lanes[1].speed == 20 and lanes[2].forward == false
+  and lanes[1].offset == -2 and lanes[2].transportModes[2] == true and lanes[2].transportModes[1] == false
+  and gotSeg.streetEdge.precedenceNode0 == 2
   and gotSeg.comp.distance == 5 and gotSeg.comp.roadDevelopmentLocked == true and gotSeg.playerOwned.player == nil,
-  "Kante mit Spuren der Vorlage (nicht des Absenders), Gleisabstand und Bauschutz; Stadtstraße ohne Besitzer" .. (resErr and (" – " .. resErr) or ""))
+  "Kante mit neu gebauten Spuren des Absenders (Verkehrsarten ab Index 0), Vorfahrt 2, Gleisabstand und Bauschutz; Stadtstraße ohne Besitzer" .. (resErr and (" – " .. resErr) or ""))
+e1.lanes = nil
+G19.applyBuild({ edgesAdd = { e1 } }, function(ok, e) res, resErr = ok, e end)
+lanes = gotSeg and gotSeg.comp.laneConfigs
+check(res == true and lanes and #lanes == 2 and lanes[1].speed == 10 and lanes[1].transportModes ~= nil,
+  "ohne Spuren des Absenders: Spuren der Vorlage als neue LaneConfig-Objekte")
 res = nil
 G19.applyBuild({ edgesAdd = { street(0, 100) } }, function(ok, e) res, resErr = ok, e end)
 check(res == true and gotSeg.playerOwned.player == 7, "eigene Kante gehört dem Spieler")

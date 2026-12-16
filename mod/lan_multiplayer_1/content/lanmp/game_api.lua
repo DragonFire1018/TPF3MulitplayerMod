@@ -283,17 +283,18 @@ local function readObject(oid, edgeObjectType)
 end
 
 -- LaneConfig (Referenz: speed, width, height, forward, transportModes, offset)
+-- transportModes wird mit Index 0..15 gelesen (wie MPFever); bis 0.5.22 lief
+-- pairs() darüber, was bei einem Spiel-Vektor nicht die Indizes liefert.
 local function readLanes(e)
   local ok, res = pcall(function()
     local out = {}
     for _, l in ipairs(list(e.laneConfigs)) do
       local modes = {}
-      pcall(function()
-        for m, on in pairs(l.transportModes) do
-          if on and tonumber(m) then modes[#modes + 1] = tonumber(m) end
-        end
-      end)
-      table.sort(modes)
+      for j = 0, 15 do
+        local on = false
+        pcall(function() on = l.transportModes[j] == true end)
+        if on then modes[#modes + 1] = j end
+      end
       out[#out + 1] = { speed = l.speed, width = l.width, height = l.height,
         forward = l.forward and true or false, offset = l.offset, modes = modes }
     end
@@ -301,6 +302,53 @@ local function readLanes(e)
   end)
   if ok and #res > 0 then return res end
   return nil
+end
+
+-- transportModes liest ab Index 0, Schreibzugriffe landen aber womöglich um
+-- eins verschoben (Befund von MPFever: tm[j] = x landet bei j-1). Einmal
+-- gemessen, damit eine neu gebaute Spur ihre Verkehrsarten behält – verschoben
+-- meldete das Spiel bis 0.5.20 "Sidewalk in inner lane".
+local tmShift = nil
+local function transportModesShift()
+  if tmShift ~= nil then return tmShift end
+  tmShift = 0
+  pcall(function()
+    local lc = api.type.LaneConfig.new()
+    local tm = lc.transportModes
+    for j = 0, 15 do tm[j] = false end
+    tm[3] = true
+    lc.transportModes = tm
+    local back = lc.transportModes
+    if back[3] == true then tmShift = 0 elseif back[2] == true then tmShift = 1 end
+  end)
+  return tmShift
+end
+
+-- Spuren einer neuen Kante: jede Spur neu als api.type.LaneConfig, Felder
+-- einzeln gesetzt (so baut MPFever die Spuren im Spiel). Eine neue Kante ohne
+-- Spuren lässt makeWorldBuildProposalCmd mit "Unknown exception" scheitern;
+-- die Liste der Vorlage direkt zuzuweisen (0.5.21/0.5.22) brachte genau das.
+local function buildLanes(src)
+  local shift = transportModesShift()
+  local out = {}
+  for i, m in ipairs(src) do
+    local lc = api.type.LaneConfig.new()
+    for _, k in ipairs({ "speed", "width", "height", "offset" }) do
+      if tonumber(m[k]) then pcall(function() lc[k] = tonumber(m[k]) end) end
+    end
+    pcall(function() lc.forward = m.forward and true or false end)
+    if type(m.modes) == "table" then
+      pcall(function()
+        local on = {}
+        for _, j in ipairs(m.modes) do on[j] = true end
+        local tm = lc.transportModes
+        for j = 0, 15 do pcall(function() tm[j + shift] = on[j] == true end) end
+        lc.transportModes = tm
+      end)
+    end
+    out[i] = lc
+  end
+  return out
 end
 
 -- BaseEdge.edgeDecorations {{integer, boolean}}: die Zahl ist der Index in
@@ -527,13 +575,21 @@ local function makeSegment(e, entityId, node0, node1)
   c.tangent1 = v3(e.t1)
   c.roadTemplate = e.data.template
   c.roadType = tmpl.roadType
-  local okLanes, errLanes = pcall(function() c.laneConfigs = tmpl.laneConfigs end)
-  if not okLanes then error("Fahrspuren der Vorlage " .. e.data.template .. " nicht übernehmbar: " .. tostring(errLanes), 0) end
-  -- Die Spuren kommen nur aus der Vorlage. Bis 0.5.20 wurden die Spuren des
-  -- Absenders (Tempo, Richtung, Verkehrsarten) darübergelegt; die
-  -- Verkehrsarten (transportModes, ab Index 0) kamen dabei verschoben an, das
-  -- Spiel meldete "Sidewalk in inner lane" und stürzte später ab
-  -- ("person0 == person1" im TransportNetworkSystem).
+  -- Spuren: die der Kante des Absenders (wie MPFever), sonst die der Vorlage,
+  -- jeweils als neue LaneConfig-Objekte. Bis 0.5.20 wurden die Verkehrsarten
+  -- verschoben geschrieben ("Sidewalk in inner lane", danach Absturz
+  -- "person0 == person1"); 0.5.21/0.5.22 wiesen die Liste der Vorlage direkt
+  -- zu – das Spiel lehnte den Befehl dann mit "Unknown exception" ab.
+  local src = (type(e.lanes) == "table" and #e.lanes > 0) and e.lanes or readLanes(tmpl)
+  local okLanes, errLanes = pcall(function()
+    if not (src and api.type.LaneConfig and api.type.LaneConfig.new) then error("keine LaneConfig") end
+    c.laneConfigs = buildLanes(src)
+  end)
+  if not okLanes then
+    note("edgeLanes", false, errLanes)
+    local okT, errT = pcall(function() c.laneConfigs = tmpl.laneConfigs end)
+    if not okT then error("Fahrspuren der Vorlage " .. e.data.template .. " nicht übernehmbar: " .. tostring(errT), 0) end
+  end
   if tonumber(e.dist) then pcall(function() c.distance = tonumber(e.dist) end) end
   if e.locked then pcall(function() c.roadDevelopmentLocked = true end) end
   if type(e.data.deco) == "table" then
@@ -561,21 +617,31 @@ local function makeSegment(e, entityId, node0, node1)
   end
   seg.comp = c
   -- Vorfahrt an den Knoten (BaseEdgeStreet.precedenceNode0/1) wie beim Absender
-  if type(e.prec) == "table" then
+  -- (ohne Angabe 2 wie bei MPFever; ein neues streetEdge ist sonst leer)
+  do
+    local prec = type(e.prec) == "table" and e.prec or {}
     pcall(function()
       local se = seg.streetEdge
-      if tonumber(e.prec[1]) then se.precedenceNode0 = tonumber(e.prec[1]) end
-      if tonumber(e.prec[2]) then se.precedenceNode1 = tonumber(e.prec[2]) end
+      se.precedenceNode0 = tonumber(prec[1]) or 2
+      se.precedenceNode1 = tonumber(prec[2]) or 2
       seg.streetEdge = se
     end)
   end
   -- Stadtstraßen (vom Absender als town markiert) gehören niemandem
   if not e.town and e.owned ~= false then
-    pcall(function()
-      local po = seg.playerOwned
+    -- wie MPFever: ein neues PlayerOwned (das der neuen Kante ist womöglich leer/nil)
+    local okP = pcall(function()
+      local po = api.type.PlayerOwned.new()
       po.player = player()
       seg.playerOwned = po
     end)
+    if not okP then
+      pcall(function()
+        local po = seg.playerOwned
+        po.player = player()
+        seg.playerOwned = po
+      end)
+    end
   end
   return seg
 end

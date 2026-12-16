@@ -78,6 +78,8 @@ nur bei einem Fehler beim Erstellen weitergewechselt, und „perList“ stand vo
 neuen Kante werden gesetzt.
 
 **Seit 0.5.22 (Abgleich mit MPFever):** Reihenfolge der Nummerierungen „perList“, „edgesFirst“, „shared“
+
+**Seit 0.5.23:** Spuren neuer Kanten werden als neue `api.type.LaneConfig` aufgebaut (`buildLanes`), aus den Spuren des Absenders (`rec.lanes`, Verkehrsarten mit Index 0..15 gelesen) oder der Vorlage; die Schreibverschiebung von `transportModes` wird einmal gemessen (`transportModesShift`, Befund von MPFever). Die Spurliste der Vorlage direkt zuzuweisen ergab im Spiel „Unknown exception“. `streetEdge.precedenceNode0/1` standardmäßig 2, `playerOwned` aus `api.type.PlayerOwned.new()`.
 (MPFever: "A script proposal numbers new nodes and new segments separately from -1"). Bestehende Knoten,
 an denen Kanten angeschlossen oder entfernt werden, kommen mit vorhandener `BASE_NODE_CONFIG` in
 `nodeConfigsToRemove`. Spuren nur aus der Straßenvorlage (seit 0.5.21). Scheitert das Erstellen des
