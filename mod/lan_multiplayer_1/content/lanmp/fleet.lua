@@ -24,8 +24,12 @@ local function lineSig(l)
   return util.signature({ l.name or "", stopsSig(l.stops), l.color })
 end
 
+-- Nur Modelle und Richtung: Ladeeinstellungen, Farbe und Kaufzeit gehen zwar
+-- mit (für einen genauen Nachbau), ändern aber nicht die Erkennung.
 local function configSig(cfg)
-  return util.signature(cfg or {})
+  local m = {}
+  for i, p in ipairs((cfg or {}).models or {}) do m[i] = { p.model, p.reversed and true or false } end
+  return util.signature(m)
 end
 
 function Fleet.new(api, log, store)
@@ -195,8 +199,10 @@ function Fleet:scan()
       else
         local nid = self:newNid("v")
         self:mapNid("v", nid, id)
-        ops[#ops + 1] = { op = "vehicle.add", nid = nid, pos = v.pos, config = v.config,
-          name = v.name, lineNid = lineNid, stop = v.stop, bought = v.bought }
+        local det = self.api.vehicleDetails and self.api.vehicleDetails(id) or nil
+        ops[#ops + 1] = { op = "vehicle.add", nid = nid, pos = v.pos, config = (det and det.config) or v.config,
+          name = v.name, lineNid = lineNid, stop = v.stop, bought = v.bought,
+          depot = det and det.depot or nil, carrier = det and det.carrier or nil }
       end
       self.vehicles[id] = { line = v.line, stop = v.stop, name = v.name, cfg = configSig(v.config), config = v.config }
     else
@@ -207,7 +213,8 @@ function Fleet:scan()
       end
       local cfg = configSig(v.config)
       if known.cfg ~= cfg then
-        ops[#ops + 1] = { op = "vehicle.config", nid = nid, config = v.config }
+        local det = self.api.vehicleDetails and self.api.vehicleDetails(id) or nil
+        ops[#ops + 1] = { op = "vehicle.config", nid = nid, config = (det and det.config) or v.config }
         known.cfg, known.config = cfg, v.config
       end
       if known.name ~= v.name then
@@ -235,14 +242,15 @@ function Fleet:apply(op, done)
   if kind == "line.add" then
     if self:localId("l", op.nid) then return done(true) end
     self:expectOp(op)
-    api.createLine({ name = op.name, stops = op.stops, color = op.color }, function(ok, id)
+    api.createLine({ name = op.name, stops = op.stops, color = op.color }, function(ok, id, why)
       if ok and id then
         self:mapNid("l", op.nid, id)
         self:takeExpected("l", lineSig({ name = op.name, stops = op.stops, color = op.color }))
         local rec = { name = op.name, stops = op.stops, color = op.color }
         self.lines[id] = { rec = rec, sig = lineSig(rec) }
       end
-      done(ok and id ~= nil, (not (ok and id ~= nil)) and "Linie konnte nicht erstellt werden" or nil)
+      done(ok and id ~= nil, (not (ok and id ~= nil)) and
+        ("Linie konnte nicht erstellt werden" .. (why and (": " .. why) or "")) or nil)
     end)
 
   elseif kind == "line.update" then
@@ -266,8 +274,11 @@ function Fleet:apply(op, done)
   elseif kind == "vehicle.add" then
     if self:localId("v", op.nid) then return done(true) end
     self:expectOp(op)
-    api.buyVehicle({ pos = op.pos, config = op.config, name = op.name }, function(ok, vid)
-      if not (ok and vid) then return done(false, "Fahrzeug konnte nicht gekauft werden") end
+    api.buyVehicle({ pos = op.pos, config = op.config, name = op.name, depot = op.depot,
+      carrier = op.carrier }, function(ok, vid, why)
+      if not (ok and vid) then
+        return done(false, "Fahrzeug konnte nicht gekauft werden" .. (why and (": " .. why) or ""))
+      end
       self:mapNid("v", op.nid, vid)
       local state = { name = op.name, cfg = configSig(op.config), config = op.config }
       self.vehicles[vid] = state

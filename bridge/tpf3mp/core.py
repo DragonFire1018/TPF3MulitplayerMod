@@ -793,6 +793,8 @@ class HostCore:
             if not msg.get("ok"):
                 self.failures += 1
                 self.log(f"Aktion #{msg.get('gseq')} konnte bei {p.name} nicht angewendet werden ({msg.get('err')})")
+            elif msg.get("err"):
+                self.log(f"Aktion #{msg.get('gseq')} bei {p.name} angewendet: {msg.get('err')}")
             return []
 
         if t == "resync_request":

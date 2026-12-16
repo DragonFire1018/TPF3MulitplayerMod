@@ -449,6 +449,7 @@ function W:api(opts)
       for _, e in ipairs(op.edgesAdd or {}) do
         local id = w:addEdge(e.p0, e.p1, e.kind, e.data, 10000)
         w.edges[id].t0, w.edges[id].t1 = e.t0, e.t1
+        if e.town then w.edges[id].owned = false end
         -- wie game_api: ersetzt die Kante eine entfernte, bleiben deren Objekte erhalten
         for _, old in ipairs(removedEdges) do
           local same = d3(old.p0, e.p0) < 1 and d3(old.p1, e.p1) < 1

@@ -70,6 +70,21 @@ Referenz auch für `Proposal`). OFFEN: ob der Vec2f aus `at()` auf die Zelle ver
 das Raster nicht füllen) – das wird beim ersten Mal zurückgelesen; klappt es nicht, gibt es wie
 bisher einen Karten-Abgleich.
 
+**Nachbau seit 0.5.19:** Kanten tragen zusätzlich Spuren (`laneConfigs`: Tempo, Breite, Richtung,
+Versatz, Verkehrsarten), Gleisabstand (`distance`), Bauschutz (`roadDevelopmentLocked`) und
+Verzierungen (`edgeDecorations`, als Name aus `edgeDecorationRep`). Spuren und Abstand stehen außerhalb
+von `data` (keine Fließkommazahlen in Signatur und Fingerabdruck). Die Referenz kennt keinen
+Konstruktor für `LaneConfig`; geändert werden die Spuren, die die neue Kante aus der Vorlage bekommt.
+Lehnt das Spiel einen Bauvorschlag ab, steht der Grund aus `resultProposalData` (`errorState`,
+`collisionInfo`) in der Meldung. Enthält die Aktion Bauwerke und Kanten, wird sie dann in zwei
+Schritten gebaut (erst Bauwerke samt wegfallender Kanten, dann neue Kanten und Signale), zuletzt
+ohne Signale/Objekte. Fahrzeuge: der Absender liest für neue/umgerüstete Fahrzeuge die volle
+Konfiguration (`compartment2loadConfig`, `autoLoadConfig`, Farbe, `purchaseTime`, Zustand,
+`vehicleGroups`, `muFileNames`), die Verkehrsart und das Depot (Datei und Position der Konstruktion);
+der Empfänger kauft in diesem Depot bzw. im nächsten Depot derselben Verkehrsart
+(`VehicleDepot.carrier`). Haltestellen am Straßenrand haben keine Konstruktion; ihre Lage kommt aus
+`EdgeObject.transf`.
+
 **Gleichtakt seit 0.5.18:** Fremde Aktionen führt der GUI-Teil aus, sobald die eigene Spielzeit
 ihren Zeitpunkt erreicht (mit Rückruf). Im Simulationsschritt (`update`) sind Rückrufe gesperrt;
 ohne Rückruf kamen dort im Spiel (0.5.17) nur Bauwerke an, keine Kanten, und neue Linien/Fahrzeuge
@@ -187,7 +202,7 @@ Lädt der Gastgeber neu, oder lädt ein Mitspieler neu, oder bricht die Verbindu
 
 ## Erfassen lokaler Änderungen
 
-- **Bauen:** Nach `builder.proposalApply` (`trackBuilder`, `streetBuilder`, `constructionBuilder`, `streetTerminalBuilder`, `bulldozer`) wird der betroffene Bereich 0,3 s später neu eingelesen und mit dem Cache verglichen. Zusätzlich alle 5 s der Bereich um die Kamera (Sicherheitsnetz, falls ein Ereignis anders heißt). Nur vom Spieler gebaute Objekte (`PLAYER_OWNED`) zählen – Stadtstraßen nicht. Kanten, die zu einer Konstruktion gehören (Bahnhofsgleise), gehören zur Konstruktion.
+- **Bauen:** Nach `builder.proposalApply` (`trackBuilder`, `streetBuilder`, `constructionBuilder`, `streetTerminalBuilder`, `bulldozer`) wird der betroffene Bereich 0,3 s später neu eingelesen und mit dem Cache verglichen. Zusätzlich alle 5 s der Bereich um die Kamera (Sicherheitsnetz, falls ein Ereignis anders heißt). Nur vom Spieler gebaute Objekte (`PLAYER_OWNED`) zählen – Stadtstraßen nicht für sich. Seit 0.5.19 gehen aber Stadtstraßen-Kanten mit, die eine eigene Bauaktion teilt, ersetzt oder entfernt (Kreuzung, Einmündung, Abriss): Der Cache kennt dafür auch Stadtstraßen (`Infra.town`, nicht im Fingerabdruck), und nur der Scan nach einem Bau-Ereignis (`scanArea(area, false, true)`) vergleicht sie. Neue Stadtkanten zählen nur, wenn sie an einem Punkt der Bauaktion liegen; der Empfänger baut sie ohne Besitzer (`town = true`). Haltestellen und andere Objekte des Spielers auf Stadtstraßen werden wie Signale erfasst. Kanten, die zu einer Konstruktion gehören (Bahnhofsgleise), gehören zur Konstruktion.
 - **Fuhrpark/Linien:** 1×/s Vergleich aller Fahrzeuge und Linien mit dem letzten Stand.
 - **Kein Echo:** Nach dem Anwenden einer Fremd-Aktion wird der Bereich still eingelesen; während Fremd-Aktionen laufen, wird nicht verglichen.
 

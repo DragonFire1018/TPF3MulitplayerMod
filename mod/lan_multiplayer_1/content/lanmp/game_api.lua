@@ -279,6 +279,44 @@ local function readObject(oid, edgeObjectType)
   }
 end
 
+-- LaneConfig (Referenz: speed, width, height, forward, transportModes, offset)
+local function readLanes(e)
+  local ok, res = pcall(function()
+    local out = {}
+    for _, l in ipairs(list(e.laneConfigs)) do
+      local modes = {}
+      pcall(function()
+        for m, on in pairs(l.transportModes) do
+          if on and tonumber(m) then modes[#modes + 1] = tonumber(m) end
+        end
+      end)
+      table.sort(modes)
+      out[#out + 1] = { speed = l.speed, width = l.width, height = l.height,
+        forward = l.forward and true or false, offset = l.offset, modes = modes }
+    end
+    return out
+  end)
+  if ok and #res > 0 then return res end
+  return nil
+end
+
+-- BaseEdge.edgeDecorations {{integer, boolean}}: die Zahl ist der Index in
+-- api.res.edgeDecorationRep; übertragen wird der Name (Index je PC gleich?
+-- OFFEN – der Name ist sicher).
+local function readDecorations(e)
+  local ok, res = pcall(function()
+    local out = {}
+    for _, d in ipairs(list(e.edgeDecorations)) do
+      local idx, flag = d[1], d[2]
+      local name = idx and api.res.edgeDecorationRep.getName(idx)
+      if name then out[#out + 1] = { name, flag and true or false } end
+    end
+    return out
+  end)
+  if ok and #res > 0 then return res end
+  return nil
+end
+
 local function readEdge(id)
   local e = comp(id, "BASE_EDGE")
   if not e then return nil end
@@ -293,6 +331,19 @@ local function readEdge(id)
     data = { template = e.roadTemplate, style = e.roadStyle },
     objects = {},
   }
+  -- Fahrspuren, Gleisabstand, Verzierungen und Bauschutz der Kante. Ohne sie
+  -- baute der Mitspieler die Kante nur mit den Spuren der Vorlage nach; das
+  -- Spiel lehnte Gleisbauten dann ab (0.5.18: "Bauvorschlag abgelehnt").
+  -- Spuren und Abstand gehen außerhalb von data mit: data ist Teil der
+  -- Signatur und des Fingerabdrucks, Fließkommazahlen dort würden über JSON
+  -- winzig abweichen.
+  rec.lanes = readLanes(e)
+  local okD, dist = pcall(function() return e.distance end)
+  if okD and tonumber(dist) then rec.dist = tonumber(dist) end
+  local okL, locked = pcall(function() return e.roadDevelopmentLocked end)
+  if okL and locked == true then rec.locked = true end
+  local deco = readDecorations(e)
+  if deco then rec.data.deco = deco end
   local BT = enum("BaseEdgeType")
   if e.type == BT.BRIDGE then
     rec.data.bridge = try("bridgeTypeRep.getName", function() return api.res.bridgeTypeRep.getName(e.typeIndex) end)
@@ -454,6 +505,49 @@ local function makeSegment(e, entityId, node0, node1)
   seg.comp.roadType = tmpl.roadType
   local okLanes, errLanes = pcall(function() seg.comp.laneConfigs = tmpl.laneConfigs end)
   if not okLanes then error("Fahrspuren der Vorlage " .. e.data.template .. " nicht übernehmbar: " .. tostring(errLanes), 0) end
+  -- Spuren des Absenders (Einbahn, Tempo, Oberleitung über ELECTRIC_TRAIN …)
+  -- auf die Spuren der neuen Kante legen. Die Referenz kennt keinen
+  -- Konstruktor für LaneConfig: geändert werden deshalb die Spuren, die die
+  -- Kante gerade aus der Vorlage bekommen hat (gleiche Anzahl vorausgesetzt),
+  -- und die Liste wird zurückgeschrieben. Die Vorlage selbst bleibt unberührt.
+  -- OFFEN: ob das Spiel die Spuren beim Bauen ohnehin aus der Vorlage nimmt.
+  if type(e.lanes) == "table" and #e.lanes > 0 then
+    local okL, errL = pcall(function()
+      local lanes = list(seg.comp.laneConfigs)
+      if #lanes ~= #e.lanes then return end
+      for i, l in ipairs(e.lanes) do
+        local lc = lanes[i]
+        if tonumber(l.speed) then lc.speed = tonumber(l.speed) end
+        if tonumber(l.width) then lc.width = tonumber(l.width) end
+        if tonumber(l.height) then lc.height = tonumber(l.height) end
+        if tonumber(l.offset) then lc.offset = tonumber(l.offset) end
+        lc.forward = l.forward and true or false
+        if type(l.modes) == "table" and #l.modes > 0 then
+          local modes = {}
+          for _, m in ipairs(l.modes) do modes[m] = true end
+          lc.transportModes = modes
+        end
+      end
+      seg.comp.laneConfigs = lanes
+    end)
+    if not okL then
+      note("edgeLanes", false, errL)
+      pcall(function() seg.comp.laneConfigs = tmpl.laneConfigs end)
+    end
+  end
+  if tonumber(e.dist) then pcall(function() seg.comp.distance = tonumber(e.dist) end) end
+  if e.locked then pcall(function() seg.comp.roadDevelopmentLocked = true end) end
+  if type(e.data.deco) == "table" then
+    local okD, errD = pcall(function()
+      local deco = {}
+      for _, d in ipairs(e.data.deco) do
+        local idx = api.res.edgeDecorationRep.find(d[1])
+        if idx and idx >= 0 then deco[#deco + 1] = { idx, d[2] and true or false } end
+      end
+      seg.comp.edgeDecorations = deco
+    end)
+    if not okD then note("edgeDecorations", false, errD) end
+  end
   local style = e.data.style or tmpl.streetStyle
   if style then seg.comp.roadStyle = style end
   local BT = enum("BaseEdgeType")
@@ -466,7 +560,10 @@ local function makeSegment(e, entityId, node0, node1)
     seg.comp.type = BT.TUNNEL
     seg.comp.typeIndex = api.res.tunnelTypeRep.find(e.data.tunnel)
   end
-  pcall(function() seg.playerOwned.player = player() end)
+  -- Stadtstraßen (vom Absender als town markiert) gehören niemandem
+  if not e.town and e.owned ~= false then
+    pcall(function() seg.playerOwned.player = player() end)
+  end
   return seg
 end
 
@@ -728,59 +825,239 @@ local function buildProposal(op, mode)
       #cons > 0 and (" [" .. table.concat(cons, "; ") .. "]") or "", table.concat(templates, ", "))
 end
 
+-- Kurzbeschreibung einer Entität für Fehlermeldungen (Kollisionen)
+local function describeEntity(id)
+  local ok, txt = pcall(function()
+    local e = comp(id, "BASE_EDGE")
+    if e then
+      local track = e.roadType == enum("RoadType").TRACK
+      local p = vec(e.position0)
+      return string.format("%s bei %.0f/%.0f%s", track and "Gleis" or "Straße", p.x, p.y,
+        comp(id, "PLAYER_OWNED") and "" or " (Stadt)")
+    end
+    local c = comp(id, "CONSTRUCTION")
+    if c then
+      local tf = mat4ToList(c.transf)
+      return string.format("%s bei %.0f/%.0f", tostring(c.fileName), tf[13] or 0, tf[14] or 0)
+    end
+    if comp(id, "BASE_NODE") then return "Knoten " .. tostring(id) end
+    if comp(id, "EDGE_OBJECT") then return "Kanten-Objekt " .. tostring(id) end
+    return "Entität " .. tostring(id)
+  end)
+  return ok and txt or ("Entität " .. tostring(id))
+end
+
+-- Warum das Spiel einen Bauvorschlag abgelehnt hat: ProposalData.errorState
+-- ("the proposal cannot be built while this list is not empty") und
+-- collisionInfo.collisionEntities aus WorldBuildProposalCommandData.resultProposalData.
+local function proposalProblems(res)
+  local ok, txt = pcall(function()
+    local pd = res and res.resultProposalData
+    if not pd then return nil end
+    local parts = {}
+    local es = pd.errorState
+    if es then
+      if es.critical then parts[#parts + 1] = "kritischer Fehler" end
+      for _, m in ipairs(list(es.messages)) do parts[#parts + 1] = tostring(m) end
+      local w = list(es.warnings)
+      if #w > 0 then parts[#parts + 1] = "Warnungen: " .. table.concat(w, ", ", 1, math.min(#w, 3)) end
+    end
+    local ci = pd.collisionInfo
+    if ci then
+      local n, names = 0, {}
+      for _, c in ipairs(list(ci.collisionEntities)) do
+        n = n + 1
+        if n <= 3 then names[#names + 1] = describeEntity(type(c) == "table" and c.entity or c) end
+      end
+      if n > 0 then parts[#parts + 1] = n .. " Kollision(en) mit " .. table.concat(names, ", ") end
+    end
+    return #parts > 0 and table.concat(parts, "; ") or nil
+  end)
+  return ok and txt or nil
+end
+
+-- Einen Bauvorschlag bauen und senden. cb(ok, fehlertext)
+local function sendBuild(op, cb)
+  local function ordered(list_, remembered)
+    local r = {}
+    if remembered then r[1] = remembered end
+    for _, m in ipairs(list_) do if m ~= remembered then r[#r + 1] = m end end
+    return r
+  end
+  local errors = {}
+  for _, cm in ipairs(ordered(CTX_MODES, ctxMode)) do
+    for _, mode in ipairs(ordered(ID_MODES, idMode)) do
+      local proposal, info = buildProposal(op, mode)
+      if proposal == nil then return cb(true) end
+      -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated)
+      local ctx = nil
+      if cm == "context" then ctx = newContext() end
+      -- playerInitiated = true wie beim Werkzeug des Bauenden: Das Stadt-Skript
+      -- des Spiels wertet nur vom Spieler ausgelöste Bauten aus (Ansehen,
+      -- Statistik, town_util.getProposalStats); mit false rechneten die Städte
+      -- beim Nachbauen anders als beim Bauenden (Befund von MPFever).
+      local okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, ctx, true, true)
+      if okCmd then
+        if idMode ~= mode then note("buildIdMode:" .. mode, true) end
+        if ctxMode ~= cm then note("buildContext:" .. cm, true) end
+        idMode, ctxMode = mode, cm
+        send(cmd, function(res, success)
+          if success then return cb(true) end
+          local why = proposalProblems(res)
+          cb(false, "Bauvorschlag abgelehnt (" .. info .. ")" .. (why and (": " .. why) or ""))
+        end)
+        return
+      end
+      -- nur die erste Zeile des Fehlers (ohne Stacktrace)
+      errors[#errors + 1] = cm .. "/" .. mode .. ": " .. tostring(cmd):match("^[^\n]*")
+      if #errors == 1 then errors[1] = "(" .. info .. ") " .. errors[1] end
+    end
+  end
+  error("Bauvorschlag nicht annehmbar " .. table.concat(errors, " | "), 0)
+end
+
+-- Eine Bauaktion in zwei Schritte teilen: erst Bauwerke (und Kanten, die
+-- wegfallen, ohne ersetzt zu werden), dann neue Kanten und Signale. Baut der
+-- Absender ein Bauwerk (Bahnhof, Depot) und schließt gleich Gleise daran an,
+-- entstehen die Anschlussknoten erst mit dem Bauwerk – in einem Vorschlag
+-- lägen dann zwei Knoten übereinander.
+local function splitOp(op)
+  local hasCons = #(op.consAdd or {}) + #(op.consRemove or {}) + #(op.consUpdate or {}) > 0
+  local hasEdges = #(op.edgesAdd or {}) + #(op.objectsAdd or {}) + #(op.objectsRemove or {}) > 0
+  if not (hasCons and hasEdges) then return nil end
+  local addKeys = {}
+  for _, e in ipairs(op.edgesAdd or {}) do addKeys[edgeKey(e.p0, e.p1)] = true end
+  local first = { consAdd = op.consAdd, consRemove = op.consRemove, consUpdate = op.consUpdate, edgesRemove = {} }
+  local second = { edgesAdd = op.edgesAdd, objectsAdd = op.objectsAdd, objectsRemove = op.objectsRemove,
+    edgesRemove = {} }
+  for _, r in ipairs(op.edgesRemove or {}) do
+    if addKeys[edgeKey(r.p0, r.p1)] then second.edgesRemove[#second.edgesRemove + 1] = r
+    else first.edgesRemove[#first.edgesRemove + 1] = r end
+  end
+  return first, second
+end
+
+-- Kanten ohne Signale/Wegpunkte (letzter Versuch: lieber Gleise ohne Signale
+-- als gar nichts; die Signale fehlen dann bis zum nächsten Abgleich)
+local function withoutObjects(op)
+  if #(op.objectsAdd or {}) == 0 then return nil end
+  local r = {}
+  for k, v in pairs(op) do r[k] = v end
+  r.objectsAdd, r.objectsRemove = {}, {}
+  return r
+end
+
 function A.applyBuild(op, cb)
   if op.terrain then return A.applyTerrain(op.terrain, cb) end
+  local done = false
+  local function finish(ok, err, how)
+    if done then return end
+    done = true
+    if ok and how then note("applyBuild:" .. how, true) end
+    note("applyBuild", ok, err)
+    -- bei Erfolg: Hinweis, wie gebaut wurde (geht als Notiz an die Bridge)
+    cb(ok, ok and how or err)
+  end
   local ok, err = pcall(function()
-    local function ordered(list, remembered)
-      local r = {}
-      if remembered then r[1] = remembered end
-      for _, m in ipairs(list) do if m ~= remembered then r[#r + 1] = m end end
-      return r
-    end
-    local errors = {}
-    for _, cm in ipairs(ordered(CTX_MODES, ctxMode)) do
-      for _, mode in ipairs(ordered(ID_MODES, idMode)) do
-        local proposal, info = buildProposal(op, mode)
-        if proposal == nil then return cb(true) end
-        -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated)
-        local ctx = nil
-        if cm == "context" then ctx = newContext() end
-        -- playerInitiated = true wie beim Werkzeug des Bauenden: Das Stadt-Skript
-        -- des Spiels wertet nur vom Spieler ausgelöste Bauten aus (Ansehen,
-        -- Statistik, town_util.getProposalStats); mit false rechneten die Städte
-        -- beim Nachbauen anders als beim Bauenden (Befund von MPFever).
-        local okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, ctx, true, true)
-        if okCmd then
-          if idMode ~= mode then note("buildIdMode:" .. mode, true) end
-          if ctxMode ~= cm then note("buildContext:" .. cm, true) end
-          idMode, ctxMode = mode, cm
-          send(cmd, function(_, success)
-            if success then cb(true) else cb(false, "Bauvorschlag abgelehnt") end
-          end)
-          return
-        end
-        -- nur die erste Zeile des Fehlers (ohne Stacktrace)
-        errors[#errors + 1] = cm .. "/" .. mode .. ": " .. tostring(cmd):match("^[^\n]*")
-        if #errors == 1 then errors[1] = "(" .. info .. ") " .. errors[1] end
+    sendBuild(op, function(ok1, err1)
+      if ok1 then return finish(true) end
+      local a, b = splitOp(op)
+      local function lastTry(errPrev)
+        local stripped = withoutObjects(b or op)
+        if not stripped then return finish(false, errPrev) end
+        local okS, errS = pcall(sendBuild, stripped, function(ok3, err3)
+          if ok3 then return finish(true, nil, "ohne Signale/Objekte gebaut") end
+          finish(false, errPrev .. " | ohne Signale: " .. tostring(err3))
+        end)
+        if not okS then finish(false, errPrev .. " | " .. tostring(errS)) end
       end
-    end
-    error("Bauvorschlag nicht annehmbar " .. table.concat(errors, " | "), 0)
+      if not a then return lastTry(err1) end
+      local okA, errA = pcall(sendBuild, a, function(ok2, err2)
+        if not ok2 then return finish(false, err1 .. " | Bauwerke allein: " .. tostring(err2)) end
+        local okB, errB = pcall(sendBuild, b, function(ok4, err4)
+          if ok4 then return finish(true, nil, "in zwei Schritten gebaut (erst Bauwerke, dann Gleise/Straßen)") end
+          lastTry(err1 .. " | Kanten nach Bauwerken: " .. tostring(err4))
+        end)
+        if not okB then finish(false, err1 .. " | " .. tostring(errB)) end
+      end)
+      if not okA then finish(false, err1 .. " | " .. tostring(errA)) end
+    end)
   end)
-  note("applyBuild", ok, err)
-  if not ok then cb(false, tostring(err)) end
+  if not ok then finish(false, tostring(err)) end
 end
 
 -- Fahrzeuge -----------------------------------------------------------------------
 
-local function vehicleModels(tvc)
+-- Fahrzeug-Konfiguration vollständig lesen: je Teil Modell, Richtung,
+-- Ladeeinstellung je Abteil (VehiclePart.compartment2loadConfig), automatische
+-- Ladung (TransportVehiclePart.autoLoadConfig), Farbe, Kaufzeit und Zustand;
+-- dazu Gruppen (vehicleGroups, Triebzüge) und muFileNames. Bis 0.5.18 gingen
+-- nur Modell und Richtung mit – der Kauf beim Mitspieler scheiterte.
+-- Einzelheiten eines Teils (nur für neue/geänderte Fahrzeuge gelesen – der
+-- Fuhrpark wird jede Sekunde verglichen, das bliebe sonst teuer)
+local function vehicleDetails(part, m)
+  pcall(function()
+    local load = {}
+    for i, lc in ipairs(list(part.part.compartment2loadConfig)) do
+      load[i] = { tonumber(lc.loadConfigIndex) or -1, tonumber(lc.cargoTypeId) or -1 }
+    end
+    m.load = load
+  end)
+  pcall(function()
+    local auto = {}
+    for i, a in ipairs(list(part.autoLoadConfig)) do auto[i] = a and true or false end
+    m.auto = auto
+  end)
+  pcall(function()
+    local c = part.part.color
+    if c and tonumber(c.x) and c.x >= 0 then m.color = { c.x, c.y, c.z } end
+  end)
+  pcall(function() m.bought = tonumber(part.purchaseTime) end)
+  pcall(function() m.state = tonumber(part.maintenanceState) end)
+end
+
+local function vehicleModels(tvc, full)
   local models = {}
   for _, part in ipairs(list(tvc.vehicles)) do
-    models[#models + 1] = {
+    local m = {
       model = api.res.modelRep.getName(part.part.modelId),
       reversed = part.part.reversed and true or false,
     }
+    if full then vehicleDetails(part, m) end
+    models[#models + 1] = m
   end
   return models
+end
+
+local function vehicleConfigRec(tvc)
+  local cfg = { models = vehicleModels(tvc, true) }
+  pcall(function()
+    local g = {}
+    for i, n in ipairs(list(tvc.vehicleGroups)) do g[i] = tonumber(n) end
+    if #g > 0 then cfg.groups = g end
+  end)
+  pcall(function()
+    local mu = {}
+    for i, n in ipairs(list(tvc.muFileNames)) do mu[i] = tostring(n) end
+    if #mu > 0 then cfg.mu = mu end
+  end)
+  return cfg
+end
+
+-- Depot eines Fahrzeugs als Verweis, der auf jedem PC gleich ist: Datei und
+-- Position der Konstruktion, zu der das Depot gehört
+local function depotRef(depot)
+  if not depot or depot < 0 then return nil end
+  local ok, ref = pcall(function()
+    local con = api.engine.system.streetConnectorSystem.getConstructionEntityForDepot(depot)
+    local c = comp(con, "CONSTRUCTION")
+    if not c then return nil end
+    local tf = mat4ToList(c.transf)
+    local idx = 0
+    for i, d in ipairs(list(c.depots)) do if d == depot then idx = i end end
+    return { fileName = c.fileName, pos = { x = tf[13], y = tf[14], z = tf[15] }, index = idx }
+  end)
+  return ok and ref or nil
 end
 
 local function idSet(ids)
@@ -817,6 +1094,8 @@ function A.listVehicles()
         line = (tv.line and tv.line >= 0) and tv.line or nil,
         stop = tv.stopIndex or 0,
         name = nameC and nameC.name or nil,
+        -- nur Modelle und Richtung; die volle Konfiguration liefert
+        -- A.vehicleDetails für neue oder umgerüstete Fahrzeuge
         config = { models = vehicleModels(tv.transportVehicleConfig) },
         -- TransportVehiclePart.purchaseTime: "Game time when this part was
         -- purchased" – der Kaufzeitpunkt (Gleichtakt: dann kaufen alle)
@@ -835,37 +1114,148 @@ function A.listVehicles()
   return res
 end
 
--- Nächstes Depot (Konstruktion mit Depot) zur Position. Flughäfen und Häfen
--- sind groß und ihr Mittelpunkt liegt weit vom Hangar/Anleger: erst nah
--- suchen, dann weiter.
-local function findDepotIn(pos, r)
+-- Alles, was der Mitspieler für einen genauen Nachkauf braucht: volle
+-- Konfiguration, Verkehrsart und das Depot, in dem es steht
+function A.vehicleDetails(id)
+  local ok, res = pcall(function()
+    local tv = comp(id, "TRANSPORT_VEHICLE")
+    if not tv then return nil end
+    return {
+      config = vehicleConfigRec(tv.transportVehicleConfig),
+      carrier = tonumber(tv.carrier),
+      -- frisch gekauft steht das Fahrzeug im Depot (TransportVehicle.depot)
+      depot = depotRef(tv.depot),
+    }
+  end)
+  if not ok then note("vehicleDetails", false, res) end
+  return ok and res or nil
+end
+
+-- Passt das Depot zur Verkehrsart des Fahrzeugs? (VehicleDepot.carrier)
+local function depotFits(depot, carrier)
+  if carrier == nil then return true end
+  local d = comp(depot, "VEHICLE_DEPOT")
+  if not d then return true end
+  local ok, c = pcall(function() return tonumber(d.carrier) end)
+  return not ok or c == nil or c == carrier
+end
+
+-- Nächstes passendes Depot (Konstruktion mit Depot) zur Position. Flughäfen
+-- und Häfen sind groß und ihr Mittelpunkt liegt weit vom Hangar/Anleger:
+-- erst nah suchen, dann weiter.
+local function findDepotIn(pos, r, carrier)
   local best, bestD
   for _, id in ipairs(entitiesInArea({ x = pos.x, y = pos.y, r = r }, "CONSTRUCTION")) do
     local c = comp(id, "CONSTRUCTION")
     local depots = c and list(c.depots) or {}
-    if #depots > 0 then
-      local tf = mat4ToList(c.transf)
-      local d = math.sqrt(((tf[13] or 0) - pos.x) ^ 2 + ((tf[14] or 0) - pos.y) ^ 2)
-      if not bestD or d < bestD then best, bestD = depots[1], d end
+    for _, depot in ipairs(depots) do
+      if depotFits(depot, carrier) then
+        local tf = mat4ToList(c.transf)
+        local d = math.sqrt(((tf[13] or 0) - pos.x) ^ 2 + ((tf[14] or 0) - pos.y) ^ 2)
+        if not bestD or d < bestD then best, bestD = depot, d end
+        break
+      end
     end
   end
   return best
 end
 
-local function findDepot(pos)
-  return findDepotIn(pos, 300) or findDepotIn(pos, 1500)
+-- Depot für einen Kauf: erst über den Verweis des Absenders (gleiches Bauwerk),
+-- dann das nächste passende Depot zur Position
+local function findDepot(rec)
+  local ref = rec.depot
+  if type(ref) == "table" and ref.pos then
+    local con = findConstruction(ref.pos, ref.fileName)
+    local c = con and comp(con, "CONSTRUCTION")
+    if c then
+      local depots = list(c.depots)
+      local d = depots[tonumber(ref.index) or 1] or depots[1]
+      if d then return d end
+    end
+  end
+  local pos = (type(ref) == "table" and ref.pos) or rec.pos
+  if not pos then return nil end
+  return findDepotIn(pos, 300, rec.carrier) or findDepotIn(pos, 1500, rec.carrier)
 end
 
-local function makeVehicleConfig(config)
+local function cargoId(n)
+  if n == nil or n < 0 then return nil end
+  return n
+end
+
+-- Ladeeinstellung je Abteil: vom Absender; sonst eine je Abteil des Modells
+-- (ModelMetadata.TransportVehicle.compartments) mit Index 0 wie
+-- vehicle_util.makePart des Spiels
+local function loadConfigs(modelId, m)
+  local res = {}
+  if type(m.load) == "table" and #m.load > 0 then
+    for i, l in ipairs(m.load) do
+      local lc = api.type.LoadConfig.new()
+      lc.loadConfigIndex = tonumber(l[1]) or 0
+      local cid = cargoId(tonumber(l[2]))
+      if cid then lc.cargoTypeId = cid end
+      res[i] = lc
+    end
+    return res
+  end
+  local ok, n = pcall(function()
+    local md = api.res.modelRep.get(modelId).metadata.transportVehicle
+    return #list(md.compartments)
+  end)
+  for i = 1, (ok and n or 0) do
+    local lc = api.type.LoadConfig.new()
+    lc.loadConfigIndex = 0
+    res[i] = lc
+  end
+  return res
+end
+
+local function makeVehicleConfig(config, now)
   local cfg = api.type.TransportVehicleConfig.new()
   local parts = {}
   for i, m in ipairs(config.models or {}) do
     local part = api.type.TransportVehiclePart.new()
-    part.part.modelId = api.res.modelRep.find(m.model)
+    local modelId = api.res.modelRep.find(m.model)
+    if not modelId or modelId < 0 then error("Fahrzeugmodell fehlt: " .. tostring(m.model), 0) end
+    part.part.modelId = modelId
     part.part.reversed = m.reversed and true or false
+    local loads = loadConfigs(modelId, m)
+    local okL, errL = pcall(function() part.part.compartment2loadConfig = loads end)
+    if not okL then note("vehicleLoadConfig", false, errL) end
+    pcall(function()
+      local auto = {}
+      if type(m.auto) == "table" and #m.auto > 0 then
+        for k, a in ipairs(m.auto) do auto[k] = a and true or false end
+      else
+        for k = 1, #loads do auto[k] = true end
+      end
+      part.autoLoadConfig = auto
+    end)
+    if type(m.color) == "table" then
+      pcall(function() part.part.color = api.type.Vec3f.new(m.color[1], m.color[2], m.color[3]) end)
+    end
+    -- Kaufzeit des Absenders (so altert das Fahrzeug bei allen gleich);
+    -- sonst jetzt, wie HandleVehicleChanges des Spiels ("purchaseTime <= 0
+    -- get the current game time")
+    local bought = tonumber(m.bought)
+    if (not bought or bought <= 0) and now then bought = now end
+    if bought and bought > 0 then pcall(function() part.purchaseTime = math.floor(bought) end) end
+    pcall(function() part.maintenanceState = tonumber(m.state) or 1 end)
     parts[i] = part
   end
   cfg.vehicles = parts
+  -- vehicleGroups: "The sum of all entries must be the total of vehicles"
+  local groups, sum = {}, 0
+  for k, n in ipairs(config.groups or {}) do groups[k] = math.floor(tonumber(n) or 0); sum = sum + groups[k] end
+  if sum ~= #parts then
+    groups = {}
+    for k = 1, #parts do groups[k] = 1 end
+  end
+  local okG, errG = pcall(function() cfg.vehicleGroups = groups end)
+  if not okG then note("vehicleGroups", false, errG) end
+  if type(config.mu) == "table" and #config.mu > 0 then
+    pcall(function() cfg.muFileNames = config.mu end)
+  end
   return cfg
 end
 
@@ -879,27 +1269,43 @@ end
 
 function A.buyVehicle(rec, cb)
   local ok, err = pcall(function()
-    local depot = findDepot(rec.pos)
-    if not depot then return cb(false) end
-    local cmd = api.cmd.makeVehicleBuyCmd(player(), depot, makeVehicleConfig(rec.config))
+    local depot = findDepot(rec)
+    if not depot then
+      local p = (type(rec.depot) == "table" and rec.depot.pos) or rec.pos or { x = 0, y = 0 }
+      return cb(false, nil, string.format("kein passendes Depot bei %.0f/%.0f%s", p.x or 0, p.y or 0,
+        type(rec.depot) == "table" and (" (" .. tostring(rec.depot.fileName) .. ")") or ""))
+    end
+    local nowMs = A.getGameTimeMs and A.getGameTimeMs() or nil
+    local cmd = api.cmd.makeVehicleBuyCmd(player(), depot, makeVehicleConfig(rec.config, nowMs))
     -- ohne Rückruf (Simulationsschritt) gibt es kein Ergebnis: das neue
     -- Fahrzeug ist dann das, das vorher noch nicht da war
     local before = idSet(myEntities("TRANSPORT_VEHICLE"))
     send(cmd, function(res, success, _, unconfirmed)
       local vid = success and res and res.resultVehicleEntity or nil
       if unconfirmed then vid = newEntity(before, myEntities("TRANSPORT_VEHICLE")) end
+      if vid and vid < 0 then vid = nil end
       if vid and rec.name then
         pcall(function() api.cmd.sendCommand(api.cmd.makeEntitySetNameCmd(vid, rec.name)) end)
       end
-      cb(success and vid ~= nil, vid)
+      local why = nil
+      if not success then
+        local money = A.getMoney and A.getMoney() or nil
+        why = "vom Spiel abgelehnt (Depot " .. tostring(depot) ..
+          (money and string.format(", Kasse %.0f", money) or "") .. ")"
+      elseif not vid then
+        why = "kein neues Fahrzeug gefunden"
+      end
+      cb(success and vid ~= nil, vid, why)
     end)
   end)
   note("buyVehicle", ok, err)
-  if not ok then cb(false) end
+  if not ok then cb(false, nil, tostring(err)) end
 end
 
 function A.replaceVehicle(id, config, cb)
-  simpleCmd("replaceVehicle", function() return api.cmd.makeVehicleReplaceCmd(id, makeVehicleConfig(config)) end, cb)
+  simpleCmd("replaceVehicle", function()
+    return api.cmd.makeVehicleReplaceCmd(id, makeVehicleConfig(config, A.getGameTimeMs and A.getGameTimeMs() or nil))
+  end, cb)
 end
 
 function A.sellVehicle(id, cb)
@@ -920,12 +1326,24 @@ end
 -- Linien --------------------------------------------------------------------------
 
 -- Position einer Station: Transformation der Konstruktion, zu der sie gehört
+-- Haltestellen am Straßenrand sind Kanten-Objekte ohne eigene Konstruktion
+-- (Proposal.EdgeObject.category 0 = stop): dann gilt die Lage des Objekts
+-- (EdgeObject.transf, "Position of the object in world coordinates").
+-- OFFEN: dass die Station dieselbe Entität wie das Kanten-Objekt ist, sagt die
+-- Referenz nicht ausdrücklich.
 local function stationPos(stationEntity)
-  local con = api.engine.system.streetConnectorSystem.getConstructionEntityForStation(stationEntity)
-  local c = comp(con, "CONSTRUCTION")
-  if not c then return nil end
-  local tf = mat4ToList(c.transf)
-  return { x = tf[13], y = tf[14], z = tf[15] }
+  local okC, con = pcall(api.engine.system.streetConnectorSystem.getConstructionEntityForStation, stationEntity)
+  local c = okC and type(con) == "number" and con >= 0 and comp(con, "CONSTRUCTION") or nil
+  if c then
+    local tf = mat4ToList(c.transf)
+    return { x = tf[13], y = tf[14], z = tf[15] }
+  end
+  local eo = comp(stationEntity, "EDGE_OBJECT")
+  if eo then
+    local tf = mat4ToList(eo.transf)
+    if tf[13] then return { x = tf[13], y = tf[14], z = tf[15] } end
+  end
+  return nil
 end
 
 function A.listLines()
@@ -956,20 +1374,32 @@ function A.listLines()
 end
 
 local function stopFor(s)
-  for _, st in ipairs(entitiesInArea({ x = s.pos.x, y = s.pos.y, r = 60 }, "STATION")) do
-    local p = stationPos(st)
-    if p and math.abs(p.x - s.pos.x) + math.abs(p.y - s.pos.y) < 3 then
-      local group = api.engine.system.stationGroupSystem.getStationGroup(st)
-      local sg = comp(group, "STATION_GROUP")
-      for idx, member in ipairs(sg and list(sg.stations) or {}) do
-        if member == st then
-          local stop = api.type.Line.Stop.new()
-          stop.stationGroup = group
-          stop.station = idx - 1
-          stop.terminal = s.terminal or 0
-          return stop
-        end
-      end
+  local candidates = entitiesInArea({ x = s.pos.x, y = s.pos.y, r = 60 }, "STATION")
+  -- ob die Suche im Umkreis Haltestellen am Straßenrand findet, ist offen:
+  -- notfalls alle Stationen durchgehen
+  local all = false
+  local function scan(list_)
+    for _, st in ipairs(list_) do
+      local p = stationPos(st)
+      if p and math.abs(p.x - s.pos.x) + math.abs(p.y - s.pos.y) < 3 then return st end
+    end
+  end
+  local found = scan(candidates)
+  if not found then
+    all = true
+    found = scan(entitiesInArea({ x = 0, y = 0, r = WORLD_R }, "STATION"))
+  end
+  if not found then return nil end
+  if all then note("stopForAll", true) end
+  local group = api.engine.system.stationGroupSystem.getStationGroup(found)
+  local sg = comp(group, "STATION_GROUP")
+  for idx, member in ipairs(sg and list(sg.stations) or {}) do
+    if member == found then
+      local stop = api.type.Line.Stop.new()
+      stop.stationGroup = group
+      stop.station = idx - 1
+      stop.terminal = s.terminal or 0
+      return stop
     end
   end
   return nil
@@ -980,7 +1410,9 @@ local function makeLine(rec)
   local stops = {}
   for i, s in ipairs(rec.stops or {}) do
     local stop = stopFor(s)
-    if not stop then error("Haltestelle nicht gefunden bei " .. s.pos.x .. "/" .. s.pos.y) end
+    if not stop then
+      error(string.format("Haltestelle %d nicht gefunden bei %.0f/%.0f", i, s.pos.x or 0, s.pos.y or 0), 0)
+    end
     stops[i] = stop
   end
   line.stops = stops
@@ -1004,11 +1436,11 @@ function A.createLine(rec, cb)
     send(cmd, function(res, success, _, unconfirmed)
       local lid = success and res and res.resultEntity or nil
       if unconfirmed then lid = newEntity(before, lines()) end
-      cb(success and (lid ~= nil or not unconfirmed), lid)
+      cb(success and (lid ~= nil or not unconfirmed), lid, (not success) and "vom Spiel abgelehnt" or nil)
     end)
   end)
   note("createLine", ok, err)
-  if not ok then cb(false) end
+  if not ok then cb(false, nil, tostring(err)) end
 end
 
 function A.updateLine(id, rec, cb)

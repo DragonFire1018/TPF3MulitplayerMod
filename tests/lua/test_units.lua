@@ -74,6 +74,46 @@ test("Gleisbau wird erkannt und auf anderem Rechner nachgebaut", function()
   truthy(ib:scanArea(Infra.opArea(op)) == nil, "B darf die Fremd-Kante nicht erneut senden")
 end)
 
+test("Einmündung in eine Stadtstraße: die geteilte Stadtstraße geht mit", function()
+  local a, b = twoWorlds()
+  for _, w in ipairs({ a, b }) do
+    local id = w:addEdge({ x = 0, y = 0, z = 0 }, { x = 200, y = 0, z = 0 }, "STREET", { template = "town.lua" })
+    w.edges[id].owned = false
+  end
+  local ia, ib = Infra.new(a:api()), Infra.new(b:api())
+  ia:fullScan(); ib:fullScan()
+  -- der Spieler baut bei A eine Straße, die die Stadtstraße bei x=100 teilt
+  for id, e in pairs(a.edges) do if e.owned == false then a.edges[id] = nil end end
+  for _, seg in ipairs({ { 0, 100 }, { 100, 200 } }) do
+    local id = a:addEdge({ x = seg[1], y = 0, z = 0 }, { x = seg[2], y = 0, z = 0 }, "STREET", { template = "town.lua" })
+    a.edges[id].owned = false
+  end
+  a:addEdge({ x = 100, y = 0, z = 0 }, { x = 100, y = 100, z = 0 }, "STREET", { template = "town.lua" })
+  local area = { x = 100, y = 50, r = 300 }
+  local op = ia:scanArea(area, false, true)
+  truthy(op and #op.edgesAdd == 3 and #op.edgesRemove == 1,
+    "erwartet: 3 neue Kanten (1 eigene, 2 Stadt), 1 entfernte Stadtkante; ist: " ..
+    (op and (#op.edgesAdd .. "/" .. #op.edgesRemove) or "nil"))
+  local town = 0
+  for _, e in ipairs(op.edgesAdd) do if e.town then town = town + 1 end end
+  truthy(town == 2, "zwei Stadtkanten als town markiert")
+  b:api().applyBuild(op, function() end); flush(b)
+  ib:scanArea(Infra.opArea(op), true)
+  eq(b:summary().edges, a:summary().edges)
+  local unowned = 0
+  for _, e in pairs(b.edges) do if e.owned == false then unowned = unowned + 1 end end
+  truthy(unowned == 2, "Stadtstraße bleibt beim Mitspieler ohne Besitzer")
+  truthy(ib:scanArea(area, false, true) == nil, "kein Echo beim Mitspieler")
+end)
+
+test("Stadtwachstum ohne eigene Bauaktion wird nicht gesendet", function()
+  local a = twoWorlds()
+  local ia = Infra.new(a:api()); ia:fullScan()
+  local id = a:addEdge({ x = 0, y = 500, z = 0 }, { x = 100, y = 500, z = 0 }, "STREET", { template = "town.lua" })
+  a.edges[id].owned = false
+  truthy(ia:scanArea({ x = 50, y = 500, r = 300 }, false) == nil, "Sicherheits-Scan sendet Stadtstraßen nicht")
+end)
+
 test("Anschluss an bestehenden Knoten (Snapping) und Abriss", function()
   local a, b = twoWorlds()
   local ia, ib = Infra.new(a:api()), Infra.new(b:api())

@@ -28,7 +28,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.18"
+Session.VERSION = "0.5.19"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -583,7 +583,7 @@ function Session:checkTerrainSync(now)
   self:requestResync("Gelände")
 end
 
-function Session:captureLocal(now, force)
+function Session:captureLocal(now, force, buildsOnly)
   if not self:isActive() then return end
   -- 1) Bereiche nach Bauaktionen
   local keep = {}
@@ -592,13 +592,15 @@ function Session:captureLocal(now, force)
     -- nur nicht, während gerade eine Fremd-Aktion ausgeführt wird (wartende
     -- Fremd-Aktionen ändern die Welt noch nicht)
     if now - d.at >= delay and (force or not self.current) then
-      local op = self.infra:scanArea(d.area, false)
+      local op = self.infra:scanArea(d.area, false, true)
       if op then self:sendOp("build", op, d.gtm) end
     else
       keep[#keep + 1] = d
     end
   end
   self.dirtyAreas = keep
+
+  if buildsOnly then return end
 
   -- 2) Fahrzeuge/Linien (1x pro Sekunde, nicht während Fremd-Operationen)
   if (force or not self:busy()) and (force or self:every("fleet", self.stepOn and 0.25 or 1.0, now)) then
@@ -1191,8 +1193,13 @@ function Session:stepTick(now)
   self:sendStepTrace(now)
   local s = self.step
   if not s then
-    -- Abgleich läuft oder die Runden haben noch nicht begonnen
-    self:captureLocal(now)
+    -- Abgleich läuft oder die Runden haben noch nicht begonnen. Nur echte
+    -- Bauaktionen erfassen: Sicherheits-Scan und Fuhrpark-Vergleich liefen
+    -- hier gegen den Stand vom Sitzungsstart, der direkt nach dem Laden noch
+    -- unvollständig sein kann – im Spiel (0.5.18) schickten beide Rechner
+    -- nach jedem Neuabgleich einen schon vorhandenen Bahnhof erneut. Beim
+    -- Rundenstart wird ohnehin neu eingelesen.
+    self:captureLocal(now, false, true)
     return
   end
   if s.progressDone ~= s.done or not s.progressAt then

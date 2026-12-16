@@ -63,7 +63,8 @@ end
 
 -- Netzwerk-Darstellung (ohne lokale ID)
 local function edgeNet(e)
-  return { p0 = e.p0, p1 = e.p1, t0 = e.t0, t1 = e.t1, kind = e.kind, data = e.data }
+  return { p0 = e.p0, p1 = e.p1, t0 = e.t0, t1 = e.t1, kind = e.kind, data = e.data,
+    lanes = e.lanes, dist = e.dist, locked = e.locked, town = (e.owned == false) or nil }
 end
 
 local function conNet(c)
@@ -77,6 +78,12 @@ function Infra.new(api, log)
   self.edges = {}    -- lokale ID -> { rec, sig }
   self.cons = {}
   self.objects = {}  -- Objekt-Schlüssel -> { rec, sig }
+  -- Kanten, die keinem Spieler gehören (Stadtstraßen). Sie werden nicht für
+  -- sich übertragen (Städte wachsen bei allen gleich), aber ein Bau des
+  -- Spielers teilt sie (Kreuzung, Einmündung) oder ersetzt sie. Diese
+  -- Änderungen gehen mit der Bauaktion mit – ohne sie lehnte das Spiel des
+  -- Mitspielers den Bau ab. Nicht im Fingerabdruck.
+  self.town = {}     -- lokale ID -> { rec, sig }
   self.scanned = false
   return self
 end
@@ -89,14 +96,23 @@ function Infra:storeEdge(e)
   end
 end
 
+function Infra:storeTown(e)
+  self.town[e.id] = { rec = e, sig = edgeSig(e) }
+  -- Haltestellen und andere Objekte des Spielers auf Stadtstraßen
+  for _, o in ipairs(e.objects or {}) do
+    local n = normObject(e, o)
+    self.objects[objectKey(n)] = { rec = n, sig = objectSig(n) }
+  end
+end
+
 function Infra:storeCon(c) self.cons[c.id] = { rec = c, sig = conSig(c) } end
 
 -- Komplettes Einlesen beim Sitzungsstart (still, ohne zu senden).
 function Infra:fullScan()
-  self.edges, self.cons, self.objects = {}, {}, {}
+  self.edges, self.cons, self.objects, self.town = {}, {}, {}, {}
   local world = { x = 0, y = 0, r = 1e9 }
   for _, e in ipairs(self.api.getEdgesInArea(world) or {}) do
-    if e.owned ~= false then self:storeEdge(e) end
+    if e.owned ~= false then self:storeEdge(e) else self:storeTown(e) end
   end
   for _, c in ipairs(self.api.getConstructionsInArea(world) or {}) do
     if c.owned ~= false then self:storeCon(c) end
@@ -118,9 +134,12 @@ end
 
 -- Bereich neu einlesen. Gibt eine Bau-Operation (oder nil) zurück.
 -- silent=true: nur Cache aktualisieren (z.B. nach Anwenden einer Fremd-Operation).
-function Infra:scanArea(area, silent)
+-- byBuild=true: Bereich einer eigenen Bauaktion – dann gehen auch geteilte oder
+-- entfernte Stadtstraßen mit (siehe Infra.town).
+function Infra:scanArea(area, silent, byBuild)
   local api = self.api
   local op = emptyOp()
+  local townNow = {}         -- Stadtstraßen jetzt im Bereich
 
   -- Kanten ------------------------------------------------------------------
   local seen = {}
@@ -128,7 +147,14 @@ function Infra:scanArea(area, silent)
   local addedKeys = {}       -- neu hinzugekommene Kanten (ihre Objekte gehen mit)
   local nowObjects = {}
   for _, e in ipairs(api.getEdgesInArea(area) or {}) do
-    if e.owned ~= false then
+    if e.owned == false then
+      townNow[#townNow + 1] = e
+      scannedKeys[edgeKey(e.p0, e.p1)] = true
+      for _, o in ipairs(e.objects or {}) do
+        local n = normObject(e, o)
+        nowObjects[objectKey(n)] = n
+      end
+    else
       seen[e.id] = true
       local key = edgeKey(e.p0, e.p1)
       scannedKeys[key] = true
@@ -162,7 +188,55 @@ function Infra:scanArea(area, silent)
     end
   end
 
-  -- Kanten-Objekte (Signale, Wegpunkte …) -------------------------------------
+  -- Stadtstraßen, die eine eigene Bauaktion geteilt, ersetzt oder entfernt hat.
+  -- Neue Stadtkanten gehen nur mit, wenn sie an einem Punkt der Bauaktion
+  -- liegen (neue eigene Kante oder entfernte Stadtkante) – so bleibt
+  -- gleichzeitiges Stadtwachstum außen vor (das passiert beim Mitspieler
+  -- ohnehin gleich; doppelt Gebautes überspringt der Empfänger).
+  local townSeen = {}
+  local touch = {}
+  local function pk(p) return table.concat(util.rvec(p), ",") end
+  for _, e in ipairs(op.edgesAdd) do touch[pk(e.p0)] = true; touch[pk(e.p1)] = true end
+  local townRemoved = {}
+  for _, e in ipairs(townNow) do townSeen[e.id] = true end
+  for id, entry in pairs(self.town) do
+    if not townSeen[id] and (util.inCircle(entry.rec.p0, area) or util.inCircle(entry.rec.p1, area)
+        or util.inCircle(midpoint(entry.rec), area)) and not api.entityExists(id) then
+      townRemoved[#townRemoved + 1] = entry.rec
+      self.town[id] = nil
+    end
+  end
+  for _, r in ipairs(townRemoved) do touch[pk(r.p0)] = true; touch[pk(r.p1)] = true end
+  local townOps = 0
+  for _, e in ipairs(townNow) do
+    local old = self.town[e.id]
+    local sig = edgeSig(e)
+    if byBuild then
+      local key = edgeKey(e.p0, e.p1)
+      if not old and (touch[pk(e.p0)] or touch[pk(e.p1)]) then
+        op.edgesAdd[#op.edgesAdd + 1] = edgeNet(e)
+        addedKeys[key] = true
+        townOps = townOps + 1
+      elseif old and old.sig ~= sig then
+        -- Ausbau einer Stadtstraße durch den Spieler
+        op.edgesRemove[#op.edgesRemove + 1] = { p0 = old.rec.p0, p1 = old.rec.p1, kind = old.rec.kind }
+        op.edgesAdd[#op.edgesAdd + 1] = edgeNet(e)
+        addedKeys[key] = true
+        townOps = townOps + 1
+      end
+    end
+    self.town[e.id] = { rec = e, sig = sig }
+  end
+  for _, r in ipairs(townRemoved) do
+    removedKeys[edgeKey(r.p0, r.p1)] = true
+    if byBuild then
+      op.edgesRemove[#op.edgesRemove + 1] = { p0 = r.p0, p1 = r.p1, kind = r.kind }
+      townOps = townOps + 1
+    end
+  end
+  if townOps > 0 then self.log(string.format("Bauaktion ändert %d Stadtstraßen-Kante(n) – gehen mit", townOps)) end
+
+  -- Kanten-Objekte (Signale, Wegpunkte, Haltestellen …) ------------------------
   for key, o in pairs(nowObjects) do
     local old = self.objects[key]
     local sig = objectSig(o)

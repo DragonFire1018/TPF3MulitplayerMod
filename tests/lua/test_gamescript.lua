@@ -403,6 +403,148 @@ check(res == false and tostring(resErr):find("depot/x.con(a)", 1, true) ~= nil
   and not tostring(resErr):find("stack traceback", 1, true),
   "Fehlermeldung nennt Bauwerk und Parameter, ohne Stacktrace: " .. tostring(resErr))
 
+-- 0.5.19: Bauwerk + angeschlossene Gleise in einer Aktion. Das Spiel lehnt den
+-- gemeinsamen Vorschlag ab (Anschlussknoten doppelt); dann erst Bauwerke,
+-- danach Kanten – und die Ablehnung nennt den Grund aus resultProposalData.
+-- frischer Adapter: oben wurde "Rückruf verboten" erkannt und gemerkt
+local G19 = freshApi()
+local sentBuilds = {}
+api.cmd.makeWorldBuildProposalCmd = function(proposal, ctx)
+  return { kind = "build", proposal = proposal }
+end
+api.cmd.sendCommand = function(c, cb)
+  if c.kind ~= "build" then if cb then cb({}, true) end; return end
+  local p = c.proposal
+  local nCons = #(p.constructionsToAdd or {})
+  local nEdges = #(p.streetProposal.edgesToAdd or {})
+  sentBuilds[#sentBuilds + 1] = { cons = nCons, edges = nEdges }
+  if nCons > 0 and nEdges > 0 then
+    return cb({ resultProposalData = { errorState = { critical = true, messages = { "Knoten doppelt" }, warnings = {} },
+      collisionInfo = { collisionEntities = { { entity = 99 } } } } }, false)
+  end
+  cb({}, true)
+end
+res, resErr = nil, nil
+G19.applyBuild({ consAdd = { { fileName = "station/rail/modular_station.con", transf = tf, pos = { x = 50, y = 60, z = 0 },
+  params = { length = 2 } } }, edgesAdd = { street(0, 100) } }, function(ok, e) res, resErr = ok, e end)
+check(res == true and #sentBuilds == 3 and sentBuilds[2].cons == 1 and sentBuilds[2].edges == 0
+  and sentBuilds[3].cons == 0 and sentBuilds[3].edges == 1 and tostring(resErr):find("zwei Schritten", 1, true),
+  "abgelehnter Bau mit Bauwerk und Kanten: in zwei Schritten nachgebaut (" .. tostring(resErr) .. ")")
+api.cmd.sendCommand = function(c, cb)
+  if c.kind ~= "build" then if cb then cb({}, true) end; return end
+  cb({ resultProposalData = { errorState = { critical = true, messages = { "Zu steil" }, warnings = {} },
+    collisionInfo = { collisionEntities = { { entity = 99 } } } } }, false)
+end
+res, resErr = nil, nil
+G19.applyBuild({ edgesAdd = { street(0, 100) } }, function(ok, e) res, resErr = ok, e end)
+check(res == false and tostring(resErr):find("Zu steil", 1, true) and tostring(resErr):find("1 Kollision", 1, true)
+  and tostring(resErr):find("kritisch", 1, true),
+  "Ablehnung nennt Meldung und Kollision des Spiels: " .. tostring(resErr))
+api.cmd.sendCommand = origSend
+
+-- Spuren, Gleisabstand, Bauschutz und Stadtstraße (ohne Besitzer)
+-- (eigene Vorlage: die von oben liegt schon im Zwischenspeicher des Adapters)
+api.res.streetTemplateRep.find = function(n)
+  return ({ ["street/standard.lua"] = 7, ["street/lanes.lua"] = 8 })[n] or -1
+end
+api.res.streetTemplateRep.get = function(i)
+  assert(i == 8)
+  return { roadType = 0, laneConfigs = { { speed = 10, width = 3, forward = true }, { speed = 10, width = 3, forward = true } },
+    streetStyle = "style/std" }
+end
+local gotSeg
+api.cmd.makeWorldBuildProposalCmd = function(proposal)
+  gotSeg = proposal.streetProposal.edgesToAdd[1]
+  return { kind = "build", proposal = proposal }
+end
+local e1 = street(0, 100)
+e1.data.template = "street/lanes.lua"
+e1.lanes = { { speed = 20, width = 3, forward = true, offset = -2, modes = { 2 } },
+  { speed = 20, width = 3, forward = false, offset = 2, modes = { 2 } } }
+e1.dist, e1.locked, e1.town = 5, true, true
+res, resErr = nil, nil
+G19.applyBuild({ edgesAdd = { e1 } }, function(ok, e) res, resErr = ok, e end)
+local lanes = gotSeg and gotSeg.comp.laneConfigs
+check(res == true and lanes and lanes[1].speed == 20 and lanes[2].forward == false and lanes[2].transportModes[2] == true
+  and gotSeg.comp.distance == 5 and gotSeg.comp.roadDevelopmentLocked == true and gotSeg.playerOwned.player == nil,
+  "Kante mit Spuren, Gleisabstand und Bauschutz des Absenders; Stadtstraße ohne Besitzer" .. (resErr and (" – " .. resErr) or ""))
+res = nil
+G19.applyBuild({ edgesAdd = { street(0, 100) } }, function(ok, e) res, resErr = ok, e end)
+check(res == true and gotSeg.playerOwned.player == 7, "eigene Kante gehört dem Spieler")
+
+-- Fahrzeugkauf: vollständige Konfiguration, Depot über den Verweis des Absenders
+-- bzw. das nächste Depot der passenden Verkehrsart
+local ents2 = {
+  [500] = { CONSTRUCTION = { fileName = "depot/train.con", transf = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 100, 100, 0, 1 }, depots = { 501 } } },
+  [501] = { VEHICLE_DEPOT = { carrier = 1 } },
+  [600] = { CONSTRUCTION = { fileName = "depot/road.con", transf = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 105, 100, 0, 1 }, depots = { 601 } } },
+  [601] = { VEHICLE_DEPOT = { carrier = 0 } },
+}
+local origGet2 = api.engine.getComponent
+api.engine.getComponent = function(id, typ)
+  if ents2[id] and ents2[id][typ] then return ents2[id][typ] end
+  return origGet2(id, typ)
+end
+api.engine.util.octree = { findEntitiesInCircle = function(c, r, typ)
+  if typ == "CONSTRUCTION" then return { 600, 500 } end
+  return {}
+end }
+api.type.TransportVehicleConfig = { new = function() return {} end }
+api.type.TransportVehiclePart = { new = function() return { part = {} } end }
+api.type.LoadConfig = { new = function() return {} end }
+api.res.modelRep = { find = function(n) return ({ ["loco.mdl"] = 11, ["wagon.mdl"] = 12 })[n] or -1 end,
+  get = function(id) return { metadata = { transportVehicle = { compartments = { {}, {} } } } } end }
+local boughtAt, boughtCfg
+api.cmd.makeVehicleBuyCmd = function(pl, depot, cfg) boughtAt, boughtCfg = depot, cfg; return { kind = "buy" } end
+api.cmd.makeEntitySetNameCmd = function() return { kind = "name" } end
+api.cmd.sendCommand = function(c, cb) if cb then cb(c.kind == "buy" and { resultVehicleEntity = 77 } or {}, true) end end
+local vok, vid, vwhy
+G19.buyVehicle({ pos = { x = 104, y = 100 }, carrier = 1, config = {
+  models = { { model = "loco.mdl", reversed = false, load = { { 0, -1 } }, auto = { true }, bought = 5000, color = { 1, 0, 0 } },
+    { model = "wagon.mdl", reversed = true } },
+  groups = { 3 } } }, function(ok, id, why) vok, vid, vwhy = ok, id, why end)
+local parts = boughtCfg and boughtCfg.vehicles
+check(vok == true and vid == 77 and boughtAt == 501 and parts and #parts == 2
+  and #parts[1].part.compartment2loadConfig == 1 and parts[1].purchaseTime == 5000 and parts[1].part.color[1] == 1
+  and #parts[2].part.compartment2loadConfig == 2 and parts[2].part.reversed == true and parts[2].autoLoadConfig[2] == true
+  and parts[2].maintenanceState == 1 and #boughtCfg.vehicleGroups == 2,
+  "Zug: Depot der Bahn (nicht das nähere Straßendepot), Ladung, Farbe, Kaufzeit, Gruppen ergeben die Teile" ..
+  (vwhy and (" – " .. vwhy) or ""))
+boughtAt = nil
+G19.buyVehicle({ pos = { x = 0, y = 0 }, carrier = 0, depot = { fileName = "depot/road.con", pos = { x = 105, y = 100 }, index = 1 },
+  config = { models = { { model = "loco.mdl" } } } }, function(ok, id, why) vok, vid, vwhy = ok, id, why end)
+check(vok == true and boughtAt == 601, "Depot über den Verweis des Absenders (Bauwerk und Position)")
+api.engine.util.octree = { findEntitiesInCircle = function() return {} end }
+G19.buyVehicle({ pos = { x = 900, y = 900 }, carrier = 2, config = { models = { { model = "loco.mdl" } } } },
+  function(ok, id, why) vok, vid, vwhy = ok, id, why end)
+check(vok == false and tostring(vwhy):find("kein passendes Depot bei 900/900", 1, true), "fehlendes Depot wird mit Ort gemeldet: " .. tostring(vwhy))
+api.engine.util.octree = { findEntitiesInCircle = function(c, r, typ)
+  if typ == "CONSTRUCTION" then return { 600, 500 } end
+  return {}
+end }
+api.cmd.sendCommand = function(c, cb) if cb then cb({}, false) end end
+G19.buyVehicle({ pos = { x = 104, y = 100 }, carrier = 1, config = { models = { { model = "loco.mdl" } } } },
+  function(ok, id, why) vok, vid, vwhy = ok, id, why end)
+check(vok == false and tostring(vwhy):find("vom Spiel abgelehnt", 1, true) and tostring(vwhy):find("Kasse", 1, true),
+  "abgelehnter Kauf nennt Depot und Kasse: " .. tostring(vwhy))
+-- Absender: volle Konfiguration und Depot-Verweis eines frisch gekauften Zugs
+ents2[700] = { TRANSPORT_VEHICLE = { carrier = 1, depot = 501, transportVehicleConfig = {
+  vehicles = { { part = { modelId = 11, reversed = false, compartment2loadConfig = { { loadConfigIndex = 1, cargoTypeId = 4 } },
+    color = { x = -1, y = 0, z = 0 } }, purchaseTime = 7000, maintenanceState = 1, autoLoadConfig = { false } } },
+  vehicleGroups = { 1 }, muFileNames = {} } } }
+api.engine.system.streetConnectorSystem = { getConstructionEntityForDepot = function(d) return d == 501 and 500 or -1 end }
+api.res.modelRep.getName = function(id) return id == 11 and "loco.mdl" or "?" end
+local det = G19.vehicleDetails(700)
+check(det and det.carrier == 1 and det.depot and det.depot.fileName == "depot/train.con" and det.depot.pos.x == 100
+  and det.config.models[1].model == "loco.mdl" and det.config.models[1].load[1][1] == 1 and det.config.models[1].load[1][2] == 4
+  and det.config.models[1].auto[1] == false and det.config.models[1].color == nil and det.config.models[1].bought == 7000
+  and det.config.groups[1] == 1,
+  "Absender liest volle Konfiguration, Verkehrsart und Depot des neuen Fahrzeugs")
+api.engine.system.streetConnectorSystem = nil
+api.cmd.sendCommand = origSend
+api.engine.getComponent = origGet2
+api.engine.util.octree = nil
+
 pushes = {}
 script.guiHandleEvent({}, stateRO, {}, "", "lanmp_ui", "diagnose", nil)
 check(pushes[1] and pushes[1].name == "lanmpDiag" and type(pushes[1].param) == "table",
