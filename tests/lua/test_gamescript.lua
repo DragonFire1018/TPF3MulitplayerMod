@@ -508,9 +508,9 @@ e1.dist, e1.locked, e1.town = 5, true, true
 res, resErr = nil, nil
 G19.applyBuild({ edgesAdd = { e1 } }, function(ok, e) res, resErr = ok, e end)
 local lanes = gotSeg and gotSeg.comp.laneConfigs
-check(res == true and lanes and lanes[1].speed == 20 and lanes[2].forward == false and lanes[2].transportModes[2] == true
+check(res == true and lanes and lanes[1].speed == 10 and lanes[2].forward == true and lanes[2].transportModes == nil
   and gotSeg.comp.distance == 5 and gotSeg.comp.roadDevelopmentLocked == true and gotSeg.playerOwned.player == nil,
-  "Kante mit Spuren, Gleisabstand und Bauschutz des Absenders; Stadtstraße ohne Besitzer" .. (resErr and (" – " .. resErr) or ""))
+  "Kante mit Spuren der Vorlage (nicht des Absenders), Gleisabstand und Bauschutz; Stadtstraße ohne Besitzer" .. (resErr and (" – " .. resErr) or ""))
 res = nil
 G19.applyBuild({ edgesAdd = { street(0, 100) } }, function(ok, e) res, resErr = ok, e end)
 check(res == true and gotSeg.playerOwned.player == 7, "eigene Kante gehört dem Spieler")

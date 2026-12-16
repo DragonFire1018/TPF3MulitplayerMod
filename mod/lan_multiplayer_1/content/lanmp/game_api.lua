@@ -529,36 +529,11 @@ local function makeSegment(e, entityId, node0, node1)
   c.roadType = tmpl.roadType
   local okLanes, errLanes = pcall(function() c.laneConfigs = tmpl.laneConfigs end)
   if not okLanes then error("Fahrspuren der Vorlage " .. e.data.template .. " nicht übernehmbar: " .. tostring(errLanes), 0) end
-  -- Spuren des Absenders (Einbahn, Tempo, Oberleitung über ELECTRIC_TRAIN …)
-  -- auf die Spuren der neuen Kante legen. Die Referenz kennt keinen
-  -- Konstruktor für LaneConfig: geändert werden deshalb die Spuren, die die
-  -- Kante gerade aus der Vorlage bekommen hat (gleiche Anzahl vorausgesetzt),
-  -- und die Liste wird zurückgeschrieben. Die Vorlage selbst bleibt unberührt.
-  -- OFFEN: ob das Spiel die Spuren beim Bauen ohnehin aus der Vorlage nimmt.
-  if type(e.lanes) == "table" and #e.lanes > 0 then
-    local okL, errL = pcall(function()
-      local lanes = list(c.laneConfigs)
-      if #lanes ~= #e.lanes then return end
-      for i, l in ipairs(e.lanes) do
-        local lc = lanes[i]
-        if tonumber(l.speed) then lc.speed = tonumber(l.speed) end
-        if tonumber(l.width) then lc.width = tonumber(l.width) end
-        if tonumber(l.height) then lc.height = tonumber(l.height) end
-        if tonumber(l.offset) then lc.offset = tonumber(l.offset) end
-        lc.forward = l.forward and true or false
-        if type(l.modes) == "table" and #l.modes > 0 then
-          local modes = {}
-          for _, m in ipairs(l.modes) do modes[m] = true end
-          lc.transportModes = modes
-        end
-      end
-      c.laneConfigs = lanes
-    end)
-    if not okL then
-      note("edgeLanes", false, errL)
-      pcall(function() c.laneConfigs = tmpl.laneConfigs end)
-    end
-  end
+  -- Die Spuren kommen nur aus der Vorlage. Bis 0.5.20 wurden die Spuren des
+  -- Absenders (Tempo, Richtung, Verkehrsarten) darübergelegt; die
+  -- Verkehrsarten (transportModes, ab Index 0) kamen dabei verschoben an, das
+  -- Spiel meldete "Sidewalk in inner lane" und stürzte später ab
+  -- ("person0 == person1" im TransportNetworkSystem).
   if tonumber(e.dist) then pcall(function() c.distance = tonumber(e.dist) end) end
   if e.locked then pcall(function() c.roadDevelopmentLocked = true end) end
   if type(e.data.deco) == "table" then
@@ -1007,7 +982,13 @@ local function sendBuild(op, cb)
       -- nur die erste Zeile des Fehlers (ohne Stacktrace)
       errors[#errors + 1] = cm .. "/" .. mode .. ": " .. tostring(cmd):match("^[^\n]*")
       if #errors == 1 then errors[1] = "(" .. info .. ") " .. errors[1] end
-      return attempt(k + 1)
+      -- Scheitert schon das Erstellen, liegt es nicht an der Nummerierung
+      -- (die prüft das Spiel erst beim Ausführen): gleich den nächsten
+      -- Kontext versuchen. Jeder Versuch kann das Spiel spürbar anhalten.
+      for n = k + 1, #combos do
+        if combos[n][1] ~= cm then return attempt(n) end
+      end
+      return attempt(#combos + 1)
     end
     send(cmd, function(res, success)
       if success then
