@@ -64,6 +64,7 @@ COLORS = [
 POS_TOLERANCE = 0.5          # m je Objekt (Fließkomma beim Übertragen)
 VEHICLE_DRIFT_LIMIT = 400.0  # m durchschnittliche Abweichung der Fahrzeugpositionen
 MISMATCH_LIMIT = 2           # so oft hintereinander, bevor neu synchronisiert wird
+REPAIR_DELAY = 8.0           # s: Abgleich nach einem Bau, den ein Mitspieler nicht anwenden konnte (None: aus)
 
 # Determinismus-Test: Simulationsschritte je Runde; nach jeder Runde wird verglichen
 DETTEST_PLAN = [10, 100, 1000]
@@ -317,6 +318,10 @@ class HostCore:
         self.checks = {}                   # slot -> {pid: fingerprint}
         self.paused_for_sync = False
         self.failures = 0
+        # Bau, der bei einem Mitspieler nicht angewendet werden konnte: Abgleich
+        # nach kurzer Sammelpause (weitere Bauten gehen im selben Abgleich mit)
+        self.repair_due = None
+        self.repair_reason = ""
         self.desyncs = 0
         self.dettest = None                # laufender Determinismus-Test
         self.dettest_last = None           # Ergebnis des letzten Tests
@@ -790,9 +795,19 @@ class HostCore:
             return self._on_hello(p, msg)
 
         if t == "applyResult":
+            # Fehlersuche (0.5.24): Ablauf des Nachbaus beim Mitspieler
+            dbg = msg.get("dbg")
+            if isinstance(dbg, list):
+                for line in dbg[:100]:
+                    self.log(f"  {p.name}: {str(line)[:400]}")
             if not msg.get("ok"):
                 self.failures += 1
                 self.log(f"Aktion #{msg.get('gseq')} konnte bei {p.name} nicht angewendet werden ({msg.get('err')})")
+                if self.started and REPAIR_DELAY is not None and self.repair_due is None:
+                    self.repair_due = self.clock() + REPAIR_DELAY
+                    self.repair_reason = f"Aktion #{msg.get('gseq')} bei {p.name} nicht übernommen"
+                    self.log(f"Damit beide Spiele gleich bleiben, wird die Karte in {REPAIR_DELAY:.0f} s abgeglichen "
+                             "(weitere Bauten bis dahin gehen mit)")
             elif msg.get("err"):
                 self.log(f"Aktion #{msg.get('gseq')} bei {p.name} angewendet: {msg.get('err')}")
             return []
@@ -902,8 +917,27 @@ class HostCore:
         self._check_mods()
         return self._tick()
 
+    def _repair_tick(self):
+        if self.repair_due is None or self.clock() < self.repair_due:
+            return []
+        if not self.started:
+            self.repair_due = None
+            return []
+        if self.step_mode and self.step_phase != "run":
+            return []     # gerade läuft schon ein Abgleich – danach ist alles gleich
+        if not self.step_mode and (self.paused_for_sync or any(
+                p.sync_token and not p.active and p.connected for p in self.players.values())):
+            return []
+        reason = self.repair_reason or "Bau nicht übernommen"
+        self.repair_due = None
+        return self.sync_all(reason)
+
     def _tick(self):
         if self.step_mode and self.started:
+            if self.repair_due is not None and self.step_phase == "run":
+                rep = self._repair_tick()
+                if rep:
+                    return rep
             out = self._step_tick()
             if self.step_phase != "run":
                 return out
@@ -913,7 +947,7 @@ class HostCore:
             if self.clock() - d["at"] > DETTEST_TIMEOUTS.get(d["phase"], 600.0):
                 return self._dettest_finish(error=f"Zeitüberschreitung (Schritt '{d['phase']}')")
             return []
-        return self._world_sync_tick()
+        return self._repair_tick() or self._world_sync_tick()
 
     def _world_sync_tick(self):
         if not self.started or not self.world_sync_interval:

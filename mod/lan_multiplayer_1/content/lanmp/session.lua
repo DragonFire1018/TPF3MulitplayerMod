@@ -28,7 +28,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.23"
+Session.VERSION = "0.5.24"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -476,7 +476,12 @@ function Session:finishApply(ok, err)
     self.store.sync.gseq = msg.gseq
     self.persistDirty = true
   end
-  self.ex:send({ t = "applyResult", gseq = msg.gseq, ok = ok, err = err })
+  local dbg = nil
+  if msg.kind == "build" and self.api and self.api.takeBuildLog then
+    local okL, lines = pcall(self.api.takeBuildLog)
+    if okL then dbg = lines end
+  end
+  self.ex:send({ t = "applyResult", gseq = msg.gseq, ok = ok, err = err, dbg = dbg })
 end
 
 function Session:busy()
@@ -1497,7 +1502,8 @@ function Session:taktResult(s, r, now)
   elseif op and op.kind == "fleet" then
     self.fleet:noteApplied(op.data, r.mapped)
   end
-  self.ex:send({ t = "applyResult", gseq = r.gseq, ok = r.ok and true or false, err = r.err })
+  self.ex:send({ t = "applyResult", gseq = r.gseq, ok = r.ok and true or false, err = r.err,
+    dbg = type(r.dbg) == "table" and r.dbg or nil })
   if r.late and not (op and op.all) then
     t.late = t.late + 1
     self.stats.lateApply = (self.stats.lateApply or 0) + 1

@@ -64,7 +64,8 @@ end
 -- Netzwerk-Darstellung (ohne lokale ID)
 local function edgeNet(e)
   return { p0 = e.p0, p1 = e.p1, t0 = e.t0, t1 = e.t1, kind = e.kind, data = e.data,
-    lanes = e.lanes, dist = e.dist, locked = e.locked, town = (e.owned == false) or nil }
+    lanes = e.lanes, dist = e.dist, locked = e.locked, town = (e.owned == false) or nil,
+    rt = e.rt, prec = e.prec }
 end
 
 local function conNet(c)
@@ -315,6 +316,15 @@ function Infra:scanArea(area, silent, byBuild)
   end
 
   if silent or Infra.isEmpty(op) then return nil end
+  -- Fehlersuche (0.5.24): was als Bauaktion hinausgeht
+  self.log(string.format("[lanmp-bau] erfasst: %d Kanten neu, %d weg, %d Objekte neu, %d weg, %d Bauwerke neu, %d weg, %d Ausbau",
+    #op.edgesAdd, #op.edgesRemove, #op.objectsAdd, #op.objectsRemove, #op.consAdd, #op.consRemove, #op.consUpdate))
+  for i, e in ipairs(op.edgesAdd) do
+    self.log(string.format("[lanmp-bau]   Kante %d: %s%s %s rt=%s spuren=%s %.1f/%.1f/%.1f -> %.1f/%.1f/%.1f", i,
+      tostring(e.kind), e.town and " (Stadt)" or "", tostring(e.data and e.data.template), tostring(e.rt),
+      tostring(type(e.lanes) == "table" and #e.lanes or "-"),
+      e.p0.x, e.p0.y, e.p0.z or 0, e.p1.x, e.p1.y, e.p1.z or 0))
+  end
   return op
 end
 

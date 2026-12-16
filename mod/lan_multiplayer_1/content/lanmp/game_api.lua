@@ -382,6 +382,8 @@ local function readEdge(id)
     data = { template = e.roadTemplate, style = e.roadStyle },
     objects = {},
   }
+  -- Straßentyp-Zahl der Kante (BaseEdge.roadType), für den Nachbau wie bei MPFever
+  if tonumber(e.roadType) then rec.rt = tonumber(e.roadType) end
   -- Fahrspuren, Gleisabstand, Verzierungen und Bauschutz der Kante. Ohne sie
   -- baute der Mitspieler die Kante nur mit den Spuren der Vorlage nach; das
   -- Spiel lehnte Gleisbauten dann ab (0.5.18: "Bauvorschlag abgelehnt").
@@ -552,7 +554,58 @@ end
 -- beschreibt: Kantentyp (NORMAL, typeIndex -1 wie bei normalen Kanten),
 -- roadType und Fahrspuren aus der Vorlage ("new edges take them from the
 -- street template (streetTemplate.laneConfigs)") und der Stil.
-local function makeSegment(e, entityId, node0, node1)
+-- Bauart "mp" (0.5.24): genau die Felder und die Reihenfolge, mit denen
+-- MPFever Straßen und Gleise neu baut (sein Computer-Gegner baut so im Spiel
+-- erprobt Straßen zu Industrien und Gleise): Spuren der Vorlage direkt, dann
+-- Knoten, Lage, Tangenten, Kantentyp, Vorlage/Stil/Straßentyp; Vorfahrt 2/2;
+-- Besitzer. Nichts sonst (keine Verzierungen, kein Gleisabstand).
+local function makeSegmentMp(e, entityId, node0, node1)
+  local tmpl = streetTemplate(e.data.template)
+  local seg = api.type.SegmentAndEntity.new()
+  seg.entity = entityId
+  seg.type = e.kind == "TRACK" and 1 or 0
+  local c = seg.comp
+  c.laneConfigs = tmpl.laneConfigs
+  c.node0, c.node1 = node0, node1
+  c.tangent0, c.tangent1 = v3(e.t0), v3(e.t1)
+  local BT = enum("BaseEdgeType")
+  c.type, c.typeIndex = BT.NORMAL, -1
+  if e.data.bridge then
+    c.type, c.typeIndex = BT.BRIDGE, api.res.bridgeTypeRep.find(e.data.bridge)
+  elseif e.data.tunnel then
+    c.type, c.typeIndex = BT.TUNNEL, api.res.tunnelTypeRep.find(e.data.tunnel)
+  end
+  pcall(function()
+    c.position0 = v3(e.p0)
+    c.position1 = v3(e.p1)
+  end)
+  c.roadTemplate = e.data.template
+  local style = e.data.style or tmpl.streetStyle
+  if style then c.roadStyle = style end
+  local rt = tonumber(e.rt)
+  if rt == nil then pcall(function() rt = tonumber(tmpl.roadType) end) end
+  c.roadType = rt or 0
+  seg.comp = c
+  pcall(function()
+    local prec = type(e.prec) == "table" and e.prec or {}
+    local se = seg.streetEdge
+    se.precedenceNode0 = tonumber(prec[1]) or 2
+    se.precedenceNode1 = tonumber(prec[2]) or 2
+    seg.streetEdge = se
+  end)
+  if not e.town and e.owned ~= false then
+    pcall(function()
+      local po = seg.playerOwned
+      if po == nil then po = api.type.PlayerOwned.new() end
+      po.player = player()
+      seg.playerOwned = po
+    end)
+  end
+  return seg
+end
+
+local function makeSegment(e, entityId, node0, node1, style_)
+  if style_ == "mp" then return makeSegmentMp(e, entityId, node0, node1) end
   local tmpl = streetTemplate(e.data.template)
   local seg = api.type.SegmentAndEntity.new()
   seg.entity = entityId
@@ -659,8 +712,16 @@ local function edgeKey(p0, p1)
   return a .. "|" .. b
 end
 
-local function newContext()
+local function newContext(tool)
   local ctx = api.type.Context.new()
+  if tool then
+    -- wie das Straßenwerkzeug (MPFever, Straßenbau seines Computer-Gegners):
+    -- Gebäude im Weg einsammeln, Gelände angleichen, Felder einsammeln
+    pcall(function() ctx.gatherBuildings = true end)
+    pcall(function() ctx.checkTerrainAlignment = true end)
+    pcall(function() ctx.cleanupStreetGraph = false end)
+    pcall(function() ctx.gatherFields = true end)
+  end
   ctx.player = player()
   return ctx
 end
@@ -696,7 +757,6 @@ end
 -- separately from -1" – die Zählung -3/-4 der Referenz gilt für die
 -- Vorschläge des Bauwerkzeugs selbst. Deshalb wieder "perList" zuerst.
 local ID_MODES = { "perList", "edgesFirst", "shared" }
-local idMode = nil
 
 -- Kontext des Bauvorschlags. Alle Beispiele des Spiels für Bauwerke
 -- (SimpleProposal.constructionsToAdd) übergeben nil, bridge_and_tunnel.tl
@@ -705,7 +765,6 @@ local idMode = nil
 -- Versucht werden beide; die angenommene Variante wird gemerkt.
 -- OFFEN: welche das Spiel verlangt.
 local CTX_MODES = { "context", "nil" }
-local ctxMode = nil
 
 -- Die Parameter eines Bauwerks gehen als JSON über das Netz. Zahlen als
 -- Tabellenschlüssel (z.B. Modul-Slots) kommen dabei als Text an ("1004001")
@@ -730,7 +789,7 @@ local function describeCon(c)
   return tostring(c.fileName) .. "(" .. table.concat(keys, ",") .. ")"
 end
 
-local function buildProposal(op, mode)
+local function buildProposal(op, mode, segStyle)
     local proposal = api.type.SimpleProposal.new()
     local sp = proposal.streetProposal
     local nodesToAdd, edgesToAdd, edgesToRemove, objToRemove, objToAdd = {}, {}, {}, {}, {}
@@ -740,6 +799,8 @@ local function buildProposal(op, mode)
       local key = mode == "shared" and "node" or kind
       local id = counters[key]
       counters[key] = id - 1
+      -- split: Kanten in einem eigenen Bereich (-1001, -1002 …), wie MPFever
+      if mode == "split" and kind == "edge" then return id - 1000 end
       return id
     end
 
@@ -798,7 +859,7 @@ local function buildProposal(op, mode)
       local existing = findEdge(e.p0, e.p1)
       if not existing or removed[existing] then
         local id = newId("edge")
-        local seg = makeSegment(e, id, nodeFor(e.p0), nodeFor(e.p1))
+        local seg = makeSegment(e, id, nodeFor(e.p0), nodeFor(e.p1), segStyle)
         edgesToAdd[#edgesToAdd + 1] = seg
         local t = { id = id, rec = e, objects = {}, seg = seg }
         -- Ersetzt die neue Kante eine entfernte (Ausbau), bleiben deren Objekte
@@ -829,7 +890,7 @@ local function buildProposal(op, mode)
       if not cur then return nil end
       removeEdge(id)
       local nid = newId("edge")
-      local seg = makeSegment(cur, nid, nodeFor(cur.p0), nodeFor(cur.p1))
+      local seg = makeSegment(cur, nid, nodeFor(cur.p0), nodeFor(cur.p1), segStyle)
       edgesToAdd[#edgesToAdd + 1] = seg
       t = { id = nid, rec = cur, objects = {}, seg = seg }
       for _, x in ipairs(cur.objects) do
@@ -978,12 +1039,56 @@ local function buildProposal(op, mode)
     for _, e in ipairs(op.edgesAdd or {}) do
       templates[#templates + 1] = tostring(e.data and e.data.template) .. (e.data and e.data.style and ("/" .. e.data.style) or "")
     end
+    -- Fehlersuche: jedes Feld des Vorschlags, wie er ans Spiel geht
+    local dump = {}
+    pcall(function()
+      local function f3(v)
+        local okv, r = pcall(function() return string.format("%.2f/%.2f/%.2f", v.x, v.y, v.z) end)
+        return okv and r or tostring(v)
+      end
+      for _, n in ipairs(nodesToAdd) do
+        dump[#dump + 1] = string.format("Knoten neu %s @%s", tostring(n.entity), f3(n.comp.position))
+      end
+      for _, seg in ipairs(edgesToAdd) do
+        local line = "Kante neu " .. tostring(seg.entity)
+        local okd, txt = pcall(function()
+          local c = seg.comp
+          local nl = 0
+          pcall(function() nl = #list(c.laneConfigs) end)
+          local function nodeInfo(id)
+            if type(id) == "number" and id >= 0 then
+              return tostring(id) .. (comp(id, "BASE_NODE") and "(vorhanden)" or "(FEHLT!)")
+            end
+            return tostring(id)
+          end
+          local prec = "?"
+          pcall(function() prec = seg.streetEdge.precedenceNode0 .. "/" .. seg.streetEdge.precedenceNode1 end)
+          local po = "nein"
+          pcall(function() if seg.playerOwned then po = tostring(seg.playerOwned.player) end end)
+          return string.format(" segTyp=%s n0=%s n1=%s p0=%s p1=%s t0=%s t1=%s typ=%s/%s roadType=%s " ..
+            "vorlage=%s stil=%s spuren=%d vorfahrt=%s besitzer=%s",
+            tostring(seg.type), nodeInfo(c.node0), nodeInfo(c.node1), f3(c.position0), f3(c.position1),
+            f3(c.tangent0), f3(c.tangent1), tostring(c.type), tostring(c.typeIndex), tostring(c.roadType),
+            tostring(c.roadTemplate), tostring(c.roadStyle), nl, prec, po)
+        end)
+        dump[#dump + 1] = line .. (okd and txt or (" (nicht lesbar: " .. tostring(txt) .. ")"))
+      end
+      for _, id in ipairs(edgesToRemove) do
+        dump[#dump + 1] = "Kante weg " .. tostring(id) .. (comp(id, "BASE_EDGE") and "" or " (FEHLT!)")
+      end
+      if #objToAdd + #objToRemove > 0 then
+        dump[#dump + 1] = string.format("Kanten-Objekte: %d neu, %d weg", #objToAdd, #objToRemove)
+      end
+      if #configs > 0 then dump[#dump + 1] = "Knoten-Konfigurationen weg: " .. table.concat(configs, ",") end
+      for _, c in ipairs(consAdd) do dump[#dump + 1] = "Bauwerk neu " .. tostring(c.fileName) end
+      for _, id in ipairs(consRemove) do dump[#dump + 1] = "Bauwerk weg " .. tostring(id) end
+    end)
     local cons = {}
     for _, c in ipairs(op.consAdd or {}) do cons[#cons + 1] = describeCon(c) end
     for _, u in ipairs(op.consUpdate or {}) do cons[#cons + 1] = "Ausbau " .. describeCon(u) end
     return proposal, string.format("%d Knoten, %d Kanten neu, %d weg, %d Objekte, %d Bauwerke%s; Vorlagen: %s",
       #nodesToAdd, #edgesToAdd, #edgesToRemove, #objToAdd, #consAdd,
-      #cons > 0 and (" [" .. table.concat(cons, "; ") .. "]") or "", table.concat(templates, ", "))
+      #cons > 0 and (" [" .. table.concat(cons, "; ") .. "]") or "", table.concat(templates, ", ")), dump
 end
 
 -- Kurzbeschreibung einer Entität für Fehlermeldungen (Kollisionen)
@@ -1039,73 +1144,164 @@ end
 
 -- Einen Bauvorschlag bauen und senden. cb(ok, fehlertext)
 --
--- Versucht werden die Kombinationen aus Kontext (CTX_MODES) und Nummerierung
--- (ID_MODES), die gemerkte zuerst. Die nächste kommt dran, wenn das Spiel den
--- Befehl nicht erstellen kann ODER den Vorschlag beim Ausführen ablehnt –
--- solange noch keine Nummerierung mit einem Kanten-Bau bestätigt ist.
+-- 0.5.24: Bis 0.5.23 scheiterte im Spiel jeder Nachbau einer Straße oder eines
+-- Gleises schon beim Erstellen des Befehls ("Unknown exception"), auch ohne
+-- Kreuzung – und nach so einem Fehler wurde nur noch der Kontext gewechselt,
+-- nie die Bauart oder die Nummerierung. Jetzt wird eine feste Folge von
+-- Varianten durchprobiert, bis eine geht; die gelungene wird gemerkt und
+-- zuerst versucht. Varianten "mp*" bauen die Kanten genau so, wie MPFever sie
+-- im Spiel erprobt neu baut (makeSegmentMp; Kanten-Nummern ab -1001; Kontext
+-- wie das Straßenwerkzeug; ignoreErrors = false; fünftes Argument true).
+-- Jeder Versuch steht ausführlich im Spiel-Log (Zeilen "[lanmp-bau]"), dazu
+-- vor dem Befehl ein Probelauf (api.engine.util.proposal.makeProposalData),
+-- dessen Fehlermeldungen des Spiels die Ursache nennen.
+-- OFFEN: welche Variante das Spiel annimmt – das zeigt erst das Log.
+local VARIANTS = {
+  { name = "voll/kontext/perList", ctx = "context", ids = "perList", seg = "full", ie = true },
+  { name = "mp/werkzeug/split", ctx = "tool", ids = "split", seg = "mp", ie = false, five = true },
+  { name = "mp/werkzeug/perList", ctx = "tool", ids = "perList", seg = "mp", ie = false, five = true },
+  { name = "mp/werkzeug/split/ie", ctx = "tool", ids = "split", seg = "mp", ie = true, five = true },
+  { name = "mp/nil/split", ctx = "nil", ids = "split", seg = "mp", ie = true },
+  { name = "voll/werkzeug/split", ctx = "tool", ids = "split", seg = "full", ie = false, five = true },
+  { name = "voll/kontext/edgesFirst", ctx = "context", ids = "edgesFirst", seg = "full", ie = true },
+  { name = "voll/kontext/shared", ctx = "context", ids = "shared", seg = "full", ie = true },
+  { name = "voll/nil/perList", ctx = "nil", ids = "perList", seg = "full", ie = true },
+}
+A.BUILD_VARIANTS = VARIANTS
+local goodVariant = nil          -- Name der Variante, die zuletzt ging
+local keepAlive = {}             -- Vorschläge/Kontexte bis nach dem Senden festhalten (Speicherbereinigung)
+
+-- Die Zeilen gehen ins Spiel-Log und (gekürzt) mit dem Ergebnis an die
+-- Bridge, damit sie auch im Bridge-Fenster des Gastgebers stehen.
+local BUILD_LOG_MAX, BUILD_LINE_MAX = 80, 400
+local buildLogBuf = {}
+local function blog(msg)
+  local line = "[lanmp-bau] " .. tostring(msg)
+  if debugPrint then pcall(debugPrint, line) else print(line) end
+  if #buildLogBuf < BUILD_LOG_MAX then
+    buildLogBuf[#buildLogBuf + 1] = line:sub(1, BUILD_LINE_MAX)
+  elseif #buildLogBuf == BUILD_LOG_MAX then
+    buildLogBuf[#buildLogBuf + 1] = "[lanmp-bau] … (weitere Zeilen nur im Spiel-Log)"
+  end
+end
+A.buildLog = blog
+-- gesammelte Fehlersuch-Zeilen abholen (und leeren); nil, wenn keine
+function A.takeBuildLog()
+  if #buildLogBuf == 0 then return nil end
+  local r = buildLogBuf
+  buildLogBuf = {}
+  return r
+end
+
+-- Probelauf: was das Spiel selbst zum Vorschlag sagt (ohne zu bauen)
+local function dryRun(proposal, ctx)
+  local ok, res = pcall(function()
+    local pd = api.engine.util.proposal.makeProposalData(proposal, ctx)
+    keepAlive[#keepAlive + 1] = pd
+    local parts = {}
+    local es = pd.errorState
+    if es then
+      parts[#parts + 1] = "kritisch=" .. tostring(es.critical)
+      for _, m in ipairs(list(es.messages)) do parts[#parts + 1] = "Meldung: " .. tostring(m) end
+      for _, w in ipairs(list(es.warnings)) do parts[#parts + 1] = "Warnung: " .. tostring(w) end
+    end
+    pcall(function() parts[#parts + 1] = "Kosten=" .. tostring(pd.costs) end)
+    pcall(function()
+      local ci = pd.collisionInfo
+      local n = #list(ci.collisionEntities)
+      if n > 0 then parts[#parts + 1] = "Kollisionen=" .. n end
+    end)
+    return table.concat(parts, ", ")
+  end)
+  return ok and ("Probelauf: " .. res) or ("Probelauf scheitert: " .. tostring(res):match("^[^\n]*"))
+end
+
 local idConfirmed = false
 local function sendBuild(op, cb)
-  local function ordered(list_, remembered)
-    local r = {}
-    if remembered then r[1] = remembered end
-    for _, m in ipairs(list_) do if m ~= remembered then r[#r + 1] = m end end
-    return r
-  end
-  local combos = {}
-  for _, cm in ipairs(ordered(CTX_MODES, ctxMode)) do
-    for _, mode in ipairs(ordered(ID_MODES, idMode)) do combos[#combos + 1] = { cm, mode } end
-  end
+  local order = {}
+  for _, v in ipairs(VARIANTS) do if v.name == goodVariant then order[1] = v end end
+  for _, v in ipairs(VARIANTS) do if v.name ~= goodVariant then order[#order + 1] = v end end
   local errors, rejected = {}, {}
   local hasEdges = #(op.edgesAdd or {}) > 0 or #(op.objectsAdd or {}) > 0 or #(op.objectsRemove or {}) > 0
+  -- ohne Kanten (nur Bauwerke) ändern Bauart und Nummerierung nichts: nur die Kontexte probieren
+  if not hasEdges then
+    local seen, r = {}, {}
+    for _, v in ipairs(order) do
+      if v.seg == "full" and not seen[v.ctx] then seen[v.ctx] = true; r[#r + 1] = v end
+    end
+    order = r
+  end
+  blog(string.format("Nachbau: %d Kanten neu, %d weg, %d Objekte, %d Bauwerke; %d Varianten, gemerkt: %s",
+    #(op.edgesAdd or {}), #(op.edgesRemove or {}), #(op.objectsAdd or {}) + #(op.objectsRemove or {}),
+    #(op.consAdd or {}) + #(op.consUpdate or {}), #order, tostring(goodVariant)))
+  for i, e in ipairs(op.edgesAdd or {}) do
+    blog(string.format("  empfangen %d: %s %s rt=%s %.1f/%.1f/%.1f -> %.1f/%.1f/%.1f", i, tostring(e.kind),
+      tostring(e.data and e.data.template), tostring(e.rt), e.p0.x, e.p0.y, e.p0.z or 0, e.p1.x, e.p1.y, e.p1.z or 0))
+  end
   local function attempt(k)
-    local combo = combos[k]
-    if not combo then
+    local v = order[k]
+    if not v then
+      blog("keine Variante ging")
       if #rejected > 0 then return cb(false, table.concat(rejected, " | ")) end
       error("Bauvorschlag nicht annehmbar " .. table.concat(errors, " | "), 0)
     end
-    local cm, mode = combo[1], combo[2]
-    local proposal, info = buildProposal(op, mode)
-    if proposal == nil then return cb(true) end
-    -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated)
-    local ctx = nil
-    if cm == "context" then ctx = newContext() end
-    -- playerInitiated = true wie beim Werkzeug des Bauenden: Das Stadt-Skript
-    -- des Spiels wertet nur vom Spieler ausgelöste Bauten aus (Ansehen,
-    -- Statistik, town_util.getProposalStats); mit false rechneten die Städte
-    -- beim Nachbauen anders als beim Bauenden (Befund von MPFever).
-    local okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, ctx, true, true)
-    if not okCmd then
-      -- nur die erste Zeile des Fehlers (ohne Stacktrace)
-      errors[#errors + 1] = cm .. "/" .. mode .. ": " .. tostring(cmd):match("^[^\n]*")
-      if #errors == 1 then errors[1] = "(" .. info .. ") " .. errors[1] end
-      -- Scheitert schon das Erstellen, liegt es nicht an der Nummerierung
-      -- (die prüft das Spiel erst beim Ausführen): gleich den nächsten
-      -- Kontext versuchen. Jeder Versuch kann das Spiel spürbar anhalten.
-      for n = k + 1, #combos do
-        if combos[n][1] ~= cm then return attempt(n) end
-      end
-      return attempt(#combos + 1)
+    local okB, proposal, info, dump = pcall(buildProposal, op, v.ids, v.seg)
+    if not okB then
+      blog("Variante " .. v.name .. ": Vorschlag nicht baubar: " .. tostring(proposal))
+      errors[#errors + 1] = v.name .. ": Vorschlag: " .. tostring(proposal):match("^[^\n]*")
+      return attempt(k + 1)
     end
-    send(cmd, function(res, success)
+    if proposal == nil then blog("nichts zu bauen (schon vorhanden)"); return cb(true) end
+    blog(string.format("Variante %d/%d %s (%s)", k, #order, v.name, info))
+    for _, l in ipairs(dump or {}) do blog("  " .. l) end
+    local ctx = nil
+    if v.ctx ~= "nil" then
+      local okC, c = pcall(newContext, v.ctx == "tool")
+      if okC then ctx = c else blog("  Kontext nicht erstellbar: " .. tostring(c)) end
+    end
+    keepAlive = { proposal, ctx }
+    -- Probelauf immer mit Kontext (so ruft MPFever ihn auf)
+    local dctx = ctx
+    if dctx == nil then
+      local okD, c = pcall(newContext, false)
+      if okD then dctx = c; keepAlive[#keepAlive + 1] = c end
+    end
+    if dctx ~= nil then blog("  " .. dryRun(proposal, dctx)) end
+    -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated[, …])
+    -- playerInitiated = true wie beim Werkzeug des Bauenden (Stadt-Skript, Befund von MPFever).
+    local okCmd, cmd
+    if v.five then
+      okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, ctx, v.ie, true, true)
+      if not okCmd then
+        blog("  Erstellen (5 Argumente) scheitert: " .. tostring(cmd))
+        okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, ctx, v.ie, true)
+      end
+    else
+      okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, ctx, v.ie, true)
+    end
+    if not okCmd then
+      blog("  Erstellen scheitert: " .. tostring(cmd))
+      errors[#errors + 1] = v.name .. ": " .. tostring(cmd):match("^[^\n]*")
+      if #errors == 1 then errors[1] = "(" .. info .. ") " .. errors[1] end
+      return attempt(k + 1)
+    end
+    blog("  Befehl erstellt, wird gesendet")
+    send(cmd, function(res, success, _, unconfirmed)
       if success then
-        if hasEdges and not idConfirmed then
-          idConfirmed = true
-          note("buildIdMode:" .. mode, true)
-        end
-        if ctxMode ~= cm then note("buildContext:" .. cm, true) end
-        idMode, ctxMode = mode, cm
+        blog("  angenommen" .. (unconfirmed and " (ohne Rückmeldung)" or "") .. " – Variante " .. v.name)
+        if hasEdges and not idConfirmed then idConfirmed = true end
+        if goodVariant ~= v.name then note("buildVariant:" .. v.name, true) end
+        goodVariant = v.name
+        keepAlive = {}
         return cb(true)
       end
       local why = proposalProblems(res)
-      rejected[#rejected + 1] = "Bauvorschlag abgelehnt (" .. info .. ", " .. cm .. "/" .. mode .. ")" ..
+      blog("  vom Spiel abgelehnt: " .. tostring(why))
+      rejected[#rejected + 1] = "Bauvorschlag abgelehnt (" .. info .. ", " .. v.name .. ")" ..
         (why and (": " .. why) or "")
-      -- ohne Kanten spielt die Nummerierung keine Rolle; mit bestätigter auch nicht
-      if not hasEdges or idConfirmed then return cb(false, rejected[#rejected]) end
-      -- nächste Nummerierung (gleicher Kontext)
-      for n = k + 1, #combos do
-        if combos[n][1] == cm then return attempt(n) end
-      end
-      cb(false, table.concat(rejected, " | "))
+      -- mit bestätigter Variante liegt es am Bau selbst (z. B. Kollision), nicht an der Variante
+      if idConfirmed and v.name == goodVariant then return cb(false, rejected[#rejected]) end
+      attempt(k + 1)
     end)
   end
   attempt(1)

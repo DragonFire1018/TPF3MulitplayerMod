@@ -373,7 +373,10 @@ check(lastPlayerInitiated == true, "nachgebaut als vom Spieler ausgelöster Bau 
 local GA2 = freshApi()
 wanted, attempts, res = "shared", 0, nil
 GA2.applyBuild({ edgesAdd = { street(300, 400), street(400, 500) } }, function(ok, e) res, resErr = ok, e end)
-check(res == true and attempts == 3, "abgelehnt beim Ausführen: nächste Nummerierung wird versucht (" .. attempts .. ")" ..
+-- (0.5.24: feste Variantenfolge; "shared" ist die achte)
+local shIdx
+for i, v in ipairs(GA2.BUILD_VARIANTS) do if v.ids == "shared" and not shIdx then shIdx = i end end
+check(res == true and attempts == shIdx, "abgelehnt beim Ausführen: nächste Variante wird versucht (" .. attempts .. ")" ..
   (resErr and (" – " .. resErr) or ""))
 attempts, res = 0, nil
 GA2.applyBuild({ edgesAdd = { street(500, 600) } }, function(ok, e) res, resErr = ok, e end)
@@ -383,6 +386,43 @@ wanted = "perList"
 GA2.applyBuild({ edgesAdd = { street(700, 800) } }, function(ok, e) res, resErr = ok, e end)
 check(res == false and attempts == 1, "nach Bestätigung: Ablehnung wird gemeldet, nicht endlos neu nummeriert")
 wanted = "perList"
+-- 0.5.24: Im Spiel scheiterte bis 0.5.23 jeder Nachbau schon beim Erstellen
+-- ("Unknown exception"). Dann kommt die Bauart von MPFever an die Reihe:
+-- Kanten ab -1001, Knoten ab -1, Kontext wie das Straßenwerkzeug,
+-- ignoreErrors = false, Spuren der Vorlage direkt – und wird gemerkt.
+do
+  local GA3 = freshApi()
+  local tries, args, lastSp, lastCtx = 0, {}, nil, nil
+  api.cmd.makeWorldBuildProposalCmd = function(proposal, ctx, ie, pi, fifth)
+    tries = tries + 1
+    local sp = proposal.streetProposal
+    for _, e in ipairs(sp.edgesToAdd) do
+      if e.entity > -1000 or ie ~= false then error("Unknown exception") end
+    end
+    args = { ie = ie, pi = pi, fifth = fifth }
+    lastSp, lastCtx = sp, ctx
+    return { kind = "build", proposal = proposal, valid = true }
+  end
+  local before = #logs
+  res = nil
+  GA3.applyBuild({ edgesAdd = { street(900, 1000) } }, function(ok, e) res, resErr = ok, e end)
+  local e1 = lastSp and lastSp.edgesToAdd[1]
+  check(res == true and tries == 2 and e1 and e1.entity == -1001 and lastSp.nodesToAdd[1].entity == -1
+    and e1.comp.node0 == -1 and e1.comp.laneConfigs[1] == "L1" and e1.comp.roadType == 0
+    and lastCtx and lastCtx.gatherBuildings == true and args.ie == false and args.pi == true and args.fifth == true,
+    "Erstellen scheitert: Bauart wie MPFever wird versucht und geht (" .. tries .. ", " .. tostring(resErr) .. ")")
+  local seen = {}
+  for i = before + 1, #logs do
+    if logs[i]:find("Variante 2/", 1, true) then seen.v = true end
+    if logs[i]:find("Kante neu -1001", 1, true) and logs[i]:find("n0=-1", 1, true) then seen.k = true end
+    if logs[i]:find("Erstellen scheitert", 1, true) and logs[i]:find("Unknown exception", 1, true) then seen.e = true end
+    if logs[i]:find("Probelauf", 1, true) then seen.p = true end
+  end
+  check(seen.v and seen.k and seen.e and seen.p, "Fehlersuche: Varianten, Kanten-Felder, Fehler und Probelauf im Spiel-Log")
+  tries, res = 0, nil
+  GA3.applyBuild({ edgesAdd = { street(1000, 1100) } }, function(ok, e) res, resErr = ok, e end)
+  check(res == true and tries == 1, "gelungene Variante wird gemerkt und zuerst versucht (" .. tries .. ")")
+end
 api.cmd.sendCommand = origSendB
 res = nil
 GameApi.applyBuild({ edgesAdd = { { p0 = { x = 0, y = 9, z = 0 }, p1 = { x = 9, y = 9, z = 0 }, t0 = { x = 9, y = 0, z = 0 },
@@ -468,9 +508,9 @@ end
 res, resErr = nil, nil
 G19.applyBuild({ consAdd = { { fileName = "station/rail/modular_station.con", transf = tf, pos = { x = 50, y = 60, z = 0 },
   params = { length = 2 } } }, edgesAdd = { street(0, 100) } }, function(ok, e) res, resErr = ok, e end)
--- (der gemeinsame Vorschlag wird mit allen drei Nummerierungen versucht)
+-- (der gemeinsame Vorschlag wird mit allen Varianten versucht)
 local nb = #sentBuilds
-check(res == true and nb == 5 and sentBuilds[nb - 1].cons == 1 and sentBuilds[nb - 1].edges == 0
+check(res == true and nb == #G19.BUILD_VARIANTS + 2 and sentBuilds[nb - 1].cons == 1 and sentBuilds[nb - 1].edges == 0
   and sentBuilds[nb].cons == 0 and sentBuilds[nb].edges == 1 and tostring(resErr):find("zwei Schritten", 1, true),
   "abgelehnter Bau mit Bauwerk und Kanten: in zwei Schritten nachgebaut (" .. tostring(resErr) .. ")")
 api.cmd.sendCommand = function(c, cb)
@@ -673,7 +713,9 @@ check(pushes[1] and pushes[1].name == "lanmpDiag" and type(pushes[1].param) == "
 
 local errs = {}
 for _, l in ipairs(logs) do
-  if l:find("Fehler") or l:find("fehlgeschlagen") or l:find("gestört") then errs[#errs + 1] = l end
+  -- Fehlersuch-Zeilen des Nachbaus geben Meldungen des Spiels wieder (gewollt)
+  if l:find("[lanmp-bau]", 1, true) then
+  elseif l:find("Fehler") or l:find("fehlgeschlagen") or l:find("gestört") then errs[#errs + 1] = l end
 end
 check(#errs == 0, "keine Fehler im Protokoll" .. (#errs > 0 and (": " .. table.concat(errs, " | ")) or ""))
 

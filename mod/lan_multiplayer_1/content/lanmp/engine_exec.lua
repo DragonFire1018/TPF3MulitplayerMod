@@ -142,6 +142,17 @@ function Exec:apply(op, gt)
     pushed = true
     res.ok = ok and true or false
     res.err = err and tostring(err) or nil
+    -- Fehlersuche (0.5.24): Ablauf des Nachbaus mitschicken
+    if op.kind == "build" and self.api.takeBuildLog then
+      local okL, lines = pcall(self.api.takeBuildLog)
+      -- gelungen: nur die letzten Zeilen (welche Variante); sonst alles (höchstens 80)
+      if okL and lines and res.ok then
+        local tail = {}
+        for i = math.max(1, #lines - 2), #lines do tail[#tail + 1] = lines[i] end
+        lines = tail
+      end
+      if okL then res.dbg = lines end
+    end
     if fleet and type(op.data) == "table" then
       res.mapped = fleetMapped(fleet, op.data)
       for k, m in pairs(res.mapped) do

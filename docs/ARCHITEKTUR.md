@@ -79,6 +79,8 @@ neuen Kante werden gesetzt.
 
 **Seit 0.5.22 (Abgleich mit MPFever):** Reihenfolge der Nummerierungen „perList“, „edgesFirst“, „shared“
 
+**Seit 0.5.24:** `sendBuild` probiert die Varianten aus `VARIANTS` (Kontext `context`/`tool`/`nil`, Nummerierung `perList`/`split`/`edgesFirst`/`shared`, Bauart `full`/`mp`, `ignoreErrors`, fünftes Argument), auch wenn schon das Erstellen des Befehls scheitert; die gelungene wird gemerkt (`goodVariant`). `makeSegmentMp` folgt dem Straßen- und Gleisbau von MPFever: Spuren der Vorlage direkt, `roadType` des Absenders (`rec.rt`), Kanten ab -1001 (`split`). Vor jedem Befehl läuft `api.engine.util.proposal.makeProposalData` als Probelauf. Alle Schritte gehen als `[lanmp-bau]`-Zeilen ins Spiel-Log und über `applyResult.dbg` ins Bridge-Fenster. Die Bridge gleicht nach einem fehlgeschlagenen `applyResult` die Karte nach `REPAIR_DELAY` (8 s) ab.
+
 **Seit 0.5.23:** Spuren neuer Kanten werden als neue `api.type.LaneConfig` aufgebaut (`buildLanes`), aus den Spuren des Absenders (`rec.lanes`, Verkehrsarten mit Index 0..15 gelesen) oder der Vorlage; die Schreibverschiebung von `transportModes` wird einmal gemessen (`transportModesShift`, Befund von MPFever). Die Spurliste der Vorlage direkt zuzuweisen ergab im Spiel „Unknown exception“. `streetEdge.precedenceNode0/1` standardmäßig 2, `playerOwned` aus `api.type.PlayerOwned.new()`.
 (MPFever: "A script proposal numbers new nodes and new segments separately from -1"). Bestehende Knoten,
 an denen Kanten angeschlossen oder entfernt werden, kommen mit vorhandener `BASE_NODE_CONFIG` in

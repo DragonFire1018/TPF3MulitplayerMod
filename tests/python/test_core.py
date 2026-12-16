@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "bridge"))
 
-from tpf3mp.core import (DETTEST_PLAN, HOST_PID, MISMATCH_LIMIT, SAVE_NAME, STEP_STALL_RESEND,  # noqa: E402
+from tpf3mp.core import (DETTEST_PLAN, HOST_PID, MISMATCH_LIMIT, REPAIR_DELAY, SAVE_NAME, STEP_STALL_RESEND,  # noqa: E402
                          STEP_STALL_SYNC, HostCore, compare_fingerprints, format_step_trace)
 
 
@@ -592,6 +592,34 @@ class TaktTest(unittest.TestCase):
         # ohne Zeitpunkt (alte Mod): kurz nach dem Schnellsten
         out = self.core.handle(ben, {"t": "op", "kind": "build", "data": {}, "e": e})
         self.assertEqual(to(out, HOST_PID)[0]["at"], 9000 + 200)
+
+    def test_failed_apply_resyncs_the_map_after_a_short_delay(self):
+        # 0.5.24: kann ein Mitspieler einen Bau nicht übernehmen, wird die Karte
+        # kurz danach abgeglichen (der Fingerabdruck sieht fehlende Kanten nicht)
+        ben, e = self.start()
+        self.core.handle(ben, {"t": "applyResult", "gseq": 7, "ok": False, "err": "Unknown exception"})
+        self.clock.t += REPAIR_DELAY - 1
+        self.assertNotIn("step_pause", [m["t"] for _p, m in self.core.tick()])
+        # ein zweiter Fehlschlag verschiebt nichts und löst keinen zweiten Abgleich aus
+        self.core.handle(ben, {"t": "applyResult", "gseq": 8, "ok": False, "err": "Unknown exception"})
+        self.clock.t += 1.5
+        out = self.core.tick()
+        pauses = [m for _p, m in out if m["t"] == "step_pause"]
+        self.assertEqual(len(pauses), 2)
+        self.assertIn("#7", pauses[0]["reason"])
+        self.assertIsNone(self.core.repair_due)
+        self.clock.t += 30
+        self.assertNotIn("step_pause", [m["t"] for _p, m in self.core.tick()])
+
+    def test_apply_result_debug_lines_are_logged(self):
+        ben, _e = self.start()
+        lines = []
+        self.core.on_log = lines.append
+        self.core.handle(ben, {"t": "applyResult", "gseq": 3, "ok": False, "err": "x",
+                               "dbg": ["[lanmp-bau] Variante 1/9", "[lanmp-bau]   Erstellen scheitert: Unknown exception"]})
+        joined = "\n".join(lines)
+        self.assertIn("Ben: [lanmp-bau] Variante 1/9", joined)
+        self.assertIn("Erstellen scheitert", joined)
 
     def test_late_op_skips_the_checks_in_between(self):
         ben, e = self.start()
