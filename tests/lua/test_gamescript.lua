@@ -376,7 +376,8 @@ GA2.applyBuild({ edgesAdd = { street(300, 400), street(400, 500) } }, function(o
 -- (0.5.24: feste Variantenfolge; "shared" ist die achte)
 local shIdx
 for i, v in ipairs(GA2.BUILD_VARIANTS) do if v.ids == "shared" and not shIdx then shIdx = i end end
-check(res == true and attempts == shIdx, "abgelehnt beim Ausführen: nächste Variante wird versucht (" .. attempts .. ")" ..
+-- (0.5.25: nach jeder Ablehnung ohne ignoreErrors zuerst dieselbe Variante mit)
+check(res == true and attempts >= shIdx and attempts <= shIdx + 3, "abgelehnt beim Ausführen: nächste Variante wird versucht (" .. attempts .. ")" ..
   (resErr and (" – " .. resErr) or ""))
 attempts, res = 0, nil
 GA2.applyBuild({ edgesAdd = { street(500, 600) } }, function(ok, e) res, resErr = ok, e end)
@@ -384,7 +385,10 @@ check(res == true and attempts == 1, "die bestätigte Nummerierung wird danach z
 attempts, res = 0, nil
 wanted = "perList"
 GA2.applyBuild({ edgesAdd = { street(700, 800) } }, function(ok, e) res, resErr = ok, e end)
-check(res == false and attempts == 1, "nach Bestätigung: Ablehnung wird gemeldet, nicht endlos neu nummeriert")
+-- 0.5.25: eine abgelehnte gemerkte Variante bricht nicht mehr ab (im Spiel: Anschluss an
+-- Stadtstraße → Kollision → Abgleich); die übrigen werden begrenzt weiter versucht
+check(res == true and attempts > 1 and attempts <= 2 * #GA2.BUILD_VARIANTS,
+  "gemerkte Variante abgelehnt: weitere Varianten (begrenzt) statt Abbruch (" .. attempts .. ")")
 wanted = "perList"
 -- 0.5.24: Im Spiel scheiterte bis 0.5.23 jeder Nachbau schon beim Erstellen
 -- ("Unknown exception"). Dann kommt die Bauart von MPFever an die Reihe:
@@ -510,7 +514,7 @@ G19.applyBuild({ consAdd = { { fileName = "station/rail/modular_station.con", tr
   params = { length = 2 } } }, edgesAdd = { street(0, 100) } }, function(ok, e) res, resErr = ok, e end)
 -- (der gemeinsame Vorschlag wird mit allen Varianten versucht)
 local nb = #sentBuilds
-check(res == true and nb == #G19.BUILD_VARIANTS + 2 and sentBuilds[nb - 1].cons == 1 and sentBuilds[nb - 1].edges == 0
+check(res == true and nb >= #G19.BUILD_VARIANTS + 2 and nb <= 2 * #G19.BUILD_VARIANTS + 2 and sentBuilds[nb - 1].cons == 1 and sentBuilds[nb - 1].edges == 0
   and sentBuilds[nb].cons == 0 and sentBuilds[nb].edges == 1 and tostring(resErr):find("zwei Schritten", 1, true),
   "abgelehnter Bau mit Bauwerk und Kanten: in zwei Schritten nachgebaut (" .. tostring(resErr) .. ")")
 api.cmd.sendCommand = function(c, cb)

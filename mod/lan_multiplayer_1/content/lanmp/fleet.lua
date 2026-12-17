@@ -15,7 +15,7 @@ Fleet.__index = Fleet
 local function stopsSig(stops)
   local t = {}
   for i, s in ipairs(stops or {}) do
-    t[i] = { util.rvec(s.pos, 1), s.terminal or 0 }
+    t[i] = { util.rvec(s.pos, 1), s.terminal or 0, s.cfg }
   end
   return t
 end

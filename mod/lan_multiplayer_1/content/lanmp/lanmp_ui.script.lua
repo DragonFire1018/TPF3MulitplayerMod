@@ -88,6 +88,7 @@ local function statusLine(v, noData)
 	if v.exchangeOk == false then return "LAN-MP: kein Austauschordner beschreibbar (siehe Tafel)" end
 	if not v.bridge then return v.starting and "LAN-MP: startet …" or "LAN-MP: Bridge nicht verbunden" end
 	if not v.started then return "LAN-MP: verbinde …" end
+	if v.warn then return "LAN-MP: !! " .. v.warn .. " !!" end
 	if not v.lobbyStarted then return "LAN-MP: Lobby" end
 	if not v.active then return "LAN-MP: Karte wird abgeglichen" end
 	local ok = v.syncInfo and v.syncInfo.ok
@@ -210,6 +211,7 @@ local function windowContent(v, diag, onDiag, noData)
 	if diag then
 		for _, r in ipairs(diagRows(diag)) do children[#children + 1] = r end
 	end
+	if v and v.warn then children[#children + 1] = text("!! " .. v.warn .. " !!", "warn") end
 	if v and v.notice then children[#children + 1] = text(v.notice, "notice") end
 	if v and v.exchangeError then children[#children + 1] = text("Austausch: " .. v.exchangeError, "exerr") end
 	return builtin.BoxLayout{
@@ -227,7 +229,8 @@ local LanmpGameBarPlugin = react.RegisterPluginRecipe(game_bar_widgets.GameBarIn
 		local v, noData = useView()
 		react.onEvent(DIAG_EVENT, function(_, param) if type(param) == "table" then diag:set(param) end end)
 		local toggle = button(statusLine(v, noData), function() open:set(not open:old()) end, "lanmpOpen")
-		if not open:old() then
+		-- 0.5.25: Warnung nach einem Abgleich: die Tafel klappt von selbst auf
+		if not open:old() and not (v and v.warn) then
 			return builtin.BoxLayout{
 				orientation = builtin.type.Orientation.Horizontal,
 				children = { toggle },

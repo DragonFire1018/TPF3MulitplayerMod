@@ -119,8 +119,8 @@ function Infra:fullScan()
     if c.owned ~= false then self:storeCon(c) end
   end
   self.scanned = true
-  self.log(string.format("Infrastruktur eingelesen: %d Kanten, %d Signale/Wegpunkte, %d Konstruktionen",
-    util.count(self.edges), util.count(self.objects), util.count(self.cons)))
+  self.log(string.format("Infrastruktur eingelesen: %d Kanten, %d Stadtkanten, %d Signale/Wegpunkte, %d Konstruktionen",
+    util.count(self.edges), util.count(self.town), util.count(self.objects), util.count(self.cons)))
 end
 
 local function emptyOp()

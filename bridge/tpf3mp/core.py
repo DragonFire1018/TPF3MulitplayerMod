@@ -64,6 +64,12 @@ COLORS = [
 POS_TOLERANCE = 0.5          # m je Objekt (Fließkomma beim Übertragen)
 VEHICLE_DRIFT_LIMIT = 400.0  # m durchschnittliche Abweichung der Fahrzeugpositionen
 MISMATCH_LIMIT = 2           # so oft hintereinander, bevor neu synchronisiert wird
+# 0.5.25: Weichen nur Sims, Fahrzeugpositionen oder Stadtgebäude ab, wird erst
+# nach so vielen Prüfungen hintereinander neu abgeglichen (je 15 s). Kleine
+# Unterschiede (eine Aktion knapp zu spät) holten bis 0.5.24 nach 30 s die
+# ganze Karte neu – das Spiel stockte ständig.
+MISMATCH_LIMIT_SLOW = 6
+SLOW_KEYS = {"vehicles", "persons", "buildings"}
 REPAIR_DELAY = 8.0           # s: Abgleich nach einem Bau, den ein Mitspieler nicht anwenden konnte (None: aus)
 
 # Determinismus-Test: Simulationsschritte je Runde; nach jeder Runde wird verglichen
@@ -1301,7 +1307,11 @@ class HostCore:
         busy = st["busy"]
         cur = st.get("leader")
         cand = [pid for pid in parts if now - busy.get(pid, -1e12) < TAKT_LEADER_TTL]
-        if cur not in cand:
+        # 0.5.25: Der zuletzt Bauende bleibt vorn, auch wenn er gerade nichts tut.
+        # Bis 0.5.24 lief danach jeder mit vollem Vorsprung – im Spiel lag der
+        # Mitspieler 1,2 s vor dem Gastgeber, dessen nächster Fahrzeugkauf kam
+        # bei ihm zu spät an, und Sims/Fahrzeuge/Stadtwachstum liefen auseinander.
+        if cur not in parts:
             cur = None
         if cand:
             newest = max(cand, key=lambda pid: busy[pid])
@@ -1628,8 +1638,13 @@ class HostCore:
             reason = ", ".join(hard)
             self.log(f"{mode}: {where} bei {q.name} anders als beim Gastgeber: {reason}")
             out.append((pid, {"t": "sync_status", "ok": False, "turn": n, "reason": reason}))
-            if st["mismatch"][pid] >= MISMATCH_LIMIT:
+            slow_labels = {STEP_LABELS[k] for k in SLOW_KEYS}
+            limit = MISMATCH_LIMIT_SLOW if all(h in slow_labels for h in hard) else MISMATCH_LIMIT
+            if st["mismatch"][pid] >= limit:
                 bad.append((q, reason))
+            elif limit > MISMATCH_LIMIT:
+                self.log(f"{mode}: nur Simulation weicht ab – Neuabgleich erst, wenn es "
+                         f"{limit - st['mismatch'][pid]} weitere Prüfung(en) so bleibt")
         all_same = all(m.get("ok") for _pid, m in out)
         out += fixes
         self.step_stats["lastCheck"] = {"turn": n, "ok": all_same}

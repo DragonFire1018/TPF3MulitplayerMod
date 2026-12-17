@@ -232,15 +232,53 @@ end
 
 local WORLD_R = 1e8
 
+-- Liste von IDs aus einem Ergebnis, das auch eine Tabelle {id=true} oder
+-- {[i]=id} mit Lücken sein kann (OFFEN: die Referenz nennt den genauen Typ
+-- von getEntitiesWithComponent nicht).
+local function idList(x)
+  local r = list(x)
+  if #r > 0 or type(x) ~= "table" then return r end
+  for k, v in pairs(x) do
+    if type(v) == "number" then r[#r + 1] = v
+    elseif type(k) == "number" then r[#r + 1] = k end
+  end
+  table.sort(r)
+  return r
+end
+
+local function circleIds(x, y, r, typ)
+  return idList(try("findEntitiesInCircle(" .. typ .. ")", function()
+    return api.engine.util.octree.findEntitiesInCircle(api.type.Vec2f.new(x, y), r, CT(typ))
+  end))
+end
+
+-- Ganze Karte: getEntitiesWithComponent; liefert das nichts (im Spiel 0.5.24:
+-- "Infrastruktur eingelesen: 0 Kanten" trotz Gleisen/Straßen – danach galt
+-- nach jedem Laden alles als neu gebaut und Kantenteilungen fehlte die
+-- entfernte Kante), wird die Karte in Kreisen abgesucht.
+local GRID_R, GRID_MAX = 4000, 32000
 local function entitiesInArea(area, typ)
   if area.r >= WORLD_R then
-    return list(try("getEntitiesWithComponent(" .. typ .. ")", function()
+    local ids = idList(try("getEntitiesWithComponent(" .. typ .. ")", function()
       return api.engine.getEntitiesWithComponent(CT(typ))
     end))
+    if #ids > 0 then return ids end
+    local seen, out = {}, {}
+    local step = GRID_R * 1.4
+    for x = -GRID_MAX, GRID_MAX, step do
+      for y = -GRID_MAX, GRID_MAX, step do
+        for _, id in ipairs(circleIds(x, y, GRID_R, typ)) do
+          if not seen[id] then seen[id] = true; out[#out + 1] = id end
+        end
+      end
+    end
+    table.sort(out)
+    if #out > 0 then
+      print(string.format("[lanmp] Karte in Kreisen abgesucht: %d %s gefunden", #out, typ))
+    end
+    return out
   end
-  return list(try("findEntitiesInCircle(" .. typ .. ")", function()
-    return api.engine.util.octree.findEntitiesInCircle(api.type.Vec2f.new(area.x, area.y), area.r, CT(typ))
-  end))
+  return circleIds(area.x, area.y, area.r, typ)
 end
 
 -- Kanten, die zu einer Konstruktion gehören (Bahnhofsgleise usw.), entstehen
@@ -1299,8 +1337,25 @@ local function sendBuild(op, cb)
       blog("  vom Spiel abgelehnt: " .. tostring(why))
       rejected[#rejected + 1] = "Bauvorschlag abgelehnt (" .. info .. ", " .. v.name .. ")" ..
         (why and (": " .. why) or "")
-      -- mit bestätigter Variante liegt es am Bau selbst (z. B. Kollision), nicht an der Variante
-      if idConfirmed and v.name == goodVariant then return cb(false, rejected[#rejected]) end
+      -- 0.5.25: Bis 0.5.24 gab der Empfänger hier auf, wenn die gemerkte
+      -- Variante abgelehnt wurde – im Spiel bei jedem Anschluss an eine
+      -- Stadtstraße ("Kollision", Warnung "1 Gebäude wird entfernt"). Das
+      -- Werkzeug des Bauenden reißt solche Stadtgebäude ab; dieselbe Variante
+      -- mit ignoreErrors = true tut das auch (im Log angenommen). Also erst
+      -- diese, dann die übrigen Varianten.
+      if not v.ie then
+        local alt = {}
+        for kk, vv in pairs(v) do alt[kk] = vv end
+        alt.ie, alt.name = true, v.name .. "/ie"
+        local dup = false
+        for j = k + 1, #order do
+          local o = order[j]
+          if o.ctx == alt.ctx and o.ids == alt.ids and o.seg == alt.seg and o.ie then
+            table.remove(order, j); table.insert(order, k + 1, o); dup = true; break
+          end
+        end
+        if not dup then table.insert(order, k + 1, alt) end
+      end
       attempt(k + 1)
     end)
   end
@@ -1742,6 +1797,50 @@ local function stationPos(stationEntity)
   return nil
 end
 
+-- 0.5.25: Halte-Einstellungen einer Linie (Ladeart, Mindest-/Höchstwartezeit,
+-- Ausweichgleise). Bis 0.5.24 gingen nur Haltestellen, Name und Farbe mit –
+-- im Spiel wurden Linien deshalb "nicht synchron konfiguriert".
+-- OFFEN: Feldnamen von Line.Stop wie in TPF2 (loadMode, minWaitingTime,
+-- maxWaitingTime, alternativeTerminals); jedes Feld einzeln abgesichert.
+local STOP_FIELDS = { "loadMode", "minWaitingTime", "maxWaitingTime" }
+local function readStopCfg(s)
+  local cfg, any = {}, false
+  for _, f in ipairs(STOP_FIELDS) do
+    local ok, v = pcall(function() return s[f] end)
+    if ok and (type(v) == "number" or type(v) == "boolean") then cfg[f] = v; any = true end
+  end
+  pcall(function()
+    local alt = {}
+    for _, a in ipairs(list(s.alternativeTerminals)) do
+      alt[#alt + 1] = { tonumber(a.station) or 0, tonumber(a.terminal) or 0 }
+    end
+    if #alt > 0 then cfg.alt = alt; any = true end
+  end)
+  return any and cfg or nil
+end
+
+local function applyStopCfg(stop, cfg)
+  if type(cfg) ~= "table" then return end
+  for _, f in ipairs(STOP_FIELDS) do
+    if cfg[f] ~= nil then
+      local ok, err = pcall(function() stop[f] = cfg[f] end)
+      if not ok then note("stopCfg:" .. f, false, err) end
+    end
+  end
+  if cfg.alt then
+    local ok, err = pcall(function()
+      local alt = {}
+      for i, a in ipairs(cfg.alt) do
+        local t = api.type.LineStopTerminal.new()
+        t.station, t.terminal = a[1], a[2]
+        alt[i] = t
+      end
+      stop.alternativeTerminals = alt
+    end)
+    if not ok then note("stopCfg:alt", false, err) end
+  end
+end
+
 function A.listLines()
   local res = {}
   local ids = list(try("getLinesForPlayer", function()
@@ -1755,7 +1854,8 @@ function A.listLines()
       for _, s in ipairs(list(l.stops)) do
         local sg = comp(s.stationGroup, "STATION_GROUP")
         local st = sg and list(sg.stations)[(s.station or 0) + 1]
-        stops[#stops + 1] = { pos = (st and stationPos(st)) or { x = 0, y = 0, z = 0 }, terminal = s.terminal or 0 }
+        stops[#stops + 1] = { pos = (st and stationPos(st)) or { x = 0, y = 0, z = 0 }, terminal = s.terminal or 0,
+          cfg = readStopCfg(s) }
       end
       local nameC = comp(id, "NAME")
       local colorC = comp(id, "COLOR")
@@ -1809,6 +1909,7 @@ local function makeLine(rec)
     if not stop then
       error(string.format("Haltestelle %d nicht gefunden bei %.0f/%.0f", i, s.pos.x or 0, s.pos.y or 0), 0)
     end
+    applyStopCfg(stop, s.cfg)
     stops[i] = stop
   end
   line.stops = stops
@@ -1859,7 +1960,18 @@ end
 -- Werkzeug-ID (constructionBuilder, streetTerminalBuilder, bulldozer,
 -- trackBuilder, streetBuilder …) und ProposalEventData { proposal, data, result }.
 
-function A.isBuildEvent(id, name) return name == "builder.proposalApply" end
+-- 0.5.25: Abriss kam beim Mitspieler nicht an. Der Abrisswerkzeug meldet sich
+-- womöglich nicht mit "builder.proposalApply" (OFFEN: Ereignisname in TF3 nicht
+-- dokumentiert; in TPF2 hieß er "builder.apply"). Beide Namen zählen, dazu
+-- jedes "…apply"-Ereignis des Abrisswerkzeugs.
+function A.isBuildEvent(id, name)
+  if name == "builder.proposalApply" or name == "builder.apply" then return true end
+  if type(id) == "string" and type(name) == "string" and id:lower():find("bulldoz", 1, true)
+      and name:lower():find("apply", 1, true) then
+    return true
+  end
+  return false
+end
 
 -- Bereich einer Bauaktion aus dem Vorschlag
 function A.eventArea(id, name, param)

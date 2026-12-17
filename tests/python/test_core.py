@@ -968,7 +968,15 @@ class StepLockstepTest(unittest.TestCase):
         out = check(50, dict(fp, persons="3#1/8"))
         self.assertFalse(to(out, ben)[0]["ok"])
         self.assertEqual(self.core.step_phase, "run")
-        out = check(75, dict(fp, persons="3#1/9"))
+        # 0.5.25: nur Sims weichen ab – Neuabgleich erst nach MISMATCH_LIMIT_SLOW Prüfungen
+        from tpf3mp.core import MISMATCH_LIMIT_SLOW
+        n = 75
+        for i in range(MISMATCH_LIMIT_SLOW - 2):
+            out = check(n, dict(fp, persons="3#1/%d" % (9 + i)))
+            self.assertEqual(self.core.desyncs, 0)
+            self.assertEqual(self.core.step_phase, "run")
+            n += 25
+        out = check(n, dict(fp, persons="3#1/99"))
         self.assertEqual(self.core.desyncs, 1)
         self.assertEqual(self.core.step_phase, "sync")
         self.assertIn("step_pause", types(out, HOST_PID))

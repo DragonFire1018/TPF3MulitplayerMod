@@ -28,7 +28,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.24"
+Session.VERSION = "0.5.25"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -294,6 +294,9 @@ function Session:handle(msg, now)
     -- Mitspieler laden gleich die Karte des Gastgebers: eigene Bauten bis
     -- dahin gehen verloren (der Gastgeber nimmt im Abgleich keine an)
     if not self:isHost() then self.syncLosesBuilds = true end
+    -- 0.5.25: Der Gastgeber ist nach dem Abgleich meist zuerst wieder im Spiel.
+    -- Bis alle denselben Stand geladen haben, warnt die Spielleiste: nicht bauen.
+    self.syncWait = true
     self.notice = "Karten-Abgleich (" .. tostring(msg.reason) .. ") – bitte nicht bauen, gleich geht es weiter."
   elseif t == "step_load" then
     if self:isHost() and msg.token ~= nil and msg.token == self.loadedToken then
@@ -1048,6 +1051,11 @@ function Session:onStepStart(msg, now)
     -- (während des Abgleichs werden Aktionen ohnehin abgewiesen).
     self.dirtyAreas = {}
     self.syncLosesBuilds, self.syncBuildWarned = nil, nil
+    if self.syncWait then
+      self.syncWait = nil
+      self.notice = "Alle Mitspieler sind synchron – es kann wieder gebaut werden."
+      self:log(self.notice)
+    end
     self.infra:fullScan()
     self.fleet:baseline()
   end
@@ -1757,6 +1765,7 @@ function Session:viewModel(now)
     connected = st.connected, host = st.hostAddress, players = players,
     sync = sync, speed = speed, stepMode = self.stepOn, turn = s and s.done or nil,
     queue = #self.applyQueue, stats = self.stats, notice = self.notice,
+    warn = self.syncWait and "NICHT BAUEN – warte, bis alle Mitspieler die Karte geladen haben" or nil,
     chat = self.chat, log = self.logLines,
     syncInfo = self.syncInfo, lobbyStarted = st.lobbyStarted ~= false,
     dettest = self.dettest and (self.dettest.phase == "run"

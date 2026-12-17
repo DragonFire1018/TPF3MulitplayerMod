@@ -175,6 +175,18 @@ class EndToEndTest(unittest.TestCase):
         self.assertGreaterEqual(c["reloads"], 2, dump())
 
     def run_session(self, mode, duration):
+        # 0.5.25: Weichen nur Sims ab, gleicht die Bridge erst nach
+        # MISMATCH_LIMIT_SLOW Prüfungen ab; die kurzen Läufe hier prüfen das
+        # Erkennen, nicht die Geduld.
+        import tpf3mp.core as core_mod
+        old_slow = core_mod.MISMATCH_LIMIT_SLOW
+        core_mod.MISMATCH_LIMIT_SLOW = core_mod.MISMATCH_LIMIT
+        try:
+            return self._run_session(mode, duration)
+        finally:
+            core_mod.MISMATCH_LIMIT_SLOW = old_slow
+
+    def _run_session(self, mode, duration):
         tmp = tempfile.mkdtemp(prefix="lanmp_e2e_")
         dirs = {k: os.path.join(tmp, k) for k in ("host_ex", "host_save", "client_ex", "client_save")}
         for d in dirs.values():
