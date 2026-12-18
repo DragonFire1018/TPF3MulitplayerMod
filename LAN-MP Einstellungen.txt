@@ -32,14 +32,24 @@ lockstep =
 #                      steht, der Gastgeber gibt Runden vor
 takt =
 
+# Nur beim Gastgeber: Weichen nur Sims, Fahrzeugpositionen oder
+# Stadtgebaeude ab, wird die Karte seit 0.5.27 NICHT mehr neu geladen.
+#   abweichung_neuladen = an -> doch neu laden (wie bis 0.5.26)
+abweichung_neuladen =
+
 # Nur beim Gastgeber, nur im Schritt-Lockstep: Gleichlauf-Hilfen fuer die
 # Skripte des Spiels (Staedte, Industrien ...).
 #   zufall = aus        -> Zufallszahlen NICHT auf allen PCs gleich machen
 #                          (Standard: an)
-#   reihenfolge = sortiert -> Tabellen in fester Reihenfolge durchlaufen
-#                          (Test: kann die Simulation verlangsamen)
+#   reihenfolge = aus   -> Tabellen NICHT sortiert durchlaufen (Standard
+#                          seit 0.5.27: sortiert; abschalten, falls die
+#                          Simulation dadurch spuerbar langsamer wird)
+#   stadtbewertung = aus -> Verschmutzung/Laerm/Verkehr der Staedte NICHT
+#                          runden (Standard: auf 1/64 gerundet, damit PCs
+#                          mit anderer Kernzahl gleich rechnen)
 zufall =
 reihenfolge =
+stadtbewertung =
 
 # Spielordner von Transport Fever 3 (dort liegt TransportFever3.exe). Nur
 # noetig, wenn die Bridge ihn nicht selbst findet (z.B. GOG/Epic). Damit

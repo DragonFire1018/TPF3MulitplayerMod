@@ -70,6 +70,14 @@ MISMATCH_LIMIT = 2           # so oft hintereinander, bevor neu synchronisiert w
 # ganze Karte neu – das Spiel stockte ständig.
 MISMATCH_LIMIT_SLOW = 6
 SLOW_KEYS = {"vehicles", "persons", "buildings"}
+# 0.5.27: Weichen NUR diese Simulationswerte ab, wird gar nicht mehr neu
+# abgeglichen (Standard). Befund aus den Logs von 0.5.24/0.5.26: über 60 von
+# 64 Neuabgleichen kamen allein von Sims, Fahrzeugpositionen und
+# Stadtgebäuden. Exakt gleich bleiben sie nur mit Eingriffen ins Spiel selbst
+# (MPFever: Lua-Hash-Startwert, Thread-Pool, Tick-Zähler …), und das Neuladen
+# störte den Spielfluss mehr als die Abweichung. Gebautes (Gleise, Straßen,
+# Bauwerke, Linien, Fahrzeuganzahl) löst weiterhin einen Abgleich aus.
+DRIFT_RESYNC = False
 REPAIR_DELAY = 8.0           # s: Abgleich nach einem Bau, den ein Mitspieler nicht anwenden konnte (None: aus)
 
 # Determinismus-Test: Simulationsschritte je Runde; nach jeder Runde wird verglichen
@@ -293,7 +301,7 @@ class Player:
 class HostCore:
     def __init__(self, host_name="Gastgeber", players_file=None, clock=time.time, on_log=None, lobby=False,
                  world_sync_minutes=0, bridge_version=__version__, step_mode=False, det_random=True,
-                 det_order=False, host_game=None, step_window=STEP_WINDOW, step_style="takt"):
+                 det_order=True, det_towns=True, drift_resync=None, host_game=None, step_window=STEP_WINDOW, step_style="takt"):
         self.clock = clock
         self.bridge_version = bridge_version
         self.on_log = on_log
@@ -337,6 +345,8 @@ class HostCore:
         # stehen im Spielstand, gelten ab dem Laden auf allen PCs
         self.det_random = bool(det_random)
         self.det_order = bool(det_order)
+        self.det_towns = bool(det_towns)
+        self.drift_resync = DRIFT_RESYNC if drift_resync is None else bool(drift_resync)
         # Vorlauf: der Takt darf dem langsamsten Rechner so viele Runden voraus
         # sein. 1 = jede Runde erst nach allen Bestätigungen (exakter, aber jede
         # Runde kostet einen ganzen Hin- und Rückweg); 2+ = flüssiger, eine
@@ -581,7 +591,7 @@ class HostCore:
         if self.step_mode:
             # Wer diesen Spielstand lädt, hält das Spiel sofort an (Runden kommen vom Gastgeber)
             msg["stepMode"] = True
-            msg["det"] = {"random": self.det_random, "order": self.det_order}
+            msg["det"] = {"random": self.det_random, "order": self.det_order, "towns": self.det_towns}
         return msg
 
     def waiting_for_save(self):
@@ -1639,7 +1649,15 @@ class HostCore:
             self.log(f"{mode}: {where} bei {q.name} anders als beim Gastgeber: {reason}")
             out.append((pid, {"t": "sync_status", "ok": False, "turn": n, "reason": reason}))
             slow_labels = {STEP_LABELS[k] for k in SLOW_KEYS}
-            limit = MISMATCH_LIMIT_SLOW if all(h in slow_labels for h in hard) else MISMATCH_LIMIT
+            only_drift = all(h in slow_labels for h in hard)
+            if only_drift and not self.drift_resync:
+                # nur Simulation weicht ab: kein Neuladen (DRIFT_RESYNC)
+                self.step_stats["drift"] = self.step_stats.get("drift", 0) + 1
+                if st["mismatch"][pid] == 1:
+                    self.log(f"{mode}: nur Simulation weicht ab ({reason}) – kein Neuabgleich, "
+                             "Gebautes ist gleich")
+                continue
+            limit = MISMATCH_LIMIT_SLOW if only_drift else MISMATCH_LIMIT
             if st["mismatch"][pid] >= limit:
                 bad.append((q, reason))
             elif limit > MISMATCH_LIMIT:
@@ -1696,7 +1714,7 @@ class HostCore:
                 "speed": self.step_speed, "steps": self._step_steps(), "msPerStep": self.step_ms,
                 "waiting": st.get("waiting"), "interval": STEP_INTERVAL, "stats": dict(self.step_stats),
                 "window": self.step_window,
-                "det": {"random": self.det_random, "order": self.det_order}}
+                "det": {"random": self.det_random, "order": self.det_order, "towns": self.det_towns}}
 
     # Determinismus-Test --------------------------------------------------------
     #

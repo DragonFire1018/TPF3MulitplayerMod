@@ -106,6 +106,27 @@ test("Einmündung in eine Stadtstraße: die geteilte Stadtstraße geht mit", fun
   truthy(ib:scanArea(area, false, true) == nil, "kein Echo beim Mitspieler")
 end)
 
+test("langer Abriss über den eingelesenen Bereich hinaus geht ganz mit (0.5.27)", function()
+  local a, b = twoWorlds()
+  local ids = {}
+  for _, w in ipairs({ a, b }) do
+    for i = 0, 5 do
+      local id = w:addEdge({ x = i * 400, y = 0, z = 0 }, { x = (i + 1) * 400, y = 0, z = 0 }, "TRACK")
+      if w == a then ids[#ids + 1] = id end
+    end
+  end
+  local ia, ib = Infra.new(a:api()), Infra.new(b:api())
+  ia:fullScan(); ib:fullScan()
+  -- bei A die ganze Strecke abreißen; eingelesen wird nur ein Kreis am Anfang
+  for _, id in ipairs(ids) do a:removeEdge(id) end
+  local op = ia:scanArea({ x = 200, y = 0, r = 300 }, false, "auto")
+  truthy(op and #op.edgesRemove == 6, "alle 6 Kanten entfernt erwartet, ist: " .. (op and #op.edgesRemove or "nil"))
+  b:api().applyBuild(op, function() end); flush(b)
+  ib:scanArea(Infra.opArea(op), true)
+  eq(b:summary().edges, a:summary().edges)
+  truthy(ib:scanArea({ x = 1200, y = 0, r = 2000 }) == nil, "kein Echo beim Mitspieler")
+end)
+
 test("Stadtwachstum ohne eigene Bauaktion wird nicht gesendet", function()
   local a = twoWorlds()
   local ia = Infra.new(a:api()); ia:fullScan()
@@ -965,6 +986,51 @@ test("einsetzen ohne rawget/rawset (wie in den Lua-Zuständen des Spiels)", func
   eq(res, { "Zufall", "Reihenfolge" })
   truthy(okIter, "pairs: " .. tostring(keys))
   eq(keys, { "a", "b", "c" })
+end)
+
+test("Stadtbewertung: auf 1/64 gerundet, Liste mit ersetzt, nur einmal", function()
+  local D2 = dofile("mod/lan_multiplayer_1/content/lanmp/determinism.lua")
+  local tu = {
+    getRatingPollution = function() return 0.7808833144 end,
+    getRatingNoise = function() return 0.6701461792 end,
+    getRatingTraffic = function() return 0.9849569798 end,
+  }
+  local list = { pollution = { getRating = tu.getRatingPollution } }
+  tu.GetRating = function(key) return list[key] end
+  local asked = {}
+  local function loader(path)
+    asked[#asked + 1] = path
+    if path == "::/game_mechanics/towns/town_util.tl" then return tu end
+    error("not found")
+  end
+  local txt = D2.installTownRatings(loader)
+  truthy(txt:find("1/64", 1, true), txt)
+  eq(tu.getRatingPollution(), 50 / 64)
+  eq(tu.getRatingNoise(), 43 / 64)
+  eq(tu.getRatingTraffic(), 63 / 64)
+  eq(list.pollution.getRating(), 50 / 64, "Bewertungsliste nutzt die gerundete Funktion")
+  -- dieselben Werte mit den letzten Stellen des anderen PCs
+  eq(D2.quantize(0.7808838594, 64), D2.quantize(0.7808833144, 64))
+  -- zweimal einsetzen rundet nicht doppelt und behält das Original
+  D2.installTownRatings(loader)
+  eq(tu.getRatingPollution(), 50 / 64)
+  eq(tu.__lanmpOrig_getRatingPollution(), 0.7808833144)
+  truthy(D2.installTownRatings(nil):find("kein ug_require", 1, true))
+  truthy(D2.installTownRatings(function() error("x") end):find("nicht gefunden", 1, true))
+end)
+
+test("einsetzen mit towns und Zufall je Schritt neu gestartet", function()
+  local D2 = dofile("mod/lan_multiplayer_1/content/lanmp/determinism.lua")
+  local seeds = {}
+  local tu = { getRatingPollution = function() return 0.1 end }
+  local env = { math = { random = function() return 0.5 end, randomseed = function(s) seeds[#seeds + 1] = s end },
+    pairs = pairs, next = next, debug = debug, ug_require = function() return tu end }
+  local res = D2.install(env, { random = true, order = true, towns = true, gameTime = function() return 1 end })
+  eq(#res, 3)
+  truthy(res[3]:find("Stadtbewertung gerundet", 1, true), res[3])
+  eq(D2.install(env, { towns = true }), {})
+  D2.stepReseed(1000); D2.stepReseed(1000); D2.stepReseed(1200)
+  eq(seeds, { 1000, 1200 }, "einmal je Spielzeit")
 end)
 
 print("Gleichtakt: Simulationsteil")

@@ -239,7 +239,7 @@ class Printer:
 class HostRuntime:
     def __init__(self, name, exchange_dir, save_dir, port=DEFAULT_PORT, bind="0.0.0.0",
                  discovery_port=None, quiet=False, lobby=False, web_port=None, world_sync_minutes=0,
-                 step_mode=False, det_random=True, det_order=False, game=None, log_file=None, verbose="normal",
+                 step_mode=False, det_random=True, det_order=True, det_towns=True, drift_resync=None, game=None, log_file=None, verbose="normal",
                  step_window=None, step_style="takt"):
         self.out = Printer(quiet, verbose)
         if log_file:
@@ -248,7 +248,7 @@ class HostRuntime:
         announce_exchange(self)
         self.core = HostCore(name, players_file=os.path.join(exchange_dir, "players.json"), on_log=self.out,
                              lobby=lobby, world_sync_minutes=world_sync_minutes, step_mode=step_mode,
-                             det_random=det_random, det_order=det_order, host_game=game, step_style=step_style,
+                             det_random=det_random, det_order=det_order, det_towns=det_towns, drift_resync=drift_resync, host_game=game, step_style=step_style,
                              **({"step_window": step_window} if step_window else {}))
         self.core.on_trace = self.out.detail
         self.verbose = verbose

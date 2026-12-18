@@ -137,7 +137,78 @@ end
 -- silent=true: nur Cache aktualisieren (z.B. nach Anwenden einer Fremd-Operation).
 -- byBuild=true: Bereich einer eigenen Bauaktion – dann gehen auch geteilte oder
 -- entfernte Stadtstraßen mit (siehe Infra.town).
+-- 0.5.27: Abriss vollständig erfassen. Bis 0.5.26 galt eine Kante nur als
+-- entfernt, wenn ihr Anfang, Ende oder ihre Mitte im eingelesenen Kreis lag.
+-- Wer eine lange Strecke abriss, deren Teile über den Kreis hinausgingen,
+-- schickte nur einen Teil davon – beim Mitspieler blieb der Rest stehen und
+-- überlappte später. Hat ein Einlesen etwas Entferntes gefunden, werden alle
+-- bekannten Kanten und Bauwerke auf ihr Fortbestehen geprüft; liegen
+-- verschwundene außerhalb, wird ein Kreis um alles zusammen noch einmal
+-- eingelesen (so gehen auch Ersatzteile dort mit, z.B. geteilte Kanten).
+local GROW_MARGIN = 30
+local GROW_MAX = 2000
+function Infra:goneOutside(area)
+  local pts = {}
+  local api = self.api
+  -- (weiter als GROW_MAX vom Kreis: hat mit diesem Abriss nichts zu tun)
+  local function out(p)
+    if not p or util.inCircle(p, area) then return false end
+    return util.dist2d(p, area) <= area.r + GROW_MAX
+  end
+  for id, entry in pairs(self.edges) do
+    local r = entry.rec
+    if (out(r.p0) or out(r.p1)) and not api.entityExists(id) then
+      pts[#pts + 1] = r.p0; pts[#pts + 1] = r.p1
+    end
+  end
+  for id, entry in pairs(self.town) do
+    local r = entry.rec
+    if (out(r.p0) or out(r.p1)) and not api.entityExists(id) then
+      pts[#pts + 1] = r.p0; pts[#pts + 1] = r.p1
+    end
+  end
+  for id, entry in pairs(self.cons) do
+    if out(entry.rec.pos) and not api.entityExists(id) then pts[#pts + 1] = entry.rec.pos end
+  end
+  return pts
+end
+
+-- Kreis um einen Kreis und weitere Punkte (Mittelpunkt der Umrandung)
+function Infra.enclose(area, pts)
+  local x0, x1, y0, y1 = area.x - area.r, area.x + area.r, area.y - area.r, area.y + area.r
+  for _, p in ipairs(pts) do
+    x0, x1 = math.min(x0, p.x), math.max(x1, p.x)
+    y0, y1 = math.min(y0, p.y), math.max(y1, p.y)
+  end
+  local cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+  local r = math.sqrt((x1 - cx) ^ 2 + (y1 - cy) ^ 2) + GROW_MARGIN
+  return { x = cx, y = cy, z = area.z, r = r }
+end
+
+local function mergeOps(a, b)
+  if not a then return b end
+  if not b then return a end
+  for k, list in pairs(b) do
+    if type(list) == "table" and type(a[k]) == "table" then
+      for _, v in ipairs(list) do a[k][#a[k] + 1] = v end
+    end
+  end
+  return a
+end
+
 function Infra:scanArea(area, silent, byBuild)
+  self.lastRemoved = 0
+  local op = self:scanAreaOnce(area, silent, byBuild)
+  if (self.lastRemoved or 0) == 0 then return op end
+  local pts = self:goneOutside(area)
+  if #pts == 0 then return op end
+  local big = Infra.enclose(area, pts)
+  self.log(string.format("[lanmp-bau] Abriss reicht über den Bereich hinaus (%d Punkte): lese r=%.0f m statt %.0f m",
+    #pts, big.r, area.r))
+  return mergeOps(op, self:scanAreaOnce(big, silent, byBuild))
+end
+
+function Infra:scanAreaOnce(area, silent, byBuild)
   local api = self.api
   local op = emptyOp()
   local townNow = {}         -- Stadtstraßen jetzt im Bereich
@@ -321,6 +392,8 @@ function Infra:scanArea(area, silent, byBuild)
     if not usedAdd[i] then op.consAdd[#op.consAdd + 1] = conNet(a) end
   end
 
+  self.lastRemoved = (self.lastRemoved or 0) + #op.edgesRemove + #op.consRemove + #op.consUpdate
+    + #removed
   if silent or Infra.isEmpty(op) then return nil end
   -- Fehlersuche (0.5.24): was als Bauaktion hinausgeht
   self.log(string.format("[lanmp-bau] erfasst: %d Kanten neu, %d weg, %d Objekte neu, %d weg, %d Bauwerke neu, %d weg, %d Ausbau",

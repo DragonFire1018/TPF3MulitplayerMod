@@ -179,12 +179,14 @@ class EndToEndTest(unittest.TestCase):
         # MISMATCH_LIMIT_SLOW Prüfungen ab; die kurzen Läufe hier prüfen das
         # Erkennen, nicht die Geduld.
         import tpf3mp.core as core_mod
-        old_slow = core_mod.MISMATCH_LIMIT_SLOW
+        # 0.5.27: ohne Neuladen bei reiner Simulations-Abweichung (DRIFT_RESYNC)
+        old_slow, old_drift = core_mod.MISMATCH_LIMIT_SLOW, core_mod.DRIFT_RESYNC
         core_mod.MISMATCH_LIMIT_SLOW = core_mod.MISMATCH_LIMIT
+        core_mod.DRIFT_RESYNC = True
         try:
             return self._run_session(mode, duration)
         finally:
-            core_mod.MISMATCH_LIMIT_SLOW = old_slow
+            core_mod.MISMATCH_LIMIT_SLOW, core_mod.DRIFT_RESYNC = old_slow, old_drift
 
     def _run_session(self, mode, duration):
         tmp = tempfile.mkdtemp(prefix="lanmp_e2e_")

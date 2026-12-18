@@ -20,9 +20,10 @@
 --        unverändert (deren Reihenfolge hängt nicht vom Startwert ab).
 --     OFFEN: ob die Skripte des Spiels das globale pairs zur Laufzeit holen
 --     (dann wirkt es) oder vorher in eine lokale Variable kopiert haben, und
---     wie viel Rechenzeit das Sortieren kostet. Darum nur auf Wunsch
---     (Einstellung "reihenfolge = sortiert"); der Schritt-Lockstep zeigt mit
---     seinen exakten Prüfungen, ob es hilft.
+--     wie viel Rechenzeit das Sortieren kostet. Seit 0.5.27 standardmäßig an
+--     (Städte); abschaltbar mit "reihenfolge = aus".
+--  3. Stadtbewertungen (Verschmutzung, Lärm, Verkehr) rechnet das Spiel auf
+--     seinem Thread-Pool -> D.installTownRatings rundet sie (0.5.27).
 --
 -- Eingesetzt wird beides nur im Schritt-Lockstep und nur beim ersten
 -- update() nach dem Laden (Flags im Spielstand), damit es auf allen PCs ab
@@ -174,6 +175,78 @@ function D.makeSortedPairs(origPairs, origNext)
   return sortedPairs
 end
 
+-- Stadtbewertungen (0.5.27). Verschmutzung und Lärm summiert das Spiel aus
+-- dem Emissionsraster auf seinem Thread-Pool, den Verkehr aus seiner
+-- Verkehrskarte. PCs mit anderer Thread-Zahl bekommen dabei andere letzte
+-- Stellen (MPFever, Kommentar zu DET.townRatingList: 0.7808833144 gegen
+-- 0.7808838594 für dieselbe Stadt im selben Schritt). Das Stadt-Skript
+-- merkt sich die Bewertung und lässt danach wachsen – die Städte laufen
+-- auseinander. Gerundet auf Stufen von 1/RATING_STEPS rechnen alle PCs mit
+-- derselben Zahl (außer ein Wert liegt genau auf einer Stufengrenze).
+D.RATING_STEPS = 64
+D.TOWN_UTIL_PATHS = { "/game_mechanics/towns/town_util.tl", "::/game_mechanics/towns/town_util.tl" }
+D.TOWN_RATINGS = {
+  { fn = "getRatingPollution", key = "pollution" },
+  { fn = "getRatingNoise", key = "noise" },
+  { fn = "getRatingTraffic", key = "traffic_congestion" },
+}
+
+function D.quantize(v, steps)
+  if type(v) ~= "number" or v ~= v or not steps then return v end
+  return math.floor(v * steps + 0.5) / steps
+end
+
+-- Bewertungsfunktionen des Stadt-Moduls runden lassen. loader: ug_require
+-- (lädt das Modul einmal je Lua-Zustand und gibt danach dieselbe Tabelle).
+-- Rückgabe: Text fürs Log.
+-- OFFEN: Pfad und Funktionsnamen stammen aus MPFever (TF3-Build 40420+),
+-- nicht aus der Scripting-Referenz; fehlen sie, bleibt alles wie es ist.
+function D.installTownRatings(loader, steps)
+  steps = steps or D.RATING_STEPS
+  if type(loader) ~= "function" then return "Stadtbewertung: kein ug_require" end
+  local tu
+  for _, path in ipairs(D.TOWN_UTIL_PATHS) do
+    local ok, m = pcall(loader, path)
+    if ok and type(m) == "table" and type(m.getRatingPollution) == "function" then tu = m; break end
+  end
+  if not tu then return "Stadtbewertung: Stadt-Modul nicht gefunden (ungerundet)" end
+  local said = {}
+  for _, r in ipairs(D.TOWN_RATINGS) do
+    local orig = tu[r.fn]
+    local mark = "__lanmpOrig_" .. r.fn
+    if type(orig) ~= "function" then
+      said[#said + 1] = r.key .. " fehlt"
+    else
+      if tu[mark] == nil then
+        tu[mark] = orig
+        tu[r.fn] = function(...) return D.quantize(orig(...), steps) end
+      end
+      local wrapped = tu[r.fn]
+      -- Die Bewertungsliste des Moduls kann die Funktion schon beim Laden
+      -- übernommen haben; dann auch dort ersetzen.
+      local okG, entry = pcall(function() return tu.GetRating and tu.GetRating(r.key) end)
+      local listed = ""
+      if okG and type(entry) == "table" then
+        if entry.getRating == tu[mark] then pcall(function() entry.getRating = wrapped end) end
+        listed = entry.getRating == wrapped and " (Liste)" or " (Liste nutzt sie nicht)"
+      end
+      said[#said + 1] = r.key .. listed
+    end
+  end
+  return "Stadtbewertung gerundet auf 1/" .. steps .. ": " .. table.concat(said, ", ")
+end
+
+-- Den eingebauten Zufallsgenerator in jedem Simulationsschritt aus der
+-- Spielzeit neu starten (wie MPFever): Skripte, die sich math.random vor
+-- dem Einsetzen in eine eigene Variable gemerkt haben, ziehen dann auf allen
+-- PCs dieselben Zahlen.
+function D.stepReseed(t)
+  local seed = D.origRandomseed
+  if type(seed) ~= "function" or t == nil or t == D.lastReseed then return end
+  D.lastReseed = t
+  pcall(seed, math.floor(tonumber(t) or 0) % MOD32)
+end
+
 -- In einen Lua-Zustand (env, z.B. _G) einsetzen. Nur einmal je Zustand.
 -- opts: random=true/false, order=true/false, gameTime=function, log=function
 -- Ohne rawget/rawset: Die Lua-Zustände der Simulation haben sie nicht (im
@@ -197,6 +270,11 @@ function D.install(env, opts)
     env.pairs = D.makeSortedPairs(D.origPairs, env.next)
     D.orderInstalled = true
     res[#res + 1] = "Reihenfolge"
+  end
+  if opts.towns and not D.townsInstalled then
+    D.townsInstalled = true
+    local ok, txt = pcall(D.installTownRatings, env.ug_require, opts.ratingSteps)
+    res[#res + 1] = ok and txt or ("Stadtbewertung: Fehler " .. tostring(txt))
   end
   if opts.log and #res > 0 then
     opts.log("Gleichlauf-Hilfen in der Simulation aktiv: " .. table.concat(res, ", "))

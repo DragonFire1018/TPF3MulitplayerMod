@@ -172,7 +172,9 @@ def main(argv=None):
                          web_port=web_port, world_sync_minutes=args.world_sync,
                          step_mode=args.lockstep or settings.get("lockstep", "").strip().lower() in ("1", "ja", "an", "true"),
                          det_random=settings.get("zufall", "").strip().lower() not in ("aus", "nein", "0", "false"),
-                         det_order=settings.get("reihenfolge", "").strip().lower() in ("sortiert", "ja", "an", "1", "true"),
+                         det_order=settings.get("reihenfolge", "").strip().lower() not in ("aus", "nein", "0", "false", "unsortiert"),
+                         det_towns=settings.get("stadtbewertung", "").strip().lower() not in ("aus", "nein", "0", "false"),
+                         drift_resync=settings.get("abweichung_neuladen", "").strip().lower() in ("an", "ja", "1", "true"),
                          game=game, log_file=log_file, verbose=verbose, step_window=window,
                          step_style=step_style(args.takt or settings.get("takt", "")))
         for line in header:

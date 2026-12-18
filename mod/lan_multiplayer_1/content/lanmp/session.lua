@@ -28,7 +28,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.26"
+Session.VERSION = "0.5.27"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -342,7 +342,8 @@ function Session:onSaveRequest(msg)
   -- Gleichlauf-Hilfen der Simulation (determinism.lua, eingesetzt beim Laden)
   local det = type(msg.det) == "table" and msg.det or {}
   self.store.detRandom = (msg.stepMode and det.random == false) and false or nil
-  self.store.detOrder = (msg.stepMode and det.order == true) and true or nil
+  self.store.detOrder = (msg.stepMode and det.order == false) and false or nil
+  self.store.detTowns = (msg.stepMode and det.towns == false) and false or nil
   -- Ablauf: kurz warten (laufende Bauaktion abschließen), dann alle noch nicht
   -- gesendeten lokalen Änderungen erfassen und den Mod-Zustand sichern, dann
   -- – sobald der Engine-Zustand ihn übernommen hat – speichern.

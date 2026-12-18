@@ -121,7 +121,9 @@ local function installDeterminism(state)
 	if not (lan and lan.stepMode) then return end
 	local okI, err = pcall(Determinism.install, _G, {
 		random = lan.detRandom ~= false,
-		order = lan.detOrder == true,
+		-- 0.5.27: sortiert und Stadtbewertung standardmäßig an (Städte)
+		order = lan.detOrder ~= false,
+		towns = lan.detTowns ~= false,
 		gameTime = simGameTime,
 		log = function(msg) GameApi.log("[LAN-MP] " .. msg) end,
 	})
@@ -141,6 +143,11 @@ end
 
 function script.update(userParams, state, dt)
 	if not detChecked then installDeterminism(state) end
+	if Determinism.randomInstalled then
+		-- eingebauten Generator je Schritt aus der Spielzeit neu starten
+		local okT, t = pcall(simGameTime)
+		if okT then Determinism.stepReseed(t) end
+	end
 	if not subscribed then
 		-- mehrfaches Abonnieren ist erlaubt (das Spiel selbst abonniert
 		-- Ereignisse in jedem update, siehe guides/scripting)

@@ -968,9 +968,20 @@ class StepLockstepTest(unittest.TestCase):
         out = check(50, dict(fp, persons="3#1/8"))
         self.assertFalse(to(out, ben)[0]["ok"])
         self.assertEqual(self.core.step_phase, "run")
+        # 0.5.27: Standard – reine Simulations-Abweichung lädt nie neu
+        n = 75
+        for i in range(10):
+            out = check(n, dict(fp, persons="3#1/%d" % (20 + i), buildings="x%d" % i))
+            self.assertFalse(to(out, ben)[0]["ok"])
+            n += 25
+        self.assertEqual(self.core.desyncs, 0)
+        self.assertEqual(self.core.step_phase, "run")
+        self.assertGreaterEqual(self.core.step_stats["drift"], 10)
+        # mit abweichung_neuladen = an: wie 0.5.25
+        self.core.drift_resync = True
+        self.core.step["mismatch"][ben] = 1
         # 0.5.25: nur Sims weichen ab – Neuabgleich erst nach MISMATCH_LIMIT_SLOW Prüfungen
         from tpf3mp.core import MISMATCH_LIMIT_SLOW
-        n = 75
         for i in range(MISMATCH_LIMIT_SLOW - 2):
             out = check(n, dict(fp, persons="3#1/%d" % (9 + i)))
             self.assertEqual(self.core.desyncs, 0)
@@ -1013,7 +1024,7 @@ class StepLockstepTest(unittest.TestCase):
                         lobby=True, step_mode=True, det_order=True, step_style="runden")
         core.join("Ben")
         req = [m for m in to(core.start_game(), HOST_PID) if m["t"] == "save_request"][0]
-        self.assertEqual(req["det"], {"random": True, "order": True})
+        self.assertEqual(req["det"], {"random": True, "order": True, "towns": True})
 
     def test_check_skipped_while_a_late_op_is_only_at_the_builder(self):
         (ben,), e = self.start_with("Ben")
