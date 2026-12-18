@@ -257,8 +257,40 @@ end
 -- nach jedem Laden alles als neu gebaut und Kantenteilungen fehlte die
 -- entfernte Kante), wird die Karte in Kreisen abgesucht.
 local GRID_R, GRID_MAX = 4000, 32000
+
+-- 0.5.26: Alle Kanten über das Straßennetz. Die Schleife über alle Objekte mit
+-- einer Komponente lehnt das Spiel für BASE_EDGE/BASE_NODE ab ("Cannot loop
+-- over this component type" – im Spiel von MPFever festgestellt; bei uns im
+-- Log 0.5.24 nach jedem Laden "0 Kanten"). streetSystem.getNode2SegmentMap()
+-- liefert jeden Knoten mit seinen Kanten.
+local function allEdgeIds()
+  local m = try("getNode2SegmentMap", function()
+    return api.engine.system.streetSystem.getNode2SegmentMap()
+  end)
+  if not m then return {} end
+  local seen, out = {}, {}
+  pcall(function()
+    for _, segs in pairs(m) do
+      local n = 0
+      pcall(function() n = #segs end)
+      for i = 1, n do
+        local e = segs[i]
+        if type(e) == "number" and not seen[e] then seen[e] = true; out[#out + 1] = e end
+      end
+    end
+  end)
+  table.sort(out)
+  return out
+end
+
+A.allEdgeIds = allEdgeIds
+
 local function entitiesInArea(area, typ)
   if area.r >= WORLD_R then
+    if typ == "BASE_EDGE" then
+      local ids = allEdgeIds()
+      if #ids > 0 then return ids end
+    end
     local ids = idList(try("getEntitiesWithComponent(" .. typ .. ")", function()
       return api.engine.getEntitiesWithComponent(CT(typ))
     end))

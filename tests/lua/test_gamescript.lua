@@ -277,6 +277,16 @@ check(GameApi.simFingerprint().persons ~= fp1.persons, "Änderung eines Einwohne
 api.engine.util.vehicle.getPosition = function(id) return { x = id * 10 + 0.01, y = 5, z = 1 } end
 check(GameApi.simFingerprint().vehicles ~= fp1.vehicles, "1 cm Fahrzeugbewegung wird erkannt")
 api.engine.getComponent, api.engine.getEntitiesWithComponent = origGet, origEnts
+-- 0.5.26: alle Kanten über das Straßennetz (die Schleife über BASE_EDGE lehnt das Spiel ab)
+do
+  local sys = api.engine.system
+  local had = rawget(sys, "streetSystem")
+  rawset(sys, "streetSystem", { getNode2SegmentMap = function() return { [5] = { 12, 10 }, [6] = { 10, 11 }, [7] = {} } end })
+  local ids = GameApi.allEdgeIds()
+  check(#ids == 3 and ids[1] == 10 and ids[2] == 11 and ids[3] == 12,
+    "alle Kanten aus streetSystem.getNode2SegmentMap (jede einmal, sortiert)")
+  rawset(sys, "streetSystem", had)
+end
 api.cmd.debug = nil
 local errText
 GameApi.performSimulationSteps(5, function(ok, err) stepped, errText = ok, err end)

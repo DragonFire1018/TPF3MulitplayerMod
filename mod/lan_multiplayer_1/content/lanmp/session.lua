@@ -28,7 +28,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.25"
+Session.VERSION = "0.5.26"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -48,6 +48,7 @@ local STEP_WAIT_REPORT = 5        -- s ohne Fortschritt: melden, worauf die Mod 
 local STEP_DONE_RESEND = 2        -- s ohne neue Runde: eigenes "turn_done" wiederholen (falls verloren)
 local STEP_TRACE_EVERY = 2        -- s: Zustand der Runden an die Bridge (Konsolenfenster)
 local TAKT_POS_EVERY = 0.1        -- s: eigene Spielzeit an den Gastgeber
+local CAMSCAN_TAKT = 1.0          -- s: Kamera-Scan im Gleichtakt (0.5.26)
 local TAKT_ACTIVE = 1.0           -- s nach einer Eingabe gilt man als "baut gerade"
 local TAKT_READ_EVERY = 0.1       -- s: Ergebnisse des Simulationsteils lesen (state:get() kopiert den ganzen Zustand)
 local TAKT_ACK_EVERY = 0.25       -- s: gelesene Ergebnisse dem Simulationsteil bestätigen
@@ -622,12 +623,21 @@ function Session:captureLocal(now, force, buildsOnly)
   end
 
   -- 3) Sicherheitsnetz: Bereich um die Kamera regelmäßig prüfen
-  if not self:busy() and #self.dirtyAreas == 0 and self:every("camscan", 5.0, now) then
+  -- 0.5.26: Im Spiel (0.5.24) war das der einzige Weg, auf dem Bauten erfasst
+  -- wurden (die Bau-Ereignisse kamen nicht an, siehe onGuiEvent). Im Gleichtakt
+  -- darum öfter (der Zeitstempel ist der Zeitpunkt des Scans) und mit den
+  -- Stadtstraßen, die der Bau geteilt hat.
+  local takt = self.step and self.step.style == "takt"
+  if not self:busy() and #self.dirtyAreas == 0 and self:every("camscan", takt and CAMSCAN_TAKT or 5.0, now) then
     local cam = self.api.getCamera()
     if cam then
       local r = math.min(math.max((cam.dist or 500) * 1.5, 400), 3000)
-      local op = self.infra:scanArea({ x = cam.x, y = cam.y, r = r }, false)
-      if op then self:sendOp("build", op) end
+      local op = self.infra:scanArea({ x = cam.x, y = cam.y, r = r }, false, "auto")
+      if op then
+        self.stats.camCaptures = (self.stats.camCaptures or 0) + 1
+        if self:tracing() then self:log("Bau über den Kamera-Scan erfasst (kein Bau-Ereignis)") end
+        self:sendOp("build", op)
+      end
     end
   end
 end

@@ -208,7 +208,21 @@ function script.guiUpdate(userParams, stateRO, guiState)
 	if not ok then GameApi.log("[LAN-MP] Fehler: " .. tostring(err)) end
 end
 
+-- 0.5.26: Im Spiel (0.5.24) kam hier kein einziges Ereignis bei der Sitzung
+-- an (kein "Gleichtakt: Eingabe …" im Log, Bauten nur über den Kamera-Scan).
+-- Darum stehen die ersten Ereignisse jeder Art im Spiel-Log, und Fehler der
+-- Sitzung beim Verarbeiten werden nicht mehr verschluckt.
+local evSeen, evCount, evErrors = {}, 0, 0
+local function noteEvent(id, name)
+	local key = tostring(id) .. "/" .. tostring(name)
+	if evSeen[key] or evCount >= 60 then return end
+	evSeen[key] = true
+	evCount = evCount + 1
+	GameApi.log("[LAN-MP] Ereignis " .. key .. (session and "" or " (noch keine Sitzung)"))
+end
+
 local function guiHandleEvent(userParams, stateRO, guiState, src, id, name, param)
+	pcall(noteEvent, id, name)
 	if id == "lanmp_ui" then
 		local action = uiActions[name]
 		if not action then return nil end
@@ -230,7 +244,11 @@ local function guiHandleEvent(userParams, stateRO, guiState, src, id, name, para
 		return nil
 	end
 	if session then
-		pcall(session.onGuiEvent, session, id, name, param, GameApi.clock())
+		local ok, err = pcall(session.onGuiEvent, session, id, name, param, GameApi.clock())
+		if not ok and evErrors < 20 then
+			evErrors = evErrors + 1
+			GameApi.log("[LAN-MP] Fehler bei Ereignis " .. tostring(id) .. "/" .. tostring(name) .. ": " .. tostring(err))
+		end
 	end
 end
 

@@ -189,6 +189,12 @@ function Infra:scanArea(area, silent, byBuild)
     end
   end
 
+  -- byBuild == "auto" (Kamera-Scan, 0.5.26): Stadtstraßen gehen mit, wenn sich
+  -- im Bereich eigene Kanten geändert haben. Im Spiel (0.5.24) kamen die
+  -- Bau-Ereignisse nie an; erfasst hat nur dieser Scan – ohne die geteilten
+  -- Stadtstraßen, also scheiterte jeder Anschluss an eine Stadtstraße.
+  if byBuild == "auto" then byBuild = (#op.edgesAdd + #op.edgesRemove) > 0 end
+
   -- Stadtstraßen, die eine eigene Bauaktion geteilt, ersetzt oder entfernt hat.
   -- Neue Stadtkanten gehen nur mit, wenn sie an einem Punkt der Bauaktion
   -- liegen (neue eigene Kante oder entfernte Stadtkante) – so bleibt
