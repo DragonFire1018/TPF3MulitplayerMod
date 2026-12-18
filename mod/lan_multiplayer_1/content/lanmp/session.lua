@@ -29,7 +29,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.28"
+Session.VERSION = "0.5.29"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -657,6 +657,12 @@ function Session:noteOwnBuild(op, now)
   if area and self.terrainWatch then
     self.terrainWatch:suppressArea({ x = area.x, y = area.y, r = area.r + 40 }, now + 6)
   end
+  -- 0.5.29: Bäume, die der eigene Bau abräumt, räumt derselbe Bau beim
+  -- Mitspieler selbst ab – nicht noch einmal als Baumänderung schicken
+  -- (Log 0.5.28: genau diese Änderung scheiterte und lud die Karte neu).
+  if area and self.assetWatch then
+    pcall(self.assetWatch.scan, self.assetWatch, { x = area.x, y = area.y, r = area.r + 40 }, true)
+  end
 end
 
 -- Nach einem Fremd-Bau: was er hier verändert hat, ist keine eigene Änderung.
@@ -698,6 +704,7 @@ function Session:watchLocal(now)
   if not self:every("watch", 1.0, now) then return end
   local cursor = self.api.getCursorPos and self.api.getCursorPos() or nil
   self.assetWatch:noteCursor(cursor, now)
+  if self.infra and self.infra.noteCursor then self.infra:noteCursor(cursor, now) end
   if cursor and self.api.getAssetGroupsInArea then
     local ok, a = pcall(self.assetWatch.scan, self.assetWatch,
       { x = cursor.x, y = cursor.y, r = Watch.Assets.SCAN_R }, false)

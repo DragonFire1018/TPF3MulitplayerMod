@@ -553,6 +553,19 @@ function A.entityExists(id)
   return ok and r or false
 end
 
+-- Steht unter dieser Kennung noch dieselbe Kante (gleiche Endpunkte)?
+-- 0.5.29: Das Spiel vergibt frei gewordene Kennungen sofort neu (Log 0.5.28,
+-- Aktion #14: die geteilte Landstraße 101092-101093 war weg, ihre Kennung
+-- gehörte schon etwas Neuem). entityExists allein hielt sie für "noch da",
+-- darum fehlte ihr Abriss im Bau und der Mitspieler lehnte ihn ab.
+function A.edgeStillThere(id, p0, p1)
+  local e = comp(id, "BASE_EDGE")
+  if not e or not p0 or not p1 then return false end
+  local a, b = vec(e.position0), vec(e.position1)
+  local function same(u, v) return math.abs(u.x - v.x) + math.abs(u.y - v.y) < 1.0 end
+  return (same(a, p0) and same(b, p1)) or (same(a, p1) and same(b, p0))
+end
+
 -- Infrastruktur bauen ----------------------------------------------------------------
 
 local SNAP = 0.5   -- m: Endpunkte so nah an einem bestehenden Knoten werden verbunden
@@ -1672,10 +1685,43 @@ local function sendProposal(proposal, cb)
   end)
 end
 
+-- Baumgruppen entfernen. 0.5.29: Ein SimpleProposal kann keine ASSET_GROUP
+-- entfernen – das Spiel antwortet mit "Unknown exception" (Log 0.5.28, Aktion
+-- #12/#16 -> Karten-Abgleich). Wie MPFever: ein nativer api.type.Proposal mit
+-- toRemove (so forstet auch das Spiel selbst ab); gelingt das nicht für alle
+-- zusammen, einzeln.
+local function removeAssetGroups(ids, cb)
+  if #ids == 0 then return cb(true) end
+  local function native(list, done)
+    local okP, err = pcall(function()
+      local P = api.type.Proposal.new()
+      P.toRemove = list
+      keepAlive = { P }
+      local cmd = api.cmd.makeWorldBuildProposalCmd(P, nil, true)
+      send(cmd, function(res, success)
+        done(success and true or false, success and nil or tostring(proposalProblems(res)))
+      end)
+    end)
+    if not okP then done(false, tostring(err)) end
+  end
+  native(ids, function(okAll, why)
+    if okAll then return cb(true) end
+    blog("Bäume/Steine: gemeinsames Entfernen ging nicht (" .. tostring(why) .. "), einzeln")
+    local i, failed = 0, 0
+    local function nextOne()
+      i = i + 1
+      if i > #ids then return cb(failed == 0, failed > 0 and (failed .. " nicht entfernt") or nil) end
+      native({ ids[i] }, function(ok1) if not ok1 then failed = failed + 1 end nextOne() end)
+    end
+    nextOne()
+  end)
+end
+
 -- assets = { add = { { models = { {m, tf} } } }, remove = { {n, model, pos} } }
+-- 0.5.29: Bäume/Steine sind Kulisse. Was hier nicht klappt, wird gemeldet,
+-- zählt aber nie als gescheiterte Aktion (kein Karten-Abgleich deswegen).
 function A.applyAssets(assets, cb)
   local ok, err = pcall(function()
-    local sp = api.type.SimpleProposal.new()
     local rm, missing = {}, 0
     for _, r in ipairs(assets.remove or {}) do
       local id = findAssetGroup(r)
@@ -1689,16 +1735,25 @@ function A.applyAssets(assets, cb)
       blog(string.format("Bäume/Steine: nichts zu tun (%d nicht gefunden)", missing))
       return cb(true)
     end
-    sp.constructionsToRemove = rm
-    sp.constructionsToAdd = add
     blog(string.format("Bäume/Steine: %d Gruppe(n) weg, %d neu (%d zu entfernende nicht gefunden)", #rm, #add, missing))
-    keepAlive = { sp }
-    sendProposal(sp, function(okS, why)
-      note("applyAssets", okS, why)
-      cb(okS, why)
+    removeAssetGroups(rm, function(okR, whyR)
+      if not okR then blog("Bäume/Steine: Entfernen unvollständig: " .. tostring(whyR)) end
+      if #add == 0 then note("applyAssets", okR, whyR); return cb(true) end
+      local sp = api.type.SimpleProposal.new()
+      sp.constructionsToAdd = add
+      keepAlive = { sp }
+      sendProposal(sp, function(okS, why)
+        note("applyAssets", okS, why)
+        if not okS then blog("Bäume/Steine: Setzen nicht übernommen: " .. tostring(why)) end
+        cb(true)
+      end)
     end)
   end)
-  if not ok then note("applyAssets", false, err); cb(false, tostring(err)) end
+  if not ok then
+    note("applyAssets", false, err)
+    blog("Bäume/Steine: Fehler (ohne Abgleich): " .. tostring(err))
+    cb(true)
+  end
 end
 
 -- Gelände ohne Ereignis (0.5.28) ------------------------------------------------------
@@ -1754,7 +1809,13 @@ function A.applyTerrainHeights(rec, cb)
       end
       -- wieder entfernen (die Formung bleibt)
       local id
-      for _, cid in ipairs(circleIds(rec.x0, rec.y0, 5, "CONSTRUCTION")) do
+      -- 0.5.29: Die Position einer Konstruktion ist nicht ihr Ursprung; im
+      -- Spiel lag sie nicht in 5 m um die Ecke ("nicht gefunden"). Im ganzen
+      -- Bereich suchen.
+      local cx0 = rec.x0 + (rec.w - 1) * rec.step / 2
+      local cy0 = rec.y0 + (rec.h - 1) * rec.step / 2
+      local rr = math.sqrt((rec.w * rec.step) ^ 2 + (rec.h * rec.step) ^ 2) / 2 + 10
+      for _, cid in ipairs(circleIds(cx0, cy0, rr, "CONSTRUCTION")) do
         local c = comp(cid, "CONSTRUCTION")
         if c and c.fileName == name then id = cid end
       end
@@ -1768,7 +1829,10 @@ function A.applyTerrainHeights(rec, cb)
         end
         blog(string.format("Gelände übernommen (%dx%d Punkte), größte Abweichung danach %.2f m", rec.w, rec.h, worst))
         note("applyTerrainHeights", worst < 0.5, string.format("Abweichung %.2f m", worst))
-        if worst < 0.5 then cb(true) else cb(false, string.format("Gelände: Abweichung %.2f m nach dem Formen", worst)) end
+        -- 0.5.29: Die Formung wird teils erst im nächsten Schritt sichtbar
+        -- (Log 0.5.28: 8.35 m direkt danach). Gelände allein ist kein Grund
+        -- für einen Karten-Abgleich – nur melden.
+        cb(true)
       end
       if not id then blog("Gelände: Hilfs-Konstruktion nicht gefunden (bleibt stehen?)"); return check() end
       local sp2 = api.type.SimpleProposal.new()

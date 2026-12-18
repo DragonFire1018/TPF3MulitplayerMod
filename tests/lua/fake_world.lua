@@ -433,6 +433,14 @@ function W:api(opts)
         or w.vehicles[id] ~= nil or w.lines[id] ~= nil
   end
 
+  function A.edgeStillThere(id, p0, p1)
+    local e = w.edges[id]
+    if not e or not p0 or not p1 then return false end
+    local a, b = w.nodes[e.n0], w.nodes[e.n1]
+    local function same(u, v) return math.abs(u.x - v.x) + math.abs(u.y - v.y) < 1.0 end
+    return (same(a, p0) and same(b, p1)) or (same(a, p1) and same(b, p0))
+  end
+
   function A.applyBuild(op, cb)
     defer(function()
       local removedEdges = {}

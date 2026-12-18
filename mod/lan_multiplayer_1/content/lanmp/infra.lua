@@ -147,6 +147,27 @@ end
 -- eingelesen (so gehen auch Ersatzteile dort mit, z.B. geteilte Kanten).
 local GROW_MARGIN = 30
 local GROW_MAX = 2000
+-- Ist eine gemerkte Kante weg? (auch wenn ihre Kennung schon neu vergeben ist)
+local function edgeGone(api, id, rec)
+  if api.edgeStillThere then
+    local ok, still = pcall(api.edgeStillThere, id, rec.p0, rec.p1)
+    if ok then return not still end
+  end
+  return not api.entityExists(id)
+end
+
+-- Radius um den Mauszeiger, in dem eine geänderte Stadtkante als Ausbau gilt
+Infra.UPGRADE_CURSOR_R = 60
+
+-- Letzte Mauszeiger-Positionen (von der Sitzung gesetzt)
+function Infra:noteCursor(p, now)
+  self.recentCursor = self.recentCursor or {}
+  local keep = {}
+  for _, c in ipairs(self.recentCursor) do if now - c.t <= 10 then keep[#keep + 1] = c end end
+  if p and p.x and p.y then keep[#keep + 1] = { x = p.x, y = p.y, t = now } end
+  self.recentCursor = keep
+end
+
 function Infra:goneOutside(area)
   local pts = {}
   local api = self.api
@@ -157,13 +178,13 @@ function Infra:goneOutside(area)
   end
   for id, entry in pairs(self.edges) do
     local r = entry.rec
-    if (out(r.p0) or out(r.p1)) and not api.entityExists(id) then
+    if (out(r.p0) or out(r.p1)) and edgeGone(api, id, r) then
       pts[#pts + 1] = r.p0; pts[#pts + 1] = r.p1
     end
   end
   for id, entry in pairs(self.town) do
     local r = entry.rec
-    if (out(r.p0) or out(r.p1)) and not api.entityExists(id) then
+    if (out(r.p0) or out(r.p1)) and edgeGone(api, id, r) then
       pts[#pts + 1] = r.p0; pts[#pts + 1] = r.p1
     end
   end
@@ -252,7 +273,7 @@ function Infra:scanAreaOnce(area, silent, byBuild)
   for id, entry in pairs(self.edges) do
     if not seen[id] and (util.inCircle(entry.rec.p0, area) or util.inCircle(entry.rec.p1, area)
         or util.inCircle(midpoint(entry.rec), area)) then
-      if not api.entityExists(id) then
+      if edgeGone(api, id, entry.rec) then
         op.edgesRemove[#op.edgesRemove + 1] = { p0 = entry.rec.p0, p1 = entry.rec.p1, kind = entry.rec.kind }
         removedKeys[edgeKey(entry.rec.p0, entry.rec.p1)] = true
         self.edges[id] = nil
@@ -264,7 +285,36 @@ function Infra:scanAreaOnce(area, silent, byBuild)
   -- im Bereich eigene Kanten geändert haben. Im Spiel (0.5.24) kamen die
   -- Bau-Ereignisse nie an; erfasst hat nur dieser Scan – ohne die geteilten
   -- Stadtstraßen, also scheiterte jeder Anschluss an eine Stadtstraße.
-  if byBuild == "auto" then byBuild = (#op.edgesAdd + #op.edgesRemove) > 0 end
+  if byBuild == "auto" then
+    byBuild = (#op.edgesAdd + #op.edgesRemove) > 0
+    -- 0.5.29: Ausbau einer Stadtstraße (Straßentyp) ändert keine eigene Kante,
+    -- ging darum bis 0.5.28 nie hinaus ("Straßen-Upgrade geht nicht"). Eine
+    -- geänderte Stadtkante nahe am Mauszeiger der letzten Sekunden ist ein
+    -- Ausbau durch den Spieler (Stadtwachstum passiert beim Mitspieler selbst).
+    if not byBuild and self.recentCursor and #self.recentCursor > 0 then
+      local function nearCursor(rec)
+        local m = midpoint(rec)
+        for _, c in ipairs(self.recentCursor) do
+          local dx, dy = m.x - c.x, m.y - c.y
+          if dx * dx + dy * dy <= Infra.UPGRADE_CURSOR_R * Infra.UPGRADE_CURSOR_R then return true end
+        end
+        return false
+      end
+      for _, e in ipairs(townNow) do
+        local old = self.town[e.id]
+        if old and old.sig ~= edgeSig(e) and nearCursor(e) then byBuild = true; break end
+      end
+      if not byBuild then
+        for id, entry in pairs(self.town) do
+          if nearCursor(entry.rec) and util.inCircle(midpoint(entry.rec), area) then
+            local still = false
+            for _, e in ipairs(townNow) do if e.id == id then still = true; break end end
+            if not still and edgeGone(api, id, entry.rec) then byBuild = true; break end
+          end
+        end
+      end
+    end
+  end
 
   -- Stadtstraßen, die eine eigene Bauaktion geteilt, ersetzt oder entfernt hat.
   -- Neue Stadtkanten gehen nur mit, wenn sie an einem Punkt der Bauaktion
@@ -279,7 +329,7 @@ function Infra:scanAreaOnce(area, silent, byBuild)
   for _, e in ipairs(townNow) do townSeen[e.id] = true end
   for id, entry in pairs(self.town) do
     if not townSeen[id] and (util.inCircle(entry.rec.p0, area) or util.inCircle(entry.rec.p1, area)
-        or util.inCircle(midpoint(entry.rec), area)) and not api.entityExists(id) then
+        or util.inCircle(midpoint(entry.rec), area)) and edgeGone(api, id, entry.rec) then
       townRemoved[#townRemoved + 1] = entry.rec
       self.town[id] = nil
     end

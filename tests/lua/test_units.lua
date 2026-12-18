@@ -127,6 +127,42 @@ test("langer Abriss über den eingelesenen Bereich hinaus geht ganz mit (0.5.27)
   truthy(ib:scanArea({ x = 1200, y = 0, r = 2000 }) == nil, "kein Echo beim Mitspieler")
 end)
 
+test("Ausbau einer Stadtstraße am Mauszeiger geht mit (0.5.29)", function()
+  local a, b = twoWorlds()
+  local ids = {}
+  for _, w in ipairs({ a, b }) do
+    local id = w:addEdge({ x = 0, y = 0, z = 0 }, { x = 100, y = 0, z = 0 }, "STREET", { template = "town.lua", streetType = "small" })
+    w.edges[id].owned = false
+    ids[w] = id
+  end
+  local ia, ib = Infra.new(a:api()), Infra.new(b:api())
+  ia:fullScan(); ib:fullScan()
+  a.edges[ids[a]].data = { template = "town.lua", streetType = "large" }
+  -- ohne Mauszeiger in der Nähe: Stadtwachstum, wird nicht gesendet
+  truthy(ia:scanArea({ x = 50, y = 0, r = 300 }, false, "auto") == nil, "ohne Zeiger nichts senden")
+  ia:fullScan()
+  a.edges[ids[a]].data = { template = "town.lua", streetType = "xlarge" }
+  ia:noteCursor({ x = 40, y = 5 }, 100)
+  local op = ia:scanArea({ x = 50, y = 0, r = 300 }, false, "auto")
+  truthy(op and #op.edgesAdd == 1 and #op.edgesRemove == 1,
+    "Ausbau erwartet: 1 neu, 1 entfernt; ist: " .. (op and (#op.edgesAdd .. "/" .. #op.edgesRemove) or "nil"))
+  b:api().applyBuild(op, function() end); flush(b)
+  eq(b.edges[next(b.edges)].data.streetType, "xlarge")
+end)
+
+test("wiederverwendete Kanten-ID: entfernte Kante wird trotzdem gesendet (0.5.29)", function()
+  local a = twoWorlds()
+  local old = a:addEdge({ x = 0, y = 0, z = 0 }, { x = 100, y = 0, z = 0 }, "TRACK")
+  local ia = Infra.new(a:api()); ia:fullScan()
+  a:removeEdge(old)
+  -- das Spiel vergibt die ID sofort neu, für eine Kante an anderer Stelle
+  local n0, n1 = a:nodeAt({ x = 0, y = 50, z = 0 }), a:nodeAt({ x = 100, y = 50, z = 0 })
+  a.edges[old] = { n0 = n0, n1 = n1, t0 = { x = 100, y = 0, z = 0 }, t1 = { x = 100, y = 0, z = 0 },
+    kind = "TRACK", data = { trackType = "standard.lua", catenary = false }, owned = true }
+  local op = ia:scanArea({ x = 50, y = 0, r = 30 }, false, "auto")
+  truthy(op and #op.edgesRemove == 1, "alte Kante als entfernt erwartet")
+end)
+
 test("Stadtwachstum ohne eigene Bauaktion wird nicht gesendet", function()
   local a = twoWorlds()
   local ia = Infra.new(a:api()); ia:fullScan()
