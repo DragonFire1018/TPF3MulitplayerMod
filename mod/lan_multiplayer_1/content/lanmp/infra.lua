@@ -418,6 +418,14 @@ function Infra.opArea(op)
   for _, c in ipairs(op.consAdd or {}) do add(c.pos) end
   for _, c in ipairs(op.consRemove or {}) do add(c.pos) end
   for _, c in ipairs(op.consUpdate or {}) do add(c.pos); add(c.match and c.match.pos) end
+  -- 0.5.28: Bäume/Steine (op.assets)
+  if type(op.assets) == "table" then
+    for _, a in ipairs(op.assets.add or {}) do
+      for _, m in ipairs(a.models or {}) do add({ x = m.tf[13], y = m.tf[14], z = m.tf[15] }) end
+    end
+    for _, r in ipairs(op.assets.remove or {}) do add(r.pos) end
+    if #pts > 0 then return util.boundingCircle(pts, 40) end
+  end
   if #pts == 0 and type(op.terrain) == "table" and type(op.terrain.area) == "table" then
     local a = op.terrain.area
     if tonumber(a.x) and tonumber(a.y) then return { x = a.x, y = a.y, r = tonumber(a.r) or 600 } end

@@ -205,7 +205,20 @@ def format_takt_trace(name, m):
         parts.append(f"Austausch-Fehler {m.get('exErrors')} ({m.get('exError')})")
     if m.get("statusMisses"):
         parts.append(f"Status-Datei {m.get('statusMisses')}× nicht lesbar (überbrückt)")
+    parts.extend(_watch_parts(m))
     return f"  Mod {name}: " + " · ".join(parts)
+
+
+def _watch_parts(m):
+    """0.5.28: Spiel-Ereignisse beim Game-Script, erfasste Bäume/Steine und Gelände."""
+    out = []
+    if m.get("guiEv") is not None:
+        out.append(f"Spiel-Ereignisse {m.get('guiEv')}")
+    if m.get("assets"):
+        out.append(f"Bäume/Steine erfasst {m.get('assets')}")
+    if m.get("terrain"):
+        out.append(f"Gelände erfasst {m.get('terrain')}")
+    return out
 
 
 def format_step_trace(name, m, style=None):
@@ -240,6 +253,7 @@ def format_step_trace(name, m, style=None):
         parts.append(f"Austausch-Fehler {m.get('exErrors')} ({m.get('exError')})")
     if m.get("statusMisses"):
         parts.append(f"Status-Datei {m.get('statusMisses')}× nicht lesbar (überbrückt)")
+    parts.extend(_watch_parts(m))
     for key, label in (("doneResent", "Meldung wiederholt"), ("oob", "Zeit außerhalb"),
                        ("lostBuilds", "Bauten im Abgleich")):
         if m.get(key):

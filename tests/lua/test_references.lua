@@ -123,7 +123,7 @@ local function collectRefs(t, out, seen)
 end
 
 local nRefs = 0
-for _, pattern in ipairs({ "*.gs.lua", "*.res.lua" }) do
+for _, pattern in ipairs({ "*.gs.lua", "*.res.lua", "*.con.lua" }) do
   for _, file in ipairs(listFiles(pattern)) do
     local t, err = loadData(file)
     check(t ~= nil, file .. ": " .. tostring(err))

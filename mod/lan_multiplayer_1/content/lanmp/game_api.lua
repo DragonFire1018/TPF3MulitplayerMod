@@ -531,6 +531,8 @@ function A.getConstructionsInArea(area)
       -- gar keine Konstruktionen – dafür gibt es keinen dokumentierten Befehl.
       local c = comp(id, "CONSTRUCTION")
       if not c then return nil end
+      -- Hilfs-Konstruktionen der Mod (Bäume/Gelände) zählen nicht als Bauwerke
+      if A.isHelperConstruction(c.fileName) then return nil end
       local isAsset = type(c.fileName) == "string" and (c.fileName:find("^asset/") or c.fileName:find("/asset/", 1, true)) ~= nil
       if comp(id, "PLAYER_OWNED") == nil and not isAsset then return nil end
       local tf = mat4ToList(c.transf)
@@ -1426,7 +1428,10 @@ local function withoutObjects(op)
 end
 
 function A.applyBuild(op, cb)
+  if op.terrain and op.terrain.z then return A.applyTerrainHeights(op.terrain, cb) end
   if op.terrain then return A.applyTerrain(op.terrain, cb) end
+  -- 0.5.28: Bäume/Steine kommen als eigene Bauaktion (op.assets)
+  if op.assets then return A.applyAssets(op.assets, cb) end
   local done = false
   local function finish(ok, err, how)
     if done then return end
@@ -1462,6 +1467,320 @@ function A.applyBuild(op, cb)
     end)
   end)
   if not ok then finish(false, tostring(err)) end
+end
+
+-- Bäume, Pflanzen, Steine (0.5.28) ---------------------------------------------------
+-- Im Spiel (Test mit 0.5.26) kam kein platzierter Baum beim Mitspieler an: Der
+-- Asset-Pinsel legt keine Konstruktion mit Datei an, sondern eine Gruppe von
+-- Modellen (Komponente ASSET_GROUP mit MODEL_INSTANCE_LIST: "fette" Modelle
+-- mit Matrix, "dünne" mit Position/Winkel/Größe – so liest es auch MPFever).
+-- Ein Skript kann eine solche Gruppe nicht anlegen. Nachgebaut wird sie darum
+-- mit der Hilfs-Konstruktion lanmp_asset.con (dieselben Modelle an denselben
+-- Stellen), entfernt wird sie über constructionsToRemove mit ihrer ID.
+-- Gruppen und Hilfs-Konstruktionen gelten für den Vergleich als dasselbe:
+-- erstes Modell (Name, Ort) und Anzahl der Modelle.
+
+local HELPER_PATTERN = "lanmp_asset"
+local TERRAIN_PATTERN = "lanmp_terrain"
+local ASSET_MAX_MODELS = 3000
+
+function A.isHelperConstruction(fileName)
+  return type(fileName) == "string" and (fileName:find(HELPER_PATTERN, 1, true) ~= nil
+    or fileName:find(TERRAIN_PATTERN, 1, true) ~= nil)
+end
+
+-- Name, unter dem das Spiel eine Konstruktion der Mod kennt (einmal ermittelt)
+local conNames = {}
+local function modConName(base)
+  if conNames[base] ~= nil then return conNames[base] or nil end
+  conNames[base] = false
+  for _, n in ipairs({ "lan_multiplayer_1::/lanmp/" .. base, "/lanmp/" .. base, "lanmp/" .. base,
+      "lan_multiplayer_1::/" .. base, base }) do
+    local ok, id = pcall(function() return api.res.constructionRep.find(n) end)
+    if ok and type(id) == "number" and id >= 0 then conNames[base] = n; break end
+  end
+  note("conName:" .. base, conNames[base] ~= false, conNames[base] or "nicht gefunden")
+  return conNames[base] or ("lan_multiplayer_1::/lanmp/" .. base)
+end
+
+-- Modellname so, wie ihn eine Konstruktion laden kann ("::/…")
+local modelNames = {}
+local function modelName(id)
+  if type(id) == "string" then return id end
+  if modelNames[id] then return modelNames[id] end
+  local raw = ""
+  pcall(function() raw = tostring(api.res.modelRep.getName(id) or "") end)
+  local n
+  if raw:find("::", 1, true) then n = raw
+  elseif raw:sub(1, 1) == "/" then n = "::" .. raw
+  else n = "::/" .. raw end
+  modelNames[id] = n
+  return n
+end
+
+-- Native Liste (size/at ab 1) oder Lua-Tabelle
+local function seq(v)
+  local okN, n = pcall(function() return v:size() end)
+  if okN and type(n) == "number" then
+    return n, function(i) return v:at(i) end
+  end
+  local t = list(v)
+  return #t, function(i) return t[i] end
+end
+
+local function instanceLists(mil)
+  local fat, thin
+  pcall(function() local v = mil.fatInstances_native; if type(v:size()) == "number" then fat = v end end)
+  if not fat then pcall(function() fat = mil.fatInstances end) end
+  pcall(function() local v = mil.thinInstances_native; if type(v:size()) == "number" then thin = v end end)
+  if not thin then pcall(function() thin = mil.thinInstances end) end
+  return fat, thin
+end
+
+-- Alle Modelle einer Gruppe: fn(modelId, matrix16) bis fn true liefert.
+-- Liefert die Anzahl der Modelle.
+local function eachAssetModel(id, fn, limit)
+  local mil = comp(id, "MODEL_INSTANCE_LIST")
+  if not mil then return 0 end
+  local fat, thin = instanceLists(mil)
+  local nf, atF = 0, nil
+  local nt, atT = 0, nil
+  if fat then nf, atF = seq(fat) end
+  if thin then nt, atT = seq(thin) end
+  if fn then
+    local count = 0
+    for i = 1, nf do
+      local okI, stop = pcall(function()
+        local inst = atF(i)
+        return fn(inst.modelId, mat4ToList(inst.transf))
+      end)
+      count = count + 1
+      if (okI and stop) or (limit and count >= limit) then return nf + nt end
+    end
+    for i = 1, nt do
+      local okI, stop = pcall(function()
+        local inst = atT(i)
+        local p = inst.pos
+        local a, s = 0, 1
+        pcall(function() a, s = inst.rot or 0, inst.scale or 1 end)
+        local c, si = math.cos(a) * s, math.sin(a) * s
+        return fn(inst.modelId, { c, si, 0, 0, -si, c, 0, 0, 0, 0, s, 0, p.x, p.y, p.z or 0, 1 })
+      end)
+      count = count + 1
+      if (okI and stop) or (limit and count >= limit) then return nf + nt end
+    end
+  end
+  return nf + nt
+end
+
+-- Modelle der Hilfs-Konstruktion (aus ihren Parametern; relativ zu ihrer Lage)
+local function helperModels(c)
+  local res = {}
+  local base = mat4ToList(c.transf)
+  local p = c.params and c.params.lanmpModels
+  if type(p) ~= "table" then return res end
+  for _, m in ipairs(p) do
+    if type(m) == "table" and type(m.transf) == "table" then
+      local t = {}
+      for k = 1, 16 do t[k] = m.transf[k] end
+      t[13], t[14], t[15] = (t[13] or 0) + base[13], (t[14] or 0) + base[14], (t[15] or 0) + base[15]
+      res[#res + 1] = { m = m.id, tf = t }
+    end
+  end
+  return res
+end
+
+local function assetRecord(id)
+  local c = comp(id, "CONSTRUCTION")
+  if c then
+    if not (type(c.fileName) == "string" and c.fileName:find(HELPER_PATTERN, 1, true)) then return nil end
+    local models = helperModels(c)
+    if #models == 0 then return nil end
+    local f = models[1]
+    return { id = id, n = #models, model = f.m, pos = { x = f.tf[13], y = f.tf[14], z = f.tf[15] }, helper = true }
+  end
+  local first
+  local n = eachAssetModel(id, function(mid, tf) first = { m = modelName(mid), tf = tf }; return true end, 1)
+  if not first then return nil end
+  return { id = id, n = n, model = first.m, pos = { x = first.tf[13], y = first.tf[14], z = first.tf[15] } }
+end
+
+-- Gruppen (und Hilfs-Konstruktionen) im Kreis: { id, n, model, pos }
+function A.getAssetGroupsInArea(area)
+  local res = {}
+  for _, id in ipairs(circleIds(area.x, area.y, area.r, "ASSET_GROUP")) do
+    local ok, rec = pcall(assetRecord, id)
+    if ok and rec then res[#res + 1] = rec elseif not ok then note("readAssetGroup", false, rec) end
+  end
+  for _, id in ipairs(circleIds(area.x, area.y, area.r, "CONSTRUCTION")) do
+    local c = comp(id, "CONSTRUCTION")
+    if c and type(c.fileName) == "string" and c.fileName:find(HELPER_PATTERN, 1, true) then
+      local ok, rec = pcall(assetRecord, id)
+      if ok and rec then res[#res + 1] = rec end
+    end
+  end
+  return res
+end
+
+-- Alle Modelle einer Gruppe in Weltkoordinaten: { { m = Name, tf = 16 Zahlen } }
+function A.getAssetModels(id)
+  local c = comp(id, "CONSTRUCTION")
+  if c then return helperModels(c) end
+  local res = {}
+  eachAssetModel(id, function(mid, tf) res[#res + 1] = { m = modelName(mid), tf = tf } end, ASSET_MAX_MODELS)
+  return res
+end
+
+-- Gruppe am Ort eines Eintrags: dasselbe erste Modell höchstens 0,5 m daneben
+local function findAssetGroup(rec)
+  local area = { x = rec.pos.x, y = rec.pos.y, r = 3 }
+  local best, bestD
+  for _, r in ipairs(A.getAssetGroupsInArea(area)) do
+    local d = math.abs(r.pos.x - rec.pos.x) + math.abs(r.pos.y - rec.pos.y)
+    if d < 0.5 and r.model == rec.model and (not bestD or d < bestD) then best, bestD = r.id, d end
+  end
+  return best
+end
+A.findAssetGroup = findAssetGroup
+
+local function assetEntity(a)
+  local b = a.models[1].tf
+  local bx, by, bz = b[13], b[14], b[15]
+  local models = {}
+  for _, m in ipairs(a.models) do
+    local t = {}
+    for k = 1, 16 do t[k] = m.tf[k] end
+    t[13], t[14], t[15] = t[13] - bx, t[14] - by, t[15] - bz
+    models[#models + 1] = { id = m.m, transf = t }
+  end
+  local ce = api.type.SimpleProposal.ConstructionEntity.new()
+  ce.fileName = modConName("lanmp_asset.con")
+  ce.params = { lanmpModels = models, seed = 1 }
+  ce.transf = listToMat4({ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, bx, by, bz, 1 })
+  ce.playerEntity = player()
+  pcall(function() ce.name = "" end)
+  return ce
+end
+
+local function sendProposal(proposal, cb)
+  local okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, nil, true, true, true)
+  if not okCmd then okCmd, cmd = pcall(api.cmd.makeWorldBuildProposalCmd, proposal, nil, true, true) end
+  if not okCmd then return cb(false, tostring(cmd)) end
+  send(cmd, function(res, success, _, unconfirmed)
+    if success then return cb(true, nil, unconfirmed) end
+    cb(false, "abgelehnt: " .. tostring(proposalProblems(res)))
+  end)
+end
+
+-- assets = { add = { { models = { {m, tf} } } }, remove = { {n, model, pos} } }
+function A.applyAssets(assets, cb)
+  local ok, err = pcall(function()
+    local sp = api.type.SimpleProposal.new()
+    local rm, missing = {}, 0
+    for _, r in ipairs(assets.remove or {}) do
+      local id = findAssetGroup(r)
+      if id then rm[#rm + 1] = id else missing = missing + 1 end
+    end
+    local add = {}
+    for _, a in ipairs(assets.add or {}) do
+      if type(a.models) == "table" and #a.models > 0 then add[#add + 1] = assetEntity(a) end
+    end
+    if #rm + #add == 0 then
+      blog(string.format("Bäume/Steine: nichts zu tun (%d nicht gefunden)", missing))
+      return cb(true)
+    end
+    sp.constructionsToRemove = rm
+    sp.constructionsToAdd = add
+    blog(string.format("Bäume/Steine: %d Gruppe(n) weg, %d neu (%d zu entfernende nicht gefunden)", #rm, #add, missing))
+    keepAlive = { sp }
+    sendProposal(sp, function(okS, why)
+      note("applyAssets", okS, why)
+      cb(okS, why)
+    end)
+  end)
+  if not ok then note("applyAssets", false, err); cb(false, tostring(err)) end
+end
+
+-- Gelände ohne Ereignis (0.5.28) ------------------------------------------------------
+-- Alle Hilfs-Konstruktionen des Geländes entfernen. Gibt ihre Anzahl zurück.
+function A.removeTerrainHelpers()
+  local ids = {}
+  for _, id in ipairs(entitiesInArea({ x = 0, y = 0, r = WORLD_R }, "CONSTRUCTION")) do
+    local c = comp(id, "CONSTRUCTION")
+    if c and type(c.fileName) == "string" and c.fileName:find(TERRAIN_PATTERN, 1, true) then ids[#ids + 1] = id end
+  end
+  if #ids == 0 then return 0 end
+  local sp = api.type.SimpleProposal.new()
+  sp.constructionsToRemove = ids
+  keepAlive = { sp }
+  sendProposal(sp, function(ok, why)
+    if not ok then blog("Gelände: Hilfs-Konstruktionen nicht entfernt: " .. tostring(why)) end
+  end)
+  return #ids
+end
+
+-- Höhe des Grundgeländes (ohne Bauwerke) an einem Punkt
+function A.terrainHeight(x, y)
+  local ok, z = pcall(function() return api.engine.terrain.getBaseHeightAt(api.type.Vec2f.new(x, y)) end)
+  if ok and type(z) == "number" then return z end
+  return nil
+end
+
+-- Geländehöhen übernehmen: rec = { x0, y0, step, w, h, z = { Höhen zeilenweise } }.
+-- Ein Skript kann Höhen nicht direkt setzen. Die Hilfs-Konstruktion
+-- lanmp_terrain.con formt das Gelände wie jede Konstruktion (Geländeanpassung
+-- "EQUAL" auf genau diese Höhen) und wird danach wieder entfernt.
+-- OFFEN: Die Referenz sagt nicht ausdrücklich, dass die Formung nach dem
+-- Entfernen bleibt (so hält es das Spiel bei abgerissenen Bahnhöfen). Das
+-- Ergebnis wird darum zurückgelesen und gemeldet.
+function A.applyTerrainHeights(rec, cb)
+  local ok, err = pcall(function()
+    local ce = api.type.SimpleProposal.ConstructionEntity.new()
+    local name = modConName("lanmp_terrain.con")
+    ce.fileName = name
+    ce.params = { lanmpTerrain = { step = rec.step, w = rec.w, h = rec.h, z = rec.z }, seed = 1 }
+    ce.transf = listToMat4({ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, rec.x0, rec.y0, 0, 1 })
+    ce.playerEntity = player()
+    local sp = api.type.SimpleProposal.new()
+    sp.constructionsToAdd = { ce }
+    keepAlive = { sp }
+    sendProposal(sp, function(ok1, why1, unconfirmed)
+      if not ok1 then note("applyTerrainHeights", false, why1); return cb(false, "Gelände: " .. tostring(why1)) end
+      -- Ohne Rückmeldung (Simulationsteil): Der Befehl kommt erst noch; die
+      -- Oberfläche räumt die Hilfs-Konstruktion danach ab (removeTerrainHelpers).
+      if unconfirmed then
+        blog(string.format("Gelände (%dx%d Punkte) gesendet, ohne Rückmeldung", rec.w, rec.h))
+        return cb(true)
+      end
+      -- wieder entfernen (die Formung bleibt)
+      local id
+      for _, cid in ipairs(circleIds(rec.x0, rec.y0, 5, "CONSTRUCTION")) do
+        local c = comp(cid, "CONSTRUCTION")
+        if c and c.fileName == name then id = cid end
+      end
+      local function check()
+        local worst = 0
+        local cx, cy = math.floor(rec.w / 2), math.floor(rec.h / 2)
+        for _, p in ipairs({ { 0, 0 }, { cx, cy }, { rec.w - 1, rec.h - 1 } }) do
+          local want = rec.z[p[2] * rec.w + p[1] + 1]
+          local got = A.terrainHeight(rec.x0 + p[1] * rec.step, rec.y0 + p[2] * rec.step)
+          if want and got then worst = math.max(worst, math.abs(want - got)) end
+        end
+        blog(string.format("Gelände übernommen (%dx%d Punkte), größte Abweichung danach %.2f m", rec.w, rec.h, worst))
+        note("applyTerrainHeights", worst < 0.5, string.format("Abweichung %.2f m", worst))
+        if worst < 0.5 then cb(true) else cb(false, string.format("Gelände: Abweichung %.2f m nach dem Formen", worst)) end
+      end
+      if not id then blog("Gelände: Hilfs-Konstruktion nicht gefunden (bleibt stehen?)"); return check() end
+      local sp2 = api.type.SimpleProposal.new()
+      sp2.constructionsToRemove = { id }
+      keepAlive = { sp2 }
+      sendProposal(sp2, function(ok2, why2)
+        if not ok2 then blog("Gelände: Hilfs-Konstruktion nicht entfernt: " .. tostring(why2)) end
+        check()
+      end)
+    end)
+  end)
+  if not ok then note("applyTerrainHeights", false, err); cb(false, tostring(err)) end
 end
 
 -- Fahrzeuge -----------------------------------------------------------------------

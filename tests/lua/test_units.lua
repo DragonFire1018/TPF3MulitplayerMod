@@ -1156,5 +1156,147 @@ test("Fahrzeugkauf: Simulationsteil kauft, GUI-Seite übernimmt die Zuordnung (k
   eq(#fb:scan(), 0, "kein Echo erwartet")
 end)
 
+
+-- 0.5.28: Bäume/Steine und Gelände durch Nachsehen ------------------------------------
+local Watch = require "/lanmp/watch.lua"
+
+local function assetApi(groups)
+  return {
+    getAssetGroupsInArea = function(area)
+      local r = {}
+      for id, g in pairs(groups) do
+        local dx, dy = g.pos.x - area.x, g.pos.y - area.y
+        if dx * dx + dy * dy <= area.r * area.r then
+          r[#r + 1] = { id = id, n = g.n, model = g.model, pos = g.pos }
+        end
+      end
+      return r
+    end,
+    getAssetModels = function(id)
+      local g = groups[id]
+      local out = {}
+      for i = 1, g.n do
+        out[i] = { m = g.model, tf = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, g.pos.x + i, g.pos.y, 0, 1 } }
+      end
+      return out
+    end,
+    entityExists = function(id) return groups[id] ~= nil end,
+  }
+end
+
+test("Bäume: neue Gruppe am Mauszeiger geht hinaus, Wald drumherum nicht", function()
+  local groups = { [1] = { n = 500, model = "::/tree/a.mdl", pos = { x = 30, y = 0, z = 0 } } }
+  local w = Watch.Assets.new(assetApi(groups))
+  w:noteCursor({ x = 0, y = 0 }, 0)
+  eq(w:scan({ x = 0, y = 0, r = 250 }, false), nil, "erster Blick: nur merken")
+  groups[2] = { n = 3, model = "::/tree/b.mdl", pos = { x = 10, y = 5, z = 0 } }
+  w:noteCursor({ x = 0, y = 0 }, 1)
+  local a = w:scan({ x = 0, y = 0, r = 250 }, false)
+  truthy(a, "neue Gruppe erwartet")
+  eq(#a.add, 1); eq(#a.remove, 0); eq(#a.add[1].models, 3)
+  eq(w:scan({ x = 0, y = 0, r = 250 }, false), nil, "kein zweites Mal")
+end)
+
+test("Bäume: weit weg vom Mauszeiger (Wiederaufforstung) zählt nicht", function()
+  local groups = {}
+  local w = Watch.Assets.new(assetApi(groups))
+  w:noteCursor({ x = 0, y = 0 }, 0)
+  w:scan({ x = 0, y = 0, r = 250 }, false)
+  groups[7] = { n = 4, model = "::/tree/c.mdl", pos = { x = 200, y = 0, z = 0 } }
+  eq(w:scan({ x = 0, y = 0, r = 250 }, false), nil)
+end)
+
+test("Bäume: Abriss eines Teils = alte Gruppe weg, Rest neu; ganz weg = nur weg", function()
+  local groups = { [3] = { n = 5, model = "::/tree/a.mdl", pos = { x = 0, y = 0, z = 0 } } }
+  local w = Watch.Assets.new(assetApi(groups))
+  w:noteCursor({ x = 0, y = 0 }, 0)
+  w:scan({ x = 0, y = 0, r = 250 }, false)
+  groups[3].n = 2
+  local a = w:scan({ x = 0, y = 0, r = 250 }, false)
+  eq(#a.remove, 1); eq(a.remove[1].n, 5); eq(#a.add, 1); eq(#a.add[1].models, 2)
+  groups[3] = nil
+  a = w:scan({ x = 0, y = 0, r = 250 }, false)
+  eq(#a.remove, 1); eq(#a.add, 0)
+end)
+
+test("Bäume: Bauaktion hat einen Bereich (stilles Nach-Einlesen)", function()
+  local area = Infra.opArea({ assets = { add = { { models = { { m = "x", tf = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 100,50,0,1 } } } } }, remove = {} } })
+  truthy(area and math.abs(area.x - 100) < 1 and math.abs(area.y - 50) < 1)
+end)
+
+local function terrainApi(hf) return { terrainHeight = function(x, y) return hf(x, y) end } end
+
+test("Gelände: Formung am Mauszeiger geht gesammelt hinaus, wenn sie ruht", function()
+  local bump = false
+  local t = Watch.Terrain.new(terrainApi(function(x, y)
+    if bump and x >= 8 and x <= 16 and y >= 0 and y <= 8 then return 12 end
+    return 10
+  end))
+  eq(#t:tick({ x = 0, y = 0 }, 0), 0)
+  bump = true
+  eq(#t:tick({ x = 0, y = 0 }, 1), 0, "noch nicht ruhig")
+  local out = t:tick({ x = 0, y = 0 }, 3)
+  eq(#out, 1)
+  local r = out[1]
+  eq(r.step, 4); eq(r.w, 5); eq(r.h, 5)       -- 3x3 geänderte Punkte + Rand
+  eq(#r.z, 25)
+  eq(r.x0, 4); eq(r.y0, -4)
+  eq(r.z[1], 10); eq(r.z[2 * 5 + 2], 12)
+  eq(#t:tick({ x = 0, y = 0 }, 5), 0, "kein zweites Mal")
+end)
+
+test("Gelände: Höhen eines eigenen Baus (unterdrückt) gehen nicht hinaus", function()
+  local bump = false
+  local t = Watch.Terrain.new(terrainApi(function(x, y)
+    if bump and math.abs(x) <= 8 and math.abs(y) <= 8 then return 3 end
+    return 0
+  end))
+  t:tick({ x = 0, y = 0 }, 0)
+  bump = true
+  t:tick({ x = 0, y = 0 }, 1)
+  t:suppressArea({ x = 0, y = 0, r = 30 }, 10)
+  eq(#t:tick({ x = 0, y = 0 }, 4), 0)
+  truthy(t.stats.dropped > 0)
+end)
+
+test("Gelände: große Formung wird in Kacheln geteilt, die sich am Rand überlappen", function()
+  local bump = false
+  local t = Watch.Terrain.new(terrainApi(function(x, y)
+    if bump and x >= 0 and x <= 300 and y >= 0 and y <= 20 then return 5 end
+    return 0
+  end))
+  t.RADIUS = 400
+  t:tick({ x = 150, y = 0 }, 0)
+  bump = true
+  t:tick({ x = 150, y = 0 }, 1)
+  local out = t:tick({ x = 150, y = 0 }, 3)
+  truthy(#out >= 2, "mehrere Kacheln erwartet")
+  for _, r in ipairs(out) do truthy(r.w <= Watch.Terrain.TILE and #r.z == r.w * r.h) end
+  eq(out[2].x0, out[1].x0 + (out[1].w - 1) * 4)
+end)
+
+test("Gelände-Hilfskonstruktion: je Zelle zwei Dreiecke auf den gegebenen Höhen", function()
+  local f = loadfile("mod/lan_multiplayer_1/content/lanmp/lanmp_terrain.script.lua")
+  local env = setmetatable({}, { __index = _G })
+  setfenv(f, env); f()
+  local d = env.data()
+  local faces = d.faces({ step = 4, w = 3, h = 2, z = { 1, 2, 3, 4, 5, 6 } })
+  eq(#faces, 4)
+  eq(faces[1][1][3], 1); eq(faces[1][2][1], 4); eq(faces[1][3][3], 5)
+  local res = d.updateFn({}, { lanmpTerrain = { step = 4, w = 3, h = 2, z = { 1, 2, 3, 4, 5, 6 } } })
+  eq(res.subconstructions[1].terrainAlignmentLists[1].type, "EQUAL")
+  eq(#res.subconstructions[1].terrainAlignmentLists[1].faces, 4)
+end)
+
+test("Asset-Hilfskonstruktion: Modelle aus den Parametern", function()
+  local f = loadfile("mod/lan_multiplayer_1/content/lanmp/lanmp_asset.script.lua")
+  local env = setmetatable({}, { __index = _G })
+  setfenv(f, env); f()
+  local d = env.data()
+  local res = d.updateFn({}, { lanmpModels = { { id = "::/tree/a.mdl", transf = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 2,3,0,1 } } } })
+  eq(#res.subconstructions[1].models, 1)
+  eq(res.subconstructions[1].models[1].id, "::/tree/a.mdl")
+end)
+
 print(string.format("\n%d bestanden, %d fehlgeschlagen", passed, failed))
 os.exit(failed == 0 and 0 or 1)

@@ -228,7 +228,13 @@ local function noteEvent(id, name)
 	GameApi.log("[LAN-MP] Ereignis " .. key .. (session and "" or " (noch keine Sitzung)"))
 end
 
+-- 0.5.28: Zahl der Aufrufe (geht mit step_trace an die Bridge): Im Spiel-Log
+-- von 0.5.26 stand keine einzige "Ereignis"-Zeile – hier ist belegt, ob das
+-- Spiel diese Funktion überhaupt aufruft.
+local guiEventCalls = 0
 local function guiHandleEvent(userParams, stateRO, guiState, src, id, name, param)
+	guiEventCalls = guiEventCalls + 1
+	if session then session.guiEventCalls = guiEventCalls end
 	pcall(noteEvent, id, name)
 	if id == "lanmp_ui" then
 		local action = uiActions[name]

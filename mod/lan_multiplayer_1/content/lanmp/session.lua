@@ -21,6 +21,7 @@ local json = require "/lanmp/json.lua"
 local util = require "/lanmp/util.lua"
 local Exchange = require "/lanmp/exchange.lua"
 local Infra = require "/lanmp/infra.lua"
+local Watch = require "/lanmp/watch.lua"
 local Fleet = require "/lanmp/fleet.lua"
 local TimeSync = require "/lanmp/timesync.lua"
 local Presence = require "/lanmp/presence.lua"
@@ -28,7 +29,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.27"
+Session.VERSION = "0.5.28"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -85,6 +86,9 @@ function Session.new(opts)
   local log = function(m) self:log(m) end
   self.ex = Exchange.new(opts.backend, self.instance)
   self.infra = Infra.new(self.api, log)
+  -- 0.5.28: Bäume/Steine und Gelände durch Nachsehen (die Spiel-Ereignisse kommen nicht an)
+  self.assetWatch = Watch.Assets.new(self.api, log)
+  self.terrainWatch = Watch.Terrain.new(self.api, log)
   self.fleet = Fleet.new(self.api, log, self.store.fleet)
   self.timesync = TimeSync.new(self.config.timesync)
   self.pacer = TimeSync.Pacer.new(self.config.lockstep)
@@ -451,6 +455,7 @@ function Session:applyNow(msg, now)
       end
       self.api.applyBuild(msg.data, function(success, e)
         if area then self.infra:scanArea(area, true) end
+        self:afterForeignBuild(area, msg.data, self.api.clock and self.api.clock() or now)
         if not success and type(msg.data) == "table" and msg.data.terrain then self:onTerrainApplyFailed(e, now) end
         done(success, e)
       end)
@@ -637,7 +642,88 @@ function Session:captureLocal(now, force, buildsOnly)
       if op then
         self.stats.camCaptures = (self.stats.camCaptures or 0) + 1
         if self:tracing() then self:log("Bau über den Kamera-Scan erfasst (kein Bau-Ereignis)") end
+        self:noteOwnBuild(op, now)
         self:sendOp("build", op)
+      end
+    end
+    self:watchLocal(now)
+  end
+end
+
+-- Ein eigener Bau formt das Gelände mit; das macht derselbe Bau beim Mitspieler
+-- selbst. Diese Höhen gehen darum nicht als Geländeformung hinaus.
+function Session:noteOwnBuild(op, now)
+  local area = Infra.opArea(op)
+  if area and self.terrainWatch then
+    self.terrainWatch:suppressArea({ x = area.x, y = area.y, r = area.r + 40 }, now + 6)
+  end
+end
+
+-- Nach einem Fremd-Bau: was er hier verändert hat, ist keine eigene Änderung.
+function Session:afterForeignBuild(area, data, now)
+  if type(data) == "table" and type(data.terrain) == "table" and data.terrain.area then
+    area = data.terrain.area
+    -- die Hilfs-Konstruktion des Geländes wieder abräumen (siehe cleanupHelpers)
+    self.helperCleanupUntil = now + 60
+  end
+  if not area then return end
+  local big = { x = area.x, y = area.y, r = area.r + 40 }
+  if self.terrainWatch then
+    self.terrainWatch:suppressArea(big, now + 8)
+    pcall(self.terrainWatch.rebase, self.terrainWatch, big)
+  end
+  if self.assetWatch then pcall(self.assetWatch.scan, self.assetWatch, big, true) end
+end
+
+-- Die Hilfs-Konstruktion, die fremdes Gelände formt, soll nicht stehen bleiben.
+-- Im Simulationsteil (Gleichtakt) kommt keine Rückmeldung auf Befehle an, dort
+-- kann sie nicht gleich nach dem Bauen entfernt werden: Das macht hier die
+-- Oberfläche, nach jedem fremden Gelände und einmal nach dem Laden.
+function Session:cleanupHelpers(now)
+  if self.helperCleanupUntil == nil then self.helperCleanupUntil = now + 30 end
+  if now > self.helperCleanupUntil or not self.api.removeTerrainHelpers then return end
+  if self:busy() or not self:every("helperCleanup", 5.0, now) then return end
+  local ok, n = pcall(self.api.removeTerrainHelpers)
+  if ok and type(n) == "number" and n > 0 then
+    self:log(string.format("Gelände: %d Hilfs-Konstruktion(en) abgeräumt", n))
+  end
+end
+
+-- 0.5.28: Bäume/Steine und Geländeformung um den Mauszeiger (einmal je Sekunde).
+-- Im Spiel kam kein einziges Ereignis der Werkzeuge an (Log 0.5.26), darum
+-- wird nachgesehen statt auf Ereignisse gewartet.
+function Session:watchLocal(now)
+  if not (self.assetWatch and self.terrainWatch) then return end
+  self:cleanupHelpers(now)
+  if not self:every("watch", 1.0, now) then return end
+  local cursor = self.api.getCursorPos and self.api.getCursorPos() or nil
+  self.assetWatch:noteCursor(cursor, now)
+  if cursor and self.api.getAssetGroupsInArea then
+    local ok, a = pcall(self.assetWatch.scan, self.assetWatch,
+      { x = cursor.x, y = cursor.y, r = Watch.Assets.SCAN_R }, false)
+    if not ok then
+      self:log("Bäume/Steine: Fehler beim Nachsehen: " .. tostring(a))
+    elseif a then
+      self.stats.assets = (self.stats.assets or 0) + 1
+      self:log(string.format("Bäume/Steine erfasst: %d Gruppe(n) neu, %d weg", #a.add, #a.remove))
+      self:sendOp("build", { assets = a })
+    end
+  end
+  if self.api.terrainHeight then
+    local ok, list = pcall(self.terrainWatch.tick, self.terrainWatch, cursor, now)
+    if not ok then
+      self:log("Gelände: Fehler beim Nachsehen: " .. tostring(list))
+    else
+      for _, rec in ipairs(list) do
+        self.stats.terrain = (self.stats.terrain or 0) + 1
+        if self.terrainDirect == false then
+          -- direkte Übertragung ging schon einmal nicht: Karten-Abgleich
+          self:onTerrainChange(now)
+        else
+          self:log(string.format("Geländeformung erfasst: %dx%d Punkte bei %.0f/%.0f – geht an die Mitspieler",
+            rec.w, rec.h, rec.area.x, rec.area.y))
+          self:sendOp("build", { terrain = rec })
+        end
       end
     end
   end
@@ -1193,7 +1279,8 @@ function Session:sendStepTrace(now)
     speed = okSpeed and speed or "?", stepSpeed = self.stepSpeed, gt = okGt and gt or "?",
     inRead = self.ex.inRead, inSeq = st.inSeq, outSeq = self.ex.outSeq, exErrors = self.ex.errors,
     exError = self.ex.lastError, statusMisses = self.ex.statusMisses, doneResent = self.stats.doneResent, oob = self.stats.oob,
-    lostBuilds = self.stats.lostBuilds, style = s and s.style or nil, takt = s and s.takt and (function()
+    lostBuilds = self.stats.lostBuilds, style = s and s.style or nil, guiEv = self.guiEventCalls or 0,
+    assets = self.stats.assets, terrain = self.stats.terrain, takt = s and s.takt and (function()
       local t = s.takt
       return { gtm = self.api.getGameTimeMs(), grant = t.grant and t.grant.g or false,
         why = t.grant and t.grant.why or nil, held = t.held, selfHold = t.selfHold or nil,
@@ -1514,6 +1601,7 @@ function Session:taktResult(s, r, now)
     -- still einlesen: der Bau ist nicht unser eigener
     local area = Infra.opArea(op.data)
     if area then self.infra:scanArea(area, true) end
+    self:afterForeignBuild(area, op.data, now)
     local m = op.from and self.buildMarks[op.from]
     if m and m.noBuild then
       m["until"], m.noBuild = now + MARKER_TTL, nil
