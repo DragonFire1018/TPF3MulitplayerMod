@@ -1162,7 +1162,13 @@ local function buildProposal(op, mode, segStyle)
         else kindCode = EOT and (x.left and EOT.STOP_LEFT or EOT.STOP_RIGHT) end
         refs[#refs + 1] = { -400000000 - #objToAdd, kindCode }
         local eo = api.type.SimpleStreetProposal.EdgeObject.new()
-        eo.edgeEntity = t.id
+        -- 0.5.32: Das Spiel prüft edgeEntity gegen die Stelle der Kante in
+        -- edgesToAdd (Spiel-Log 0.5.31, proposal_util.cpp:206: "edgeEntity <
+        -- 0 && edgeEntity >= -addedSegments.size()"). Bei "split" (Kanten ab
+        -- -1001) scheiterte darum jeder Vorschlag mit Kanten-Objekten. Die
+        -- Kanten werden in Vergabe-Reihenfolge angehängt: -1001 ist die erste.
+        -- OFFEN: dass -k die k-te neue Kante meint, folgt nur aus dieser Prüfung.
+        eo.edgeEntity = (mode == "split" and t.id <= -1001) and (t.id + 1000) or t.id
         eo.param = x.param
         eo.left = x.left and true or false
         eo.oneWay = x.oneWay and true or false
@@ -1413,10 +1419,15 @@ local VARIANTS = {
   { name = "mp/werkzeug/split/ie", ctx = "tool", ids = "split", seg = "mp", ie = true, five = true },
   { name = "mp/nil/split", ctx = "nil", ids = "split", seg = "mp", ie = true },
   { name = "voll/werkzeug/split", ctx = "tool", ids = "split", seg = "full", ie = false, five = true },
-  { name = "voll/kontext/edgesFirst", ctx = "context", ids = "edgesFirst", seg = "full", ie = true },
-  { name = "voll/kontext/shared", ctx = "context", ids = "shared", seg = "full", ie = true },
   { name = "voll/nil/perList", ctx = "nil", ids = "perList", seg = "full", ie = true },
 }
+-- 0.5.32: "voll/kontext/edgesFirst" und "voll/kontext/shared" sind gestrichen.
+-- Im Test 0.5.31 (Straßenbahndepot an einer Stadtstraße, Spiel-Log des
+-- Mitspielers 10:36:26) bestand edgesFirst als einzige Variante den
+-- Probelauf ("Kollision", 8 Kollisionen), wurde gesendet – und das Spiel
+-- stürzte sofort ab (Minidump). Angenommen hat das Spiel bisher nur Knoten je
+-- Liste ab -1 (perList/split); edgesFirst gab den 2 neuen Knoten die Nummern
+-- -4/-5, also Verweise hinter das Ende von nodesToAdd.
 A.BUILD_VARIANTS = VARIANTS
 local goodVariant = nil          -- Name der Variante, die zuletzt ging
 local keepAlive = {}             -- Vorschläge/Kontexte bis nach dem Senden festhalten (Speicherbereinigung)
@@ -1445,6 +1456,9 @@ end
 
 -- Probelauf: was das Spiel selbst zum Vorschlag sagt (ohne zu bauen)
 local function dryRun(proposal, ctx)
+  local hasFn = pcall(function()
+    assert(type(api.engine.util.proposal.makeProposalData) == "function")
+  end)
   local ok, res = pcall(function()
     local pd = api.engine.util.proposal.makeProposalData(proposal, ctx)
     keepAlive[#keepAlive + 1] = pd
@@ -1463,7 +1477,9 @@ local function dryRun(proposal, ctx)
     end)
     return table.concat(parts, ", ")
   end)
-  return ok and ("Probelauf: " .. res) or ("Probelauf scheitert: " .. tostring(res):match("^[^\n]*"))
+  -- zweiter Wert: der Probelauf selbst warf eine Ausnahme (Vorschlag kaputt)
+  return ok and ("Probelauf: " .. res) or ("Probelauf scheitert: " .. tostring(res):match("^[^\n]*")),
+    (not ok) and hasFn
 end
 
 local idConfirmed = false
@@ -1516,7 +1532,18 @@ local function sendBuild(op, cb)
       local okD, c = pcall(newContext, false)
       if okD then dctx = c; keepAlive[#keepAlive + 1] = c end
     end
-    if dctx ~= nil then blog("  " .. dryRun(proposal, dctx)) end
+    if dctx ~= nil then
+      local txt, broken = dryRun(proposal, dctx)
+      blog("  " .. txt)
+      -- 0.5.32: Wirft schon der Probelauf (Spiel-Log 0.5.31: jedes Mal mit
+      -- derselben Prüfung des Spiels wie danach das Erstellen des Befehls),
+      -- gar nicht erst erstellen: jeder Versuch hält das Spiel kurz an.
+      if broken then
+        errors[#errors + 1] = v.name .. ": Probelauf: " .. txt:gsub("^Probelauf scheitert: ", "")
+        if #errors == 1 then errors[1] = "(" .. info .. ") " .. errors[1] end
+        return attempt(k + 1)
+      end
+    end
     -- makeWorldBuildProposalCmd(proposal, context, ignoreErrors, playerInitiated[, …])
     -- playerInitiated = true wie beim Werkzeug des Bauenden (Stadt-Skript, Befund von MPFever).
     local okCmd, cmd

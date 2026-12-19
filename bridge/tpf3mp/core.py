@@ -223,6 +223,16 @@ def _watch_parts(m):
     return out
 
 
+def idle_trace_key(m):
+    """0.5.32: Vor dem Start des Gleichlaufs (Abgleich/Laden) kam alle 2 s
+    dieselbe Zeile, nur mit anderen Zählern. Gezeigt wird sie nur noch, wenn
+    sich daran etwas Aussagekräftiges ändert. None = Gleichlauf läuft (immer zeigen)."""
+    if m.get("e"):
+        return None
+    return (m.get("style"), m.get("stepping") not in (False, None), m.get("current"),
+            m.get("speed"), m.get("exErrors"), m.get("statusMisses"), m.get("lostBuilds"))
+
+
 def format_step_trace(name, m, style=None):
     """Zustand der Runden aus Sicht einer Mod (Nachricht step_trace) als Zeile.
     style: Art des Gleichlaufs, falls bekannt (die Mod kennt sie erst mit der Epoche)."""
@@ -334,6 +344,7 @@ class HostCore:
         self.on_log = on_log
         self.on_trace = None         # Zustandszeilen (nur Konsole/Protokolldatei, nicht die Lobby)
         self._report_at = 0.0
+        self._quiet = {}             # 0.5.32: letzte Statuszeile je Quelle (Abgleich/Laden)
         self.players_file = players_file
         self.names = {}              # name -> pid (dauerhaft)
         self.settings = {}           # pid -> {color}
@@ -1260,10 +1271,16 @@ class HostCore:
             waiting = [f"{p.name} ({p.state()})" for p in self.players.values()
                        if p.connected and p.pid != HOST_PID and not p.active]
             host = (self.step_host or {})
-            self.trace(f"Schritt-Lockstep: Phase {self.step_phase or 'keine'} seit {now - self.step_phase_at:.0f} s"
-                       f" · Gastgeber geladen: {'ja' if host.get('loaded') else 'nein'}"
-                       + (f" · warte auf: {', '.join(waiting)}" if waiting else ""))
+            rest = (f" · Gastgeber geladen: {'ja' if host.get('loaded') else 'nein'}"
+                    + (f" · warte auf: {', '.join(waiting)}" if waiting else ""))
+            # 0.5.32: nur bei einer Änderung (nicht alle 2 s dasselbe mit neuer Sekundenzahl)
+            key = (self.step_phase, rest)
+            if self._quiet.get("phase") != key:
+                self._quiet["phase"] = key
+                self.trace(f"Schritt-Lockstep: Phase {self.step_phase or 'keine'} seit "
+                           f"{now - self.step_phase_at:.0f} s{rest}")
             return
+        self._quiet.pop("phase", None)
         if st.get("style") == "takt":
             self.trace(self._takt_report_line(now))
             return
@@ -1602,7 +1619,10 @@ class HostCore:
     def _step_handle(self, p, msg, t):
         st = self.step
         if t == "step_trace":
-            self.trace(format_step_trace(f"{p.name} ({p.pid})", msg, self.step_style))
+            key = idle_trace_key(msg)
+            if key is None or self._quiet.get(p.pid) != key:
+                self._quiet[p.pid] = key
+                self.trace(format_step_trace(f"{p.name} ({p.pid})", msg, self.step_style))
             return []
         if t == "speed_request":
             if not p.active:

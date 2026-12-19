@@ -29,7 +29,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.31"
+Session.VERSION = "0.5.32"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -763,7 +763,10 @@ function Session:lockstep(now)
       local req = self.timesync:userRequest(speed)
       if req then
         self.ex:send({ t = "speed_request", speed = req })
-        self:log("Tempo-Wunsch an den Gastgeber: " .. (req == 0 and "Pause" or (req .. "x")))
+        if self.lastLoggedReq ~= req then
+          self.lastLoggedReq = req
+          self:log("Tempo-Wunsch an den Gastgeber: " .. (req == 0 and "Pause" or (req .. "x")))
+        end
       end
       local want = self.timesync:desiredSpeed(gt, speed, now)
       if want then self.api.setGameSpeed(want) end
@@ -1216,9 +1219,11 @@ function Session:requestSpeed(speed, now)
   if not speed then return end
   now = now or self.api.clock()
   if self.lastSpeedReq == speed and now - (self.lastSpeedReqAt or -math.huge) < STEP_SPEED_REPEAT then return end
+  local changed = self.lastSpeedReq ~= speed
   self.lastSpeedReq, self.lastSpeedReqAt = speed, now
   self.ex:send({ t = "speed_request", speed = speed })
-  self:log("Tempo-Wunsch an den Gastgeber: " .. (speed == 0 and "Pause" or (speed .. "x")))
+  -- 0.5.32: Wiederholungen (jede Sekunde, z. B. während des Abgleichs) nicht mehr ins Log
+  if changed then self:log("Tempo-Wunsch an den Gastgeber: " .. (speed == 0 and "Pause" or (speed .. "x"))) end
 end
 
 -- Sind alle eigenen Bauaktionen alt genug, um sie einzulesen?

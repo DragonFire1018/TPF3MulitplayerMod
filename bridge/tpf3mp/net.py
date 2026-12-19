@@ -12,7 +12,7 @@ from collections import deque
 
 from . import DEFAULT_PORT, PROTOCOL_VERSION, __version__
 from . import discovery, gameinfo, paths, protocol
-from .core import COLORS, HOST_PID, SAVE_NAME, HostCore, format_step_trace
+from .core import COLORS, HOST_PID, SAVE_NAME, HostCore, format_step_trace, idle_trace_key
 from .exchange import Exchange
 
 POLL = 0.02          # s: Outbox der Mod abfragen
@@ -803,11 +803,15 @@ class ClientRuntime:
 
     async def poll_mod(self):
         last_status = 0
+        idle_key = object()
         while True:
             msgs = self.exchange.receive()
             for m in msgs:
                 if m.get("t") == "step_trace":
-                    self.out.detail(format_step_trace(self.name + " (diese Mod)", m))
+                    key = idle_trace_key(m)
+                    if key is None or key != idle_key:
+                        idle_key = key
+                        self.out.detail(format_step_trace(self.name + " (diese Mod)", m))
                 elif m.get("t") not in TRACE_SKIP:
                     self.out.trace(f"Mod -> Gastgeber {summarize(m)}" if self.writer is not None
                                    else f"Mod (nicht verbunden, verworfen) {summarize(m)}")

@@ -358,6 +358,7 @@ api.cmd.makeWorldBuildProposalCmd = function(proposal, ctx, ignoreErrors, player
     end
   end
   built = proposal
+  if wanted == "nilctx" then return { kind = "build", proposal = proposal, valid = ctx == nil } end
   return { kind = "build", proposal = proposal, valid = numberingOk(sp) }
 end
 local origSendB = api.cmd.sendCommand
@@ -381,11 +382,15 @@ check(lastPlayerInitiated == true, "nachgebaut als vom Spieler ausgelöster Bau 
 -- verlangt das Spiel eine andere Nummerierung, lehnt es beim Ausführen ab:
 -- dann die nächste versuchen (bis 0.5.18 nur, wenn das Erstellen scheiterte)
 local GA2 = freshApi()
-wanted, attempts, res = "shared", 0, nil
+-- (0.5.32: edgesFirst/shared gestrichen; das Spiel nimmt hier nur Befehle ohne Kontext an)
+wanted, attempts, res = "nilctx", 0, nil
 GA2.applyBuild({ edgesAdd = { street(300, 400), street(400, 500) } }, function(ok, e) res, resErr = ok, e end)
--- (0.5.24: feste Variantenfolge; "shared" ist die achte)
 local shIdx
-for i, v in ipairs(GA2.BUILD_VARIANTS) do if v.ids == "shared" and not shIdx then shIdx = i end end
+for i, v in ipairs(GA2.BUILD_VARIANTS) do if v.ctx == "nil" and not shIdx then shIdx = i end end
+check(GA2.BUILD_VARIANTS[shIdx] ~= nil, "Variante ohne Kontext vorhanden")
+for _, v in ipairs(GA2.BUILD_VARIANTS) do
+  check(v.ids ~= "edgesFirst" and v.ids ~= "shared", "keine Nummerierung edgesFirst/shared (Absturz 0.5.31): " .. v.name)
+end
 -- (0.5.25: nach jeder Ablehnung ohne ignoreErrors zuerst dieselbe Variante mit)
 check(res == true and attempts >= shIdx and attempts <= shIdx + 3, "abgelehnt beim Ausführen: nächste Variante wird versucht (" .. attempts .. ")" ..
   (resErr and (" – " .. resErr) or ""))
@@ -717,6 +722,32 @@ check(res == true and csp and #csp.edgesToAdd == 1 and #csp.nodesToAdd == 2 and 
   and ccomp.objects and ccomp.objects[1][1] == -400000000 and ccomp.objects[1][2] == 2,
   "Kopie beim Lesen: Straßenteil, Kante, Knoten und Besitzer werden zurückgeschrieben; Signal steht in der Objektliste" ..
   (resErr and (" – " .. resErr) or ""))
+-- 0.5.32: Kanten-Objekte verweisen auf die STELLE der neuen Kante (-1 .. -N),
+-- auch bei Kanten-Nummern ab -1001 (Spiel-Log 0.5.31, proposal_util.cpp:206)
+do
+  local G32 = freshApi()
+  local seenEo, seenIds = {}, {}
+  api.cmd.makeWorldBuildProposalCmd = function(proposal)
+    local sp = proposal.streetProposal
+    local n = #sp.edgesToAdd
+    if sp.edgesToAdd[1] and sp.edgesToAdd[1].entity > -1000 then error("Unknown exception") end
+    for _, eo in ipairs(sp.edgeObjectsToAdd or {}) do
+      seenEo[#seenEo + 1] = eo.edgeEntity
+      if not (eo.edgeEntity < 0 and eo.edgeEntity >= -n) then error("Unknown exception") end
+    end
+    seenIds[#seenIds + 1] = sp.edgesToAdd[1] and sp.edgesToAdd[1].entity
+    return { kind = "build" }
+  end
+  api.cmd.sendCommand = function(c, cb) if cb then cb({}, true) end end
+  res, resErr = nil, nil
+  local s2 = street(0, 100)
+  s2.data.template = "street/lanes.lua"
+  G32.applyBuild({ edgesAdd = { s2 }, objectsAdd = { { p0 = s2.p0, p1 = s2.p1, param = 0.5, left = false,
+    model = "signal.mdl", kind = "SIGNAL" } } }, function(ok, e) res, resErr = ok, e end)
+  check(res == true and seenIds[#seenIds] == -1001 and seenEo[#seenEo] == -1,
+    "Split-Nummerierung: Signal verweist auf Kante -1 (Stelle), Kante selbst -1001 (" ..
+    tostring(seenIds[#seenIds]) .. "/" .. tostring(seenEo[#seenEo]) .. ")" .. (resErr and (" – " .. resErr) or ""))
+end
 api.type.SimpleProposal, api.type.SegmentAndEntity, api.type.NodeAndEntity = origSP, origSeg, origNode
 api.cmd.sendCommand = origSend
 
