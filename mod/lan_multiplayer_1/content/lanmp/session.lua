@@ -29,7 +29,7 @@ local Presence = require "/lanmp/presence.lua"
 local Session = {}
 Session.__index = Session
 
-Session.VERSION = "0.5.29"
+Session.VERSION = "0.5.30"
 Session.MAX_OUT_QUEUE = 5000
 
 local BUILD_EVENT_DELAY = 0.3     -- s nach "builder.proposalApply", bis neu eingelesen wird
@@ -351,7 +351,8 @@ function Session:onSaveRequest(msg)
   -- Ablauf: kurz warten (laufende Bauaktion abschließen), dann alle noch nicht
   -- gesendeten lokalen Änderungen erfassen und den Mod-Zustand sichern, dann
   -- – sobald der Engine-Zustand ihn übernommen hat – speichern.
-  self.pendingSave = { name = msg.name, stage = "capture", at = self.api.clock() + 0.5 }
+  self.pendingSave = { name = msg.name, stage = "capture", at = self.api.clock() + 0.5,
+    hostKeeps = msg.hostKeeps and true or nil }
 end
 
 function Session:doPendingSave(now)
@@ -380,6 +381,11 @@ function Session:doPendingSave(now)
     -- Rückmeldung warten und bei stehendem Spiel einen Schritt rechnen lassen –
     -- alle laden danach ohnehin diesen Spielstand.
     ps.persisted = false
+    -- 0.5.30: Stand der Aktionen, der mit in den Spielstand geht. Lädt der
+    -- Gastgeber nicht neu, sagt er der Bridge damit, was die Mitspieler nach
+    -- dem Laden noch nachholen müssen.
+    local sy = self.store.sync
+    ps.sync = { inst = sy.inst or self.instance, lseq = sy.lseq or 0, gseq = sy.gseq or self.appliedGseq or 0 }
     self:persist(true, function()
       if self.pendingSave == ps then ps.persisted = true end
     end)
@@ -404,8 +410,8 @@ function Session:doPendingSave(now)
       self:log("Karte '" .. ps.name .. "' für Mitspieler gespeichert.")
       -- Schritt-Lockstep: ab jetzt laden alle diesen Stand – was der Gastgeber
       -- bis zum Rundenbeginn noch baut, ist danach weg
-      if self.stepOn and not self.step then self.syncLosesBuilds = true end
-      self.ex:send({ t = "saved", name = ps.name, ok = true })
+      if self.stepOn and not self.step and not ps.hostKeeps then self.syncLosesBuilds = true end
+      self.ex:send({ t = "saved", name = ps.name, ok = true, sync = ps.sync })
       self:writeProbe()          -- Spielstandnamen aktualisieren
     else
       self.notice = "Bitte jetzt speichern (Menü > Speichern) unter dem Namen: " .. ps.name
@@ -1173,12 +1179,21 @@ function Session:onStepStart(msg, now)
   -- Fremd-Aktionen einer früheren Epoche stecken im geladenen Spielstand oder
   -- kommen als Rückstand dieser Epoche neu
   local keep = {}
+  local had = 0
   for _, m in ipairs(self.applyQueue) do
-    if m.e == msg.e then keep[#keep + 1] = m end
+    -- 0.5.30: Hat der Gastgeber nicht neu geladen, kann er eine nachgeholte
+    -- Fremd-Aktion schon nach dem Speichern ausgeführt haben: nicht doppelt
+    if m.e == msg.e and m.all and m.gseq and m.from ~= self:playerId()
+        and m.gseq <= (self.appliedGseq or 0) and self:isHost() then
+      had = had + 1
+    elseif m.e == msg.e then keep[#keep + 1] = m end
   end
-  if #keep < #self.applyQueue then
+  if had > 0 then
+    self:log(string.format("Gleichtakt: %d nachgeholte Aktion(en) sind hier schon ausgeführt", had))
+  end
+  if #keep + had < #self.applyQueue then
     self:log(string.format("Schritt-Lockstep: %d Aktion(en) aus der Zeit vor dem Abgleich verworfen",
-      #self.applyQueue - #keep))
+      #self.applyQueue - #keep - had))
   end
   self.applyQueue = keep
   self.api.setGameSpeed(0)

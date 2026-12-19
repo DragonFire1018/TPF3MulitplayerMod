@@ -466,6 +466,23 @@ local function memBackend()
   }
 end
 
+test("Status mit Prüfsumme: Mischstand beim Lesen behält den alten Status (0.5.30)", function()
+  local b = memBackend()
+  local ex = Exchange.new(b, "abc")
+  eq(Exchange.adler32("Wikipedia"), 300286872)     -- Wert von zlib.adler32
+  local j1 = '{"epoch":"e1","role":"host","playerId":"p1","inSeq":0}   '
+  b.files.status = { ck = Exchange.adler32(j1), json = j1 }
+  eq(ex:refreshStatus(0), true)
+  local j2 = '{"epoch":"e1","role":"host","playerId":"p1","inSeq":7}   '
+  b.files.status = { ck = Exchange.adler32(j1), json = j2 }   -- Mischstand
+  ex:refreshStatus(1)
+  eq(ex.status.inSeq, 0)
+  eq(ex.statusTorn, 1)
+  b.files.status = { ck = Exchange.adler32(j2), json = j2 }
+  ex:refreshStatus(2)
+  eq(ex.status.inSeq, 7)
+end)
+
 test("Nachrichten der Bridge werden in Reihenfolge gelesen und gelöscht", function()
   local b = memBackend()
   local ex = Exchange.new(b, "abc")

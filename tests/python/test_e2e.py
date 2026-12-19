@@ -138,7 +138,8 @@ class EndToEndTest(unittest.TestCase):
         step = lobby["host_core"]["step"]
         self.assertEqual(step["style"], "takt", dump())
         self.assertTrue(h["stepOn"] and c["stepOn"], dump())
-        self.assertEqual((h["reloads"], c["reloads"]), (1, 1), dump())
+        # 0.5.30: der Gastgeber speichert nur, nur der Mitspieler lädt
+        self.assertEqual((h["reloads"], c["reloads"]), (0, 1), dump())
         # flüssig: die Spiele laufen fast immer (nicht nur einzelne Schritte)
         for r in (h, c):
             self.assertGreater(r["taktFrames"], 100, dump())
@@ -167,11 +168,11 @@ class EndToEndTest(unittest.TestCase):
 
     def test_takt_lockstep_detects_divergence(self):
         """Gleichtakt, aber die Simulation des Mitspielers würfelt: die exakte
-        Prüfung erkennt das, alle laden die Karte neu."""
+        Prüfung erkennt das, der Mitspieler lädt die Karte neu."""
         h, c, lobby, dump = self.run_session("takt_noise", 32)
         self.assertGreaterEqual(lobby["host_core"]["desyncs"], 1, dump())
         self.assertTrue(any("Desync bei Ben" in e for e in lobby["host_core"]["events"]), dump())
-        self.assertGreaterEqual(h["reloads"], 2, dump())
+        self.assertEqual(h["reloads"], 0, dump())          # 0.5.30: Gastgeber lädt nie neu
         self.assertGreaterEqual(c["reloads"], 2, dump())
 
     def run_session(self, mode, duration):

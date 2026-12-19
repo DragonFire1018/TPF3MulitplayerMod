@@ -258,7 +258,7 @@ function Infra:scanAreaOnce(area, silent, byBuild)
         addedKeys[key] = true
       elseif old.sig ~= sig then
         -- Ausbau (Oberleitung, Gleistyp, Straßentyp …): ersetzen
-        op.edgesRemove[#op.edgesRemove + 1] = { p0 = old.rec.p0, p1 = old.rec.p1, kind = old.rec.kind }
+        op.edgesRemove[#op.edgesRemove + 1] = { p0 = old.rec.p0, p1 = old.rec.p1, t0 = old.rec.t0, t1 = old.rec.t1, kind = old.rec.kind }
         op.edgesAdd[#op.edgesAdd + 1] = edgeNet(e)
         addedKeys[key] = true
       end
@@ -274,7 +274,7 @@ function Infra:scanAreaOnce(area, silent, byBuild)
     if not seen[id] and (util.inCircle(entry.rec.p0, area) or util.inCircle(entry.rec.p1, area)
         or util.inCircle(midpoint(entry.rec), area)) then
       if edgeGone(api, id, entry.rec) then
-        op.edgesRemove[#op.edgesRemove + 1] = { p0 = entry.rec.p0, p1 = entry.rec.p1, kind = entry.rec.kind }
+        op.edgesRemove[#op.edgesRemove + 1] = { p0 = entry.rec.p0, p1 = entry.rec.p1, t0 = entry.rec.t0, t1 = entry.rec.t1, kind = entry.rec.kind }
         removedKeys[edgeKey(entry.rec.p0, entry.rec.p1)] = true
         self.edges[id] = nil
       end
@@ -347,7 +347,7 @@ function Infra:scanAreaOnce(area, silent, byBuild)
         townOps = townOps + 1
       elseif old and old.sig ~= sig then
         -- Ausbau einer Stadtstraße durch den Spieler
-        op.edgesRemove[#op.edgesRemove + 1] = { p0 = old.rec.p0, p1 = old.rec.p1, kind = old.rec.kind }
+        op.edgesRemove[#op.edgesRemove + 1] = { p0 = old.rec.p0, p1 = old.rec.p1, t0 = old.rec.t0, t1 = old.rec.t1, kind = old.rec.kind }
         op.edgesAdd[#op.edgesAdd + 1] = edgeNet(e)
         addedKeys[key] = true
         townOps = townOps + 1
@@ -358,7 +358,7 @@ function Infra:scanAreaOnce(area, silent, byBuild)
   for _, r in ipairs(townRemoved) do
     removedKeys[edgeKey(r.p0, r.p1)] = true
     if byBuild then
-      op.edgesRemove[#op.edgesRemove + 1] = { p0 = r.p0, p1 = r.p1, kind = r.kind }
+      op.edgesRemove[#op.edgesRemove + 1] = { p0 = r.p0, p1 = r.p1, t0 = r.t0, t1 = r.t1, kind = r.kind }
       townOps = townOps + 1
     end
   end

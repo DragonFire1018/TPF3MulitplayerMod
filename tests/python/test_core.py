@@ -500,7 +500,7 @@ class TaktTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.clock = Clock()
         self.core = HostCore("Anna", players_file=os.path.join(self.tmp, "players.json"), clock=self.clock,
-                             lobby=True, step_mode=True)
+                             lobby=True, step_mode=True, host_reload=True)
 
     def start(self):
         ben = self.core.join("Ben")[0]
@@ -708,6 +708,53 @@ class TaktTest(unittest.TestCase):
         self.assertTrue(out)
 
 
+class HostKeepsTest(unittest.TestCase):
+    """0.5.30: Beim Abgleich speichert der Gastgeber nur, nur Mitspieler laden."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.clock = Clock()
+        self.core = HostCore("Anna", players_file=os.path.join(self.tmp, "players.json"), clock=self.clock,
+                             lobby=True, step_mode=True)
+
+    def test_host_saves_only_and_gets_no_own_backlog(self):
+        ben = self.core.join("Ben")[0]
+        out = self.core.start_game()
+        req = [m for m in to(out, HOST_PID) if m["t"] == "save_request"][0]
+        self.assertTrue(req.get("hostKeeps"))
+        token = req["token"]
+        # Gastgeber baut nach dem Speichern noch etwas (steckt nicht im Spielstand)
+        self.core.handle(HOST_PID, {"t": "op", "kind": "build", "data": {}, "inst": "h1", "lseq": 4})
+        self.clock.t += 5
+        self.assertEqual(self.core.on_save_ready(self.clock.t), [ben])
+        self.assertEqual(self.core.step_host_load(), [], "Gastgeber lädt nicht")
+        out = self.core.handle(HOST_PID, {"t": "saved", "ok": True, "name": SAVE_NAME,
+                                          "sync": {"inst": "h1", "lseq": 3, "gseq": 0}})
+        self.assertNotIn("step_load", types(out, HOST_PID))
+        self.core.sync_files_sent(ben)
+        out = self.core.handle(ben, {"t": "hello", "active": True, "token": token})
+        self.assertEqual(self.core.step_phase, "run")
+        self.assertNotIn("step_load", types(out, HOST_PID))
+        self.assertEqual(types(out, HOST_PID), ["step_start"] + [t for t in types(out, HOST_PID)[1:]])
+        self.assertNotIn("op", types(out, HOST_PID), "eigene Aktion hat der Gastgeber schon")
+        self.assertIn("op", types(out, ben), "Ben holt die Aktion nach")
+
+    def test_player_who_left_the_game_is_shown_and_gets_the_map_back(self):
+        ben = self.core.join("Ben")[0]
+        p = self.core.players[ben]
+        p.active, p.sync_token = True, None
+        self.core.started, self.core.step_phase = True, "run"
+        self.core.handle(ben, {"t": "presence"})
+        self.clock.t += 25
+        out = self.core.tick()
+        self.assertFalse(p.active)
+        self.assertIn("Spiel verlassen", p.state())
+        self.assertTrue(any("verlassen" in m.get("text", "") for m in to(out, HOST_PID) if m["t"] == "info"))
+        out = self.core.handle(ben, {"t": "hello", "active": False})
+        self.assertIn("save_request", types(out, HOST_PID), "zurück: Karte wird übertragen")
+        self.assertFalse(p.left_game)
+
+
 class StepLockstepTest(unittest.TestCase):
     """Schritt-Lockstep: Abgleich mit Neuladen beim Gastgeber, Runden, Aktionen
     an Rundengrenzen, exakte Prüfung, Tempo."""
@@ -717,7 +764,7 @@ class StepLockstepTest(unittest.TestCase):
         self.clock = Clock()
         # Vorlauf 1: jede Runde erst nach allen Bestätigungen (genau prüfbar)
         self.core = HostCore("Anna", players_file=os.path.join(self.tmp, "players.json"), clock=self.clock,
-                             lobby=True, step_mode=True, step_window=1, step_style="runden")
+                             lobby=True, step_mode=True, host_reload=True, step_window=1, step_style="runden")
 
     def start_with(self, *names):
         """Lobby -> Start -> alle laden die Karte -> Gastgeber lädt sie auch -> Runden."""
@@ -904,7 +951,7 @@ class StepLockstepTest(unittest.TestCase):
 
     def test_no_periodic_world_sync_in_step_mode(self):
         core = HostCore("Anna", players_file=os.path.join(self.tmp, "p2.json"), clock=self.clock,
-                        lobby=True, step_mode=True, world_sync_minutes=1, step_style="runden")
+                        lobby=True, step_mode=True, host_reload=True, world_sync_minutes=1, step_style="runden")
         self.core = core
         (ben,), _e = self.start_with("Ben")
         self.clock.t += 3600
@@ -1021,7 +1068,7 @@ class StepLockstepTest(unittest.TestCase):
 
     def test_det_flags_go_into_the_save(self):
         core = HostCore("Anna", players_file=os.path.join(self.tmp, "p3.json"), clock=self.clock,
-                        lobby=True, step_mode=True, det_order=True, step_style="runden")
+                        lobby=True, step_mode=True, host_reload=True, det_order=True, step_style="runden")
         core.join("Ben")
         req = [m for m in to(core.start_game(), HOST_PID) if m["t"] == "save_request"][0]
         self.assertEqual(req["det"], {"random": True, "order": True, "towns": True})

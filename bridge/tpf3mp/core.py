@@ -53,6 +53,7 @@ MOD_MESSAGES = {"hello", "presence", "sync_check", "op", "ack", "applyResult", "
                 "turn_done", "step_check", "step_hold", "step_release", "step_wait", "step_unknown", "step_trace",
                 "tpos", "tlate"}
 MOD_TIMEOUT = 10.0           # so lange ohne Nachricht der Mod gilt sie als getrennt
+MOD_LEFT_TIMEOUT = 20.0      # s: schweigt die Mod eines Mitspielers im laufenden Spiel so lange, hat er das Spiel verlassen
 KNOWN_OPS = {"build", "fleet"}
 
 COLORS = [
@@ -78,6 +79,7 @@ SLOW_KEYS = {"vehicles", "persons", "buildings"}
 # störte den Spielfluss mehr als die Abweichung. Gebautes (Gleise, Straßen,
 # Bauwerke, Linien, Fahrzeuganzahl) löst weiterhin einen Abgleich aus.
 DRIFT_RESYNC = False
+HOST_RELOAD = None           # Gastgeber lädt beim Abgleich mit neu: None = nur im Runden-Lockstep (bis 0.5.29 immer)
 REPAIR_DELAY = 8.0           # s: Abgleich nach einem Bau, den ein Mitspieler nicht anwenden konnte (None: aus)
 
 # Determinismus-Test: Simulationsschritte je Runde; nach jeder Runde wird verglichen
@@ -277,6 +279,7 @@ class Player:
         self.mod_last = None         # Zeitpunkt der letzten Nachricht der Mod
         self.mod_version = None
         self.mod_lost = False        # "antwortet nicht mehr" schon gemeldet
+        self.left_game = False       # Spiel verlassen/abgestürzt, Bridge noch verbunden (0.5.30)
         self.mismatches = 0
         self.drift = None
         self.last_check = None
@@ -287,6 +290,8 @@ class Player:
     def state(self):
         if not self.connected:
             return "offline"
+        if self.left_game and not self.active and not self.sync_token:
+            return "Spiel verlassen – bekommt beim Zurückkommen die Karte"
         if self.active:
             return "im Spiel"
         if self.sync_token:
@@ -315,8 +320,16 @@ class Player:
 class HostCore:
     def __init__(self, host_name="Gastgeber", players_file=None, clock=time.time, on_log=None, lobby=False,
                  world_sync_minutes=0, bridge_version=__version__, step_mode=False, det_random=True,
-                 det_order=True, det_towns=True, drift_resync=None, host_game=None, step_window=STEP_WINDOW, step_style="takt"):
+                 det_order=True, det_towns=True, drift_resync=None, host_game=None, step_window=STEP_WINDOW, step_style="takt",
+                 host_reload=None):
         self.clock = clock
+        # Abgleich (0.5.30): Der Gastgeber speichert nur und lädt nicht neu; nur
+        # die Mitspieler laden die Karte. Fehlende Aktionen bekommt er nachgereicht.
+        # Im exakten Runden-Lockstep lädt der Gastgeber weiter mit (gleicher
+        # Simulationsstand bis aufs Bit); im Gleichtakt nicht.
+        if host_reload is None:
+            host_reload = HOST_RELOAD if HOST_RELOAD is not None else step_style != "takt"
+        self.host_reload = bool(host_reload)
         self.bridge_version = bridge_version
         self.on_log = on_log
         self.on_trace = None         # Zustandszeilen (nur Konsole/Protokolldatei, nicht die Lobby)
@@ -533,6 +546,7 @@ class HostCore:
         p.mismatches = 0
         p.mod_last = None            # die Mod meldet sich gleich neu (hello)
         p.mod_lost = False
+        p.left_game = False
         p.game = gameinfo.public(game) if isinstance(game, dict) else None
         self.players[pid] = p
         self._save_names()
@@ -605,6 +619,7 @@ class HostCore:
         if self.step_mode:
             # Wer diesen Spielstand lädt, hält das Spiel sofort an (Runden kommen vom Gastgeber)
             msg["stepMode"] = True
+            msg["hostKeeps"] = not self.host_reload
             msg["det"] = {"random": self.det_random, "order": self.det_order, "towns": self.det_towns}
         return msg
 
@@ -765,13 +780,42 @@ class HostCore:
                      "haben verschiedene Versionen – bitte beide aus demselben Release nehmen")
 
     def _check_mods(self):
-        """Mods, die seit MOD_TIMEOUT schweigen, einmal als getrennt melden."""
+        """Mods, die seit MOD_TIMEOUT schweigen, einmal als getrennt melden.
+
+        0.5.30: Schweigt die Mod eines Mitspielers im laufenden Spiel länger als
+        MOD_LEFT_TIMEOUT (Spiel beendet, abgestürzt, ins Hauptmenü), gilt er als
+        nicht mehr im Spiel – auch wenn seine Bridge noch verbunden ist. Vorher
+        tat die Lobby so, als wäre er noch da; der Gleichtakt wartete auf ihn,
+        und kam er zurück, bekam er keine Karte. Jetzt steht er in der Lobby als
+        „Spiel verlassen“, und meldet sich seine Mod wieder, bekommt er die Karte."""
         now = self.clock()
         lost = [p for p in self.players.values()
                 if p.connected and p.mod_last is not None and not p.mod_lost and now - p.mod_last > MOD_TIMEOUT]
         for p in lost:
             p.mod_lost = True
             self.log(f"Mod von {p.name} antwortet nicht mehr (Spiel beendet, im Menü oder hängt?)")
+        out = []
+        for p in self.players.values():
+            if (p.pid == HOST_PID or not p.connected or not p.active or p.sync_token or p.left_game
+                    or p.mod_last is None or now - p.mod_last <= MOD_LEFT_TIMEOUT):
+                continue
+            if self.step_mode and self.step_phase not in (None, "run"):
+                continue          # im Abgleich schweigt die Mod beim Laden
+            out += self._left_game(p)
+        return out
+
+    def _left_game(self, p):
+        p.left_game = True
+        p.active = False
+        self.log(f"{p.name} hat das Spiel verlassen (Mod antwortet seit {MOD_LEFT_TIMEOUT:.0f} s nicht) – "
+                 "es geht ohne ihn weiter; kommt er zurück, bekommt er die aktuelle Karte")
+        out = self._broadcast_players()
+        out += self._info_all(f"{p.name} hat das Spiel verlassen (keine Antwort mehr).", exclude=p.pid)
+        if self.step_mode and self.step:
+            self.step["done"].pop(p.pid, None)
+        if not self.step_mode:
+            out += self._maybe_unpause()
+        return out
 
     def _handle(self, p, sender, msg, t):
         if t == "op":
@@ -864,6 +908,14 @@ class HostCore:
         if t == "saved":
             if not msg.get("ok"):
                 return [(HOST_PID, {"t": "info", "text": f"Bitte jetzt speichern als '{SAVE_NAME}'."})]
+            if (sender == HOST_PID and self.step_mode and not self.host_reload
+                    and self.step_phase in ("sync", "hostload") and self.step_host is None
+                    and isinstance(msg.get("sync"), dict)):
+                # Gastgeber hat gespeichert und bleibt im Spiel: Sein Stand ist der
+                # Spielstand plus seine eigenen Aktionen seither.
+                self.step_host = {"at": self.clock(), "loaded": True, "saved": msg.get("sync"), "kept": True}
+                self.log("Schritt-Lockstep: Gastgeber hat gespeichert und spielt weiter (kein Neuladen)")
+                return self._step_after_sync()
             return []
 
         return []
@@ -914,6 +966,13 @@ class HostCore:
             return self.start_sync(p.pid)
         if p.sync_token and msg.get("token") == p.sync_token and msg.get("active"):
             return self._activate(p, msg.get("saved"))
+        if self.started and not p.active and not p.sync_token:
+            # 0.5.30: zurück im Spiel (nach Verlassen, Absturz, Hauptmenü): Karte holen
+            was_left = p.left_game
+            p.left_game = False
+            self.log(f"{p.name} ist {'zurück' if was_left else ''} im Spiel – bekommt die aktuelle Karte")
+            out += self._info_all(f"{p.name} ist zurück – die Karte wird übertragen.", exclude=p.pid)
+            return out + self.start_sync(p.pid)
         return out
 
     def _validate(self, p, msg):
@@ -944,8 +1003,8 @@ class HostCore:
 
     def tick(self):
         """Regelmäßig von der Netzwerkschicht aufgerufen."""
-        self._check_mods()
-        return self._tick()
+        out = self._check_mods()
+        return out + self._tick()
 
     def _repair_tick(self):
         if self.repair_due is None or self.clock() < self.repair_due:
@@ -1088,7 +1147,9 @@ class HostCore:
         self.step_token = uuid.uuid4().hex[:16]
         self.step_targets = targets
         self.step_host = None
-        self.log(f"Schritt-Lockstep: Abgleich für alle ({reason}) – auch der Gastgeber lädt die Karte neu")
+        self.log(f"Schritt-Lockstep: Abgleich für alle ({reason}) – "
+                 + ("auch der Gastgeber lädt die Karte neu" if self.host_reload
+                    else "der Gastgeber speichert nur, die Mitspieler laden"))
         out = [(HOST_PID, {"t": "step_pause", "reason": reason})]
         out += [(pid, {"t": "step_pause", "reason": reason}) for pid in targets]
         for pid in targets:
@@ -1101,6 +1162,8 @@ class HostCore:
         addieren sich die Ladezeiten)."""
         if not (self.step_mode and self.step_phase == "sync" and self.step_host is None):
             return []
+        if not self.host_reload:
+            return []           # der Gastgeber meldet "saved" und lädt nicht
         if not any(p.sync_token == self.step_token and p.save_mtime is not None
                    for p in self.players.values() if p.pid != HOST_PID):
             return []
@@ -1153,7 +1216,8 @@ class HostCore:
         if isinstance(saved, dict) and saved.get("inst"):
             for gseq, _ts, sender, msg, inst, lseq in self.oplog:
                 if not self._in_save(saved, sender, inst, lseq, gseq):
-                    backlog.append(dict(msg, at=0, e=epoch, all=True))
+                    backlog.append((sender, dict(msg, at=0, e=epoch, all=True)))
+        host_kept = bool(self.step_host and self.step_host.get("kept"))
         if backlog:
             self.log(f"Schritt-Lockstep: {len(backlog)} Aktion(en) aus der Zeit des Abgleichs werden nachgeholt")
         start = {"t": "step_start", "e": epoch, "speed": self.step_speed, "steps": self._step_steps(),
@@ -1161,7 +1225,9 @@ class HostCore:
         if style == "takt":
             start.update(checkMs=TAKT_CHECK_MS, **self._takt_params())
         for pid in participants:
-            out += [(pid, m) for m in backlog]
+            # Hat der Gastgeber nicht neu geladen, hat er seine eigenen Aktionen schon
+            out += [(pid, m) for sender, m in backlog
+                    if not (host_kept and pid == HOST_PID and sender == HOST_PID)]
             out.append((pid, start))
         self.log(f"{'Gleichtakt' if style == 'takt' else 'Schritt-Lockstep'} läuft "
                  f"(Epoche {epoch}, {len(participants)} Rechner)")

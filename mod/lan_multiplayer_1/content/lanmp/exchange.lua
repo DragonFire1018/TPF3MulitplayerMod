@@ -112,6 +112,34 @@ local function decodeJsonField(t)
   return json.tryDecode(t.json)
 end
 
+-- Adler-32 (wie zlib.adler32 der Bridge) ohne Bit-Operationen (Lua 5.1)
+local function adler32(s)
+  local a, b = 1, 0
+  local n, i = #s, 1
+  while i <= n do
+    local j = math.min(i + 3999, n)   -- 4000 Zeichen: a, b bleiben weit unter 2^53
+    local bytes = { s:byte(i, j) }
+    for k = 1, #bytes do
+      a = a + bytes[k]
+      b = b + a
+    end
+    a, b = a % 65521, b % 65521
+    i = j + 1
+  end
+  return b * 65536 + a
+end
+Exchange.adler32 = adler32
+
+-- Statusdatei (0.5.30): Die Bridge überschreibt sie an Ort und Stelle, statt
+-- sie zu ersetzen (das Ersetzen sperrte die Datei unter Windows: „Permission
+-- denied“). Ein Lesen während des Schreibens kann einen Mischstand liefern;
+-- die Prüfsumme ck erkennt ihn. Ohne ck (ältere Bridge, Tests): wie bisher.
+local function decodeStatus(t)
+  if type(t) ~= "table" or type(t.json) ~= "string" then return nil end
+  if t.ck ~= nil and tonumber(t.ck) ~= adler32(t.json) then return nil, "ck" end
+  return json.tryDecode(t.json)
+end
+
 -- Kennung für die Bridge: daran erkennt sie den Austauschordner und das
 -- Dateiformat von app.saveUserdata.
 function Exchange:writeProbe(info)
@@ -151,7 +179,18 @@ function Exchange:refreshStatus(now)
   end
   self.lastStatusRead = now
   local okLoad, raw = pcall(self.backend.load, "status")
-  local st = okLoad and decodeJsonField(raw) or nil
+  local st
+  if okLoad and type(raw) == "table" and raw.ck ~= nil and raw.ck == self.statusCk
+      and self.status and raw.json == self.statusRaw then
+    st = self.status                    -- unverändert: nicht neu prüfen und entschlüsseln
+  else
+    local why
+    st, why = decodeStatus(okLoad and raw or nil)
+    if why == "ck" then self.statusTorn = (self.statusTorn or 0) + 1 end
+    if type(st) == "table" and st.epoch and type(raw) == "table" then
+      self.statusCk, self.statusRaw = raw.ck, raw.json
+    end
+  end
   if type(st) ~= "table" or not st.epoch then
     -- Die Bridge ersetzt die Datei jede Sekunde. Liest das Spiel genau in
     -- diesem Moment, kommt nichts oder nur ein Teil an. Im Lockstep wird bis

@@ -587,17 +587,90 @@ local function findNode(pos)
   return best
 end
 
+-- Endpunkt einer Kante: Lage wie bisher, die Höhe darf mehr abweichen
+-- (0.5.30). Ist das Gelände beim Mitspieler nur etwas anders geformt, lag
+-- eine Kante 1 m höher oder tiefer und wurde nicht gefunden: Die alte Kante
+-- blieb dann liegen, die neue kollidierte („Bau nicht möglich“) und die
+-- Karte wurde neu abgeglichen – oft beim Anschluss an bestehende Straßen.
+local function nearEnd(a, b)
+  return math.abs(a.x - b.x) + math.abs(a.y - b.y) < 1.0 and math.abs((a.z or 0) - (b.z or 0)) < 4.0
+end
+
 local function findEdge(p0, p1)
   local mid = { x = (p0.x + p1.x) / 2, y = (p0.y + p1.y) / 2,
     r = 20 + math.sqrt((p0.x - p1.x) ^ 2 + (p0.y - p1.y) ^ 2) / 2 }
+  local loose
   for _, id in ipairs(entitiesInArea(mid, "BASE_EDGE")) do
     local e = comp(id, "BASE_EDGE")
     if e then
       local a, b = vec(e.position0), vec(e.position1)
       if (near(a, p0) and near(b, p1)) or (near(a, p1) and near(b, p0)) then return id end
+      if not loose and ((nearEnd(a, p0) and nearEnd(b, p1)) or (nearEnd(a, p1) and nearEnd(b, p0))) then
+        loose = id
+      end
     end
   end
-  return nil
+  return loose
+end
+
+-- Punkte entlang einer Kante (kubische Hermite-Kurve wie im Spiel; ohne
+-- Tangenten die gerade Strecke)
+local function edgePoints(p0, p1, t0, t1, n)
+  local pts = {}
+  for i = 0, n do
+    local s = i / n
+    if t0 and t1 then
+      local s2, s3 = s * s, s * s * s
+      local h00, h10, h01, h11 = 2 * s3 - 3 * s2 + 1, s3 - 2 * s2 + s, -2 * s3 + 3 * s2, s3 - s2
+      pts[#pts + 1] = { x = h00 * p0.x + h10 * t0.x + h01 * p1.x + h11 * t1.x,
+                        y = h00 * p0.y + h10 * t0.y + h01 * p1.y + h11 * t1.y }
+    else
+      pts[#pts + 1] = { x = p0.x + (p1.x - p0.x) * s, y = p0.y + (p1.y - p0.y) * s }
+    end
+  end
+  return pts
+end
+
+local function distToPolyline(p, pts)
+  local best = math.huge
+  for i = 1, #pts - 1 do
+    local a, b = pts[i], pts[i + 1]
+    local dx, dy = b.x - a.x, b.y - a.y
+    local l2 = dx * dx + dy * dy
+    local t = l2 > 0 and math.max(0, math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2)) or 0
+    local ex, ey = a.x + dx * t - p.x, a.y + dy * t - p.y
+    local d = math.sqrt(ex * ex + ey * ey)
+    if d < best then best = d end
+  end
+  return best
+end
+
+-- Zu entfernende Kante, die es hier so nicht gibt: Hat das Spiel des
+-- Mitspielers sie schon in Stücke geteilt (Stadtstraße, die hier an anderer
+-- Stelle angeschlossen ist), liegen diese Stücke ganz auf ihr. Die werden
+-- entfernt, statt die Kante stillschweigend stehen zu lassen (0.5.30).
+local COVER_TOL = 2.0
+local function findEdgePieces(r)
+  local pts = edgePoints(r.p0, r.p1, r.t0, r.t1, 16)
+  local len = math.sqrt((r.p0.x - r.p1.x) ^ 2 + (r.p0.y - r.p1.y) ^ 2)
+  local area = { x = (r.p0.x + r.p1.x) / 2, y = (r.p0.y + r.p1.y) / 2, r = 20 + len / 2 }
+  local res = {}
+  for _, id in ipairs(entitiesInArea(area, "BASE_EDGE")) do
+    local e = comp(id, "BASE_EDGE")
+    if e then
+      local isTrack = e.roadType == enum("RoadType").TRACK
+      if not r.kind or (r.kind == "TRACK") == isTrack then
+        local a, b = vec(e.position0), vec(e.position1)
+        local mid = edgePoints(a, b, vec(e.tangent0), vec(e.tangent1), 2)[2]
+        if distToPolyline(a, pts) <= COVER_TOL and distToPolyline(b, pts) <= COVER_TOL
+            and distToPolyline(mid, pts) <= COVER_TOL
+            and math.abs(a.x - b.x) + math.abs(a.y - b.y) > 0.5 then
+          res[#res + 1] = id
+        end
+      end
+    end
+  end
+  return res
 end
 
 local function findConstruction(pos, fileName)
@@ -931,7 +1004,21 @@ local function buildProposal(op, mode, segStyle)
     -- 1) zu entfernende Kanten
     for _, r in ipairs(op.edgesRemove or {}) do
       local id = findEdge(r.p0, r.p1)
-      if id then removeEdge(id) end
+      if id then
+        removeEdge(id)
+      else
+        local pieces = findEdgePieces(r)
+        local msg
+        if #pieces > 0 then
+          msg = string.format("Kante %.0f/%.0f–%.0f/%.0f hier in %d Stück(en): alle entfernt",
+            r.p0.x, r.p0.y, r.p1.x, r.p1.y, #pieces)
+          for _, pid in ipairs(pieces) do removeEdge(pid) end
+        else
+          msg = string.format("Kante %.0f/%.0f–%.0f/%.0f hier nicht vorhanden (schon weg)",
+            r.p0.x, r.p0.y, r.p1.x, r.p1.y)
+        end
+        if A.buildLog then A.buildLog(msg) end
+      end
     end
 
     -- 2) neue Kanten (gleiche Kante nicht doppelt bauen)

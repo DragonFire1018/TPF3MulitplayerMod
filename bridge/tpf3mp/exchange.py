@@ -21,12 +21,14 @@ import os
 import re
 import time
 import uuid
+import zlib
 
 from . import luatable, paths
 
 OUT_RE = re.compile(r"^out_([a-z0-9]+)_(\d+)(\.[^.]+)?$")
 BAD_FILE_AGE = 5.0   # s: so lange darf eine Mod-Datei unlesbar (halb geschrieben) sein
 FOLLOW_INTERVAL = 1.0  # s: so oft wird geprüft, in welchen Ordner die Mod schreibt
+STATUS_CAP = 4096      # Zeichen: feste Länge des JSON-Teils der Statusdatei (wächst bei Bedarf)
 
 
 class Exchange:
@@ -58,6 +60,7 @@ class Exchange:
         self.ext = ".lua"
         self.probe = None          # Inhalt der probe-Datei (json-Feld)
         self.errors = 0
+        self.status_cap = STATUS_CAP
         self.inst_order = {}       # Instanz -> erste Sichtung (Reihenfolge)
         self._cleanup()
 
@@ -163,7 +166,9 @@ class Exchange:
 
     def _write(self, base, table):
         text = self.prefix + luatable.dumps(table) + self.suffix
-        final = os.path.join(self.dir, self.fprefix + base + self.ext)
+        return self._write_raw(os.path.join(self.dir, self.fprefix + base + self.ext), text)
+
+    def _write_raw(self, final, text):
         tmp = final + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
@@ -177,6 +182,39 @@ class Exchange:
                 time.sleep(0.02)
         return False
 
+    def _write_status_file(self, payload):
+        """Statusdatei schreiben, ohne sie zu ersetzen (0.5.30).
+
+        Das Spiel liest den Status im Gleichtakt bis zu 50-mal je Sekunde, die
+        Bridge schrieb ihn mehrmals je Sekunde neu (tmp + os.replace). Unter
+        Windows ist die Datei während des Ersetzens gesperrt: Das Spiel meldete
+        dann „cannot open …lanmp_status.lua: Permission denied“ – im Log
+        hundertfach und als rotes Fenster. Deshalb hat die Datei jetzt eine
+        feste Länge und wird an Ort und Stelle überschrieben (gemeinsamer
+        Zugriff, keine Sperre). Liest das Spiel genau während des Schreibens,
+        bleibt der Text gültiges Lua (der JSON-Teil steht in einer langen
+        Klammer fester Länge); die Prüfsumme ck verrät der Mod den Mischstand,
+        sie behält dann den letzten Status."""
+        payload = payload.replace("]==]", "]= =]")
+        cap = self.status_cap
+        while len(payload) > cap:
+            cap *= 2
+        self.status_cap = cap
+        body = payload + " " * (cap - len(payload))
+        ck = zlib.adler32(body.encode("ascii"))
+        text = self.prefix + "{ck=%010d,json=[==[%s]==]}" % (ck, body) + self.suffix
+        data = text.encode("utf-8")
+        final = os.path.join(self.dir, self.fprefix + "status" + self.ext)
+        try:
+            if os.path.getsize(final) == len(data):
+                with open(final, "r+b", buffering=0) as f:
+                    f.write(data)
+                return True
+        except OSError:
+            pass
+        # erste Datei oder neue Länge: einmal auf dem alten Weg
+        return self._write_raw(final, text)
+
     # Bridge -> Mod -------------------------------------------------------------
 
     def write_status(self, **fields):
@@ -187,7 +225,7 @@ class Exchange:
         if not self.ready():
             return False
         self._flush_pending()
-        return self._write("status", {"epoch": self.epoch, "json": json.dumps(self.status, ensure_ascii=False)})
+        return self._write_status_file(json.dumps(self.status, ensure_ascii=True, separators=(",", ":")))
 
     def clear_status(self):
         path = self._find("status")

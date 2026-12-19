@@ -61,6 +61,30 @@ class ExchangeTest(unittest.TestCase):
         self.assertEqual((st["epoch"], st["inSeq"]), (ex.epoch, 1))
         self.assertEqual(ex.probe["saveGames"], ["karte"])
 
+    def test_status_is_overwritten_in_place_with_checksum(self):
+        """0.5.30: Status wird nicht ersetzt (Windows-Sperre „Permission denied“),
+        sondern mit fester Länge überschrieben; ck = adler32 des JSON-Teils."""
+        import zlib
+        self.write("probe.lua", "return { lanmp = \"probe\" }\n")
+        ex = Exchange(self.dir)
+        ex.write_status(role="host", players=[{"name": "Änne"}])
+        path = os.path.join(self.dir, "status.lua")
+        size = os.path.getsize(path)
+        ino = os.stat(path).st_ino
+        ex.write_status(role="host", players=[])
+        self.assertEqual(os.path.getsize(path), size, "feste Länge")
+        self.assertEqual(os.stat(path).st_ino, ino, "dieselbe Datei, nicht ersetzt")
+        with open(path, encoding="utf-8") as f:
+            t = luatable.parse(f.read())
+        self.assertEqual(t["ck"], zlib.adler32(t["json"].encode("ascii")))
+        st = json.loads(t["json"])
+        self.assertEqual((st["epoch"], st["players"]), (ex.epoch, []))
+        # wächst der Inhalt über die Länge hinaus: einmal neu angelegt, dann wieder fest
+        ex.write_status(players=[{"name": "x" * 50}] * 200)
+        self.assertGreater(os.path.getsize(path), size)
+        st = json.loads(luatable.parse(open(path, encoding="utf-8").read())["json"])
+        self.assertEqual(len(st["players"]), 200)
+
     def test_receive_order_and_half_written_files(self):
         self.write("probe.lua", "return { lanmp = \"probe\" }\n")
         ex = Exchange(self.dir)
