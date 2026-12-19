@@ -285,6 +285,49 @@ end
 
 A.allEdgeIds = allEdgeIds
 
+-- 0.5.31: Kanten an bestimmten Knoten (Knoten-ID -> Liste der Kanten-IDs).
+-- Nur die gefragten Knoten; nil, wenn das Netz nicht lesbar ist.
+-- OFFEN: ob die Karte von getNode2SegmentMap() direkt mit der Knoten-ID
+-- indiziert werden kann, ist nicht dokumentiert – erst direkt, sonst über pairs.
+local function segmentsAtNodes(ids)
+  local m = try("getNode2SegmentMap", function()
+    return api.engine.system.streetSystem.getNode2SegmentMap()
+  end)
+  if not m then return nil end
+  local want = {}
+  for _, id in ipairs(ids) do want[id] = true end
+  local out = {}
+  local function list(segs)
+    local r, n = {}, 0
+    pcall(function() n = #segs end)
+    for i = 1, n do
+      local e = segs[i]
+      if type(e) == "number" then r[#r + 1] = e end
+    end
+    return r
+  end
+  local direct = pcall(function()
+    for _, id in ipairs(ids) do
+      local segs = m[id]
+      if segs ~= nil then out[id] = list(segs) end
+    end
+  end)
+  if not direct then out = {} end
+  local missing = false
+  for _, id in ipairs(ids) do if not out[id] then missing = true end end
+  if missing then
+    local okP = pcall(function()
+      for nid, segs in pairs(m) do
+        if want[nid] and not out[nid] then out[nid] = list(segs) end
+      end
+    end)
+    if not okP then return nil end
+  end
+  return out
+end
+
+A.segmentsAtNodes = segmentsAtNodes
+
 local function entitiesInArea(area, typ)
   if area.r >= WORLD_R then
     if typ == "BASE_EDGE" then
@@ -1150,6 +1193,39 @@ local function buildProposal(op, mode, segStyle)
         seg.comp = c
       end
     end
+    -- 0.5.31: Bestehende Knoten, an denen danach keine Kante mehr hängt, mit
+    -- entfernen (SimpleStreetProposal.nodesToRemove). Die Werkzeuge des Spiels
+    -- tun das (bei MPFever in jedem übertragenen Vorschlag zu sehen); ohne
+    -- lehnte das Spiel im Test 0.5.30 jeden Vorschlag mit "Unknown exception"
+    -- ab, der einen Knoten ohne Kanten zurückließ (Straßenübergang: Knoten 8634;
+    -- Abriss der Gleiskette 26476/26475), alle anderen gingen durch.
+    -- Nur wenn die Kanten am Knoten sicher lesbar sind.
+    local orphans, orphanSet = {}, {}
+    if #edgesToRemove > 0 and #touchedList > 0 then
+      local segsAt = segmentsAtNodes(touchedList)
+      if segsAt then
+        local usedByNew = {}
+        for _, seg in ipairs(edgesToAdd) do
+          pcall(function()
+            local c = seg.comp
+            usedByNew[c.node0] = true
+            usedByNew[c.node1] = true
+          end)
+        end
+        for _, id in ipairs(touchedList) do
+          local segs = segsAt[id]
+          if segs and not usedByNew[id] then
+            local left = 0
+            for _, e in ipairs(segs) do if not removed[e] then left = left + 1 end end
+            if left == 0 then orphans[#orphans + 1] = id; orphanSet[id] = true end
+          end
+        end
+      end
+    end
+    if #orphans > 0 then
+      local okR, errR = pcall(function() sp.nodesToRemove = orphans end)
+      note("nodesToRemove", okR, errR)
+    end
     sp.nodesToAdd = nodesToAdd
     sp.edgesToAdd = edgesToAdd
     sp.edgesToRemove = edgesToRemove
@@ -1158,7 +1234,8 @@ local function buildProposal(op, mode, segStyle)
     local configs = {}
     for _, id in ipairs(touchedList) do
       local okC, nc = pcall(api.engine.getComponent, id, CT("BASE_NODE_CONFIG"))
-      if okC and nc then configs[#configs + 1] = id end
+      -- wie bei MPFever: entfernte Knoten nicht zusätzlich in nodeConfigsToRemove
+      if okC and nc and not orphanSet[id] then configs[#configs + 1] = id end
     end
     if #configs > 0 then
       local okN, errN = pcall(function() sp.nodeConfigsToRemove = configs end)
@@ -1251,6 +1328,7 @@ local function buildProposal(op, mode, segStyle)
       if #objToAdd + #objToRemove > 0 then
         dump[#dump + 1] = string.format("Kanten-Objekte: %d neu, %d weg", #objToAdd, #objToRemove)
       end
+      if #orphans > 0 then dump[#dump + 1] = "Knoten weg (ohne Kanten): " .. table.concat(orphans, ",") end
       if #configs > 0 then dump[#dump + 1] = "Knoten-Konfigurationen weg: " .. table.concat(configs, ",") end
       for _, c in ipairs(consAdd) do dump[#dump + 1] = "Bauwerk neu " .. tostring(c.fileName) end
       for _, id in ipairs(consRemove) do dump[#dump + 1] = "Bauwerk weg " .. tostring(id) end
@@ -1258,8 +1336,8 @@ local function buildProposal(op, mode, segStyle)
     local cons = {}
     for _, c in ipairs(op.consAdd or {}) do cons[#cons + 1] = describeCon(c) end
     for _, u in ipairs(op.consUpdate or {}) do cons[#cons + 1] = "Ausbau " .. describeCon(u) end
-    return proposal, string.format("%d Knoten, %d Kanten neu, %d weg, %d Objekte, %d Bauwerke%s; Vorlagen: %s",
-      #nodesToAdd, #edgesToAdd, #edgesToRemove, #objToAdd, #consAdd,
+    return proposal, string.format("%d Knoten%s, %d Kanten neu, %d weg, %d Objekte, %d Bauwerke%s; Vorlagen: %s",
+      #nodesToAdd, #orphans > 0 and (" (" .. #orphans .. " weg)") or "", #edgesToAdd, #edgesToRemove, #objToAdd, #consAdd,
       #cons > 0 and (" [" .. table.concat(cons, "; ") .. "]") or "", table.concat(templates, ", ")), dump
 end
 

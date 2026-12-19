@@ -720,6 +720,81 @@ check(res == true and csp and #csp.edgesToAdd == 1 and #csp.nodesToAdd == 2 and 
 api.type.SimpleProposal, api.type.SegmentAndEntity, api.type.NodeAndEntity = origSP, origSeg, origNode
 api.cmd.sendCommand = origSend
 
+-- 0.5.31: Abriss lässt keinen Knoten ohne Kanten zurück (nodesToRemove).
+-- Netz: Knoten 1 (0/0) – Kante 10 – Knoten 2 (100/0) – Kante 11 – Knoten 3 (200/0)
+do
+  local net = {
+    [1] = { BASE_NODE = { position = { x = 0, y = 0, z = 0 } } },
+    [2] = { BASE_NODE = { position = { x = 100, y = 0, z = 0 } }, BASE_NODE_CONFIG = {} },
+    [3] = { BASE_NODE = { position = { x = 200, y = 0, z = 0 } }, BASE_NODE_CONFIG = {} },
+    [10] = { BASE_EDGE = { node0 = 1, node1 = 2, position0 = { x = 0, y = 0, z = 0 }, position1 = { x = 100, y = 0, z = 0 },
+      objects = {} } },
+    [11] = { BASE_EDGE = { node0 = 2, node1 = 3, position0 = { x = 100, y = 0, z = 0 }, position1 = { x = 200, y = 0, z = 0 },
+      objects = {} } },
+  }
+  local seg2node = { [1] = { 10 }, [2] = { 10, 11 }, [3] = { 11 } }
+  local origGet3 = api.engine.getComponent
+  api.engine.getComponent = function(id, typ)
+    local e = net[id]
+    if e then
+      for k, v in pairs(e) do if api.type.ComponentType[k] == typ or k == typ then return v end end
+      return nil
+    end
+    return origGet3(id, typ)
+  end
+  api.engine.util.octree = { findEntitiesInCircle = function(c, r, typ)
+    local out = {}
+    for id, e in pairs(net) do
+      if (typ == "BASE_NODE" or typ == api.type.ComponentType.BASE_NODE) and e.BASE_NODE then out[#out + 1] = id end
+      if (typ == "BASE_EDGE" or typ == api.type.ComponentType.BASE_EDGE) and e.BASE_EDGE then out[#out + 1] = id end
+    end
+    table.sort(out)
+    return out
+  end }
+  local sys = api.engine.system
+  local hadSS = rawget(sys, "streetSystem")
+  rawset(sys, "streetSystem", { getNode2SegmentMap = function() return seg2node end })
+  local origSP3, origSeg3, origNode3 = api.type.SimpleProposal, api.type.SegmentAndEntity, api.type.NodeAndEntity
+  api.type.SimpleProposal = { new = function() return { streetProposal = {} } end }
+  api.type.SegmentAndEntity = { new = function() return { comp = {}, playerOwned = {}, streetEdge = {} } end }
+  api.type.NodeAndEntity = { new = function() return { comp = {} } end }
+  local got
+  api.cmd.makeWorldBuildProposalCmd = function(proposal) got = proposal; return { kind = "build" } end
+  api.cmd.sendCommand = function(c, cb) if cb then cb({}, true) end end
+  local G21 = freshApi()
+  local function rm(x0, x1) return { p0 = { x = x0, y = 0, z = 0 }, p1 = { x = x1, y = 0, z = 0 } } end
+  local function ids(t) local r = {}; for i, v in ipairs(t or {}) do r[i] = tostring(v) end; return table.concat(r, ",") end
+  -- Kante 11 weg: Knoten 3 hängt danach an nichts mehr, Knoten 2 noch an Kante 10
+  res, resErr, got = nil, nil, nil
+  G21.applyBuild({ edgesRemove = { rm(100, 200) } }, function(ok, e) res, resErr = ok, e end)
+  local gsp = got and got.streetProposal
+  check(res == true and gsp and ids(gsp.edgesToRemove) == "11" and ids(gsp.nodesToRemove) == "3"
+    and ids(gsp.nodeConfigsToRemove) == "2",
+    "Abriss: Knoten ohne Kanten in nodesToRemove (nicht zusätzlich in nodeConfigsToRemove), " ..
+    "Knoten mit verbleibender Kante bleibt – weg: " .. ids(gsp and gsp.nodesToRemove) ..
+    ", Konfig: " .. ids(gsp and gsp.nodeConfigsToRemove) .. (resErr and (" – " .. resErr) or ""))
+  -- Kante 11 durch eine neue Kante 100–200 ersetzen (Übergang/Ausbau): Knoten 3 wird weiter genutzt
+  res, resErr, got = nil, nil, nil
+  local repl = street(100, 200)
+  repl.data.template = "street/lanes.lua"
+  G21.applyBuild({ edgesRemove = { rm(100, 200) }, edgesAdd = { repl } }, function(ok, e) res, resErr = ok, e end)
+  gsp = got and got.streetProposal
+  check(res == true and gsp and #(gsp.nodesToRemove or {}) == 0 and #gsp.edgesToAdd == 1,
+    "Ersatzkante: weiter genutzter Knoten wird nicht entfernt – weg: " .. ids(gsp and gsp.nodesToRemove) ..
+    (resErr and (" – " .. resErr) or ""))
+  -- Netz nicht lesbar: nichts entfernen (lieber wie bisher)
+  rawset(sys, "streetSystem", { getNode2SegmentMap = function() error("nicht erlaubt") end })
+  res, resErr, got = nil, nil, nil
+  G21.applyBuild({ edgesRemove = { rm(100, 200) } }, function(ok, e) res, resErr = ok, e end)
+  gsp = got and got.streetProposal
+  check(gsp and gsp.nodesToRemove == nil, "unlesbares Netz: keine Knoten entfernt")
+  rawset(sys, "streetSystem", hadSS)
+  api.engine.getComponent = origGet3
+  api.engine.util.octree = nil
+  api.type.SimpleProposal, api.type.SegmentAndEntity, api.type.NodeAndEntity = origSP3, origSeg3, origNode3
+  api.cmd.sendCommand = origSend
+end
+
 pushes = {}
 script.guiHandleEvent({}, stateRO, {}, "", "lanmp_ui", "diagnose", nil)
 check(pushes[1] and pushes[1].name == "lanmpDiag" and type(pushes[1].param) == "table",
