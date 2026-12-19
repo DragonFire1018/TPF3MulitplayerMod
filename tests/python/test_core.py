@@ -117,8 +117,10 @@ class HostCoreTest(unittest.TestCase):
         pid, _ = self.join_and_sync()
         self.assertEqual(core.tick(), [])
         self.clock.t += 29 * 60
+        core.handle(pid, {"t": "presence"})       # die Mod meldet sich laufend (alle 0,2 s)
         self.assertEqual(core.tick(), [])
         self.clock.t += 2 * 60
+        core.handle(pid, {"t": "presence"})
         out = core.tick()
         self.assertIn("save_request", types(out, HOST_PID))
         self.assertFalse(core.players[pid].active)
@@ -127,8 +129,9 @@ class HostCoreTest(unittest.TestCase):
     def test_world_sync_off(self):
         core = HostCore("Anna", clock=self.clock, world_sync_minutes=0)
         self.core = core
-        self.join_and_sync()
+        pid, _ = self.join_and_sync()
         self.clock.t += 10 * 3600
+        core.handle(pid, {"t": "presence"})       # die Mod meldet sich laufend (alle 0,2 s)
         self.assertEqual(core.tick(), [])
 
     def test_resync_request_with_reason(self):
@@ -754,6 +757,75 @@ class HostKeepsTest(unittest.TestCase):
         self.assertIn("save_request", types(out, HOST_PID), "zurück: Karte wird übertragen")
         self.assertFalse(p.left_game)
 
+    def joined_and_running(self):
+        """Ben hat per Abgleich die Karte geladen (sync_token bleibt stehen) – Gleichtakt läuft."""
+        ben = self.core.join("Ben")[0]
+        out = self.core.start_game()
+        token = [m for m in to(out, HOST_PID) if m["t"] == "save_request"][0]["token"]
+        self.core.handle(ben, {"t": "presence"})
+        self.clock.t += 2
+        self.core.on_save_ready(self.clock.t)
+        self.core.handle(HOST_PID, {"t": "saved", "ok": True, "name": SAVE_NAME,
+                                    "sync": {"inst": "h1", "lseq": 3, "gseq": 0}})
+        self.core.sync_files_sent(ben)
+        self.core.handle(ben, {"t": "hello", "active": True, "token": token})
+        self.assertEqual(self.core.step_phase, "run")
+        return ben
+
+    def test_crashed_player_after_sync_is_detected_and_gets_no_map(self):
+        """0.5.33 (Protokoll 0.5.32): Absturz des Beitretenden – vorher blieb er
+        „im Spiel“, nach 30 s kam ein Abgleich und die Karte ging an ihn."""
+        ben = self.joined_and_running()
+        p = self.core.players[ben]
+        self.assertIsNotNone(p.sync_token)          # bleibt nach dem Laden stehen
+        out = []
+        for _ in range(40):                          # 40 s: nur der Gastgeber meldet sich
+            self.clock.t += 1
+            self.core.handle(HOST_PID, {"t": "presence"})
+            out += self.core.tick()
+        self.assertTrue(p.left_game)
+        self.assertFalse(p.active)
+        self.assertIn("Spiel verlassen", p.state())
+        self.assertEqual(self.core.step_phase, "run", "kein Abgleich für alle")
+        self.assertNotIn("save_request", types(out, HOST_PID))
+        self.assertEqual(self.core.waiting_for_save(), [])
+        self.assertNotIn(ben, self.core._step_participants())
+        # Zurück im Spiel: Karte wird geholt
+        out = self.core.handle(ben, {"t": "hello", "active": False})
+        self.assertIn("save_request", types(out, HOST_PID))
+        self.assertFalse(p.left_game)
+
+    def test_crash_while_waiting_for_map_drops_player_from_sync(self):
+        ben = self.joined_and_running()
+        p = self.core.players[ben]
+        self.core.handle(ben, {"t": "presence"})
+        self.core.sync_all("Test")
+        self.assertEqual(self.core.step_phase, "sync")
+        out = []
+        for _ in range(25):                          # Ben schweigt, bevor die Karte da ist
+            self.clock.t += 1
+            self.core.handle(HOST_PID, {"t": "presence"})
+            out += self.core.tick()
+        self.assertTrue(p.left_game)
+        self.assertEqual(self.core.waiting_for_save(), [], "Karte wird nicht mehr an ihn geschickt")
+        self.assertNotEqual(self.core.step_phase, "sync")
+
+    def test_loading_player_may_stay_silent_longer(self):
+        ben = self.joined_and_running()
+        p = self.core.players[ben]
+        self.core.handle(ben, {"t": "presence"})
+        self.core.sync_all("Test")
+        self.clock.t += 2
+        self.core.on_save_ready(self.clock.t)
+        self.core.sync_files_sent(ben)
+        for _ in range(120):                         # lädt 2 min – das ist normal
+            self.clock.t += 1
+            self.core.tick()
+        self.assertFalse(p.left_game)
+        self.clock.t += 300
+        self.core.tick()
+        self.assertTrue(p.left_game)
+
 
 class StepLockstepTest(unittest.TestCase):
     """Schritt-Lockstep: Abgleich mit Neuladen beim Gastgeber, Runden, Aktionen
@@ -824,12 +896,14 @@ class StepLockstepTest(unittest.TestCase):
         resent = []
         for _ in range(28):                       # 7 s: einmal erneut schicken
             self.clock.t += 0.25
+            self.core.handle(ben, {"t": "presence"})   # Spiel läuft noch, nur die Runde hängt
             resent += [m for p, m in self.core.tick() if p == ben and m["t"] == "turn"]
         self.assertEqual([m["n"] for m in resent], [1])
         self.assertEqual(self.core.step_phase, "run")
         out = []
         for _ in range(110):                      # gut 30 s: Abgleich statt ewig warten
             self.clock.t += 0.25
+            self.core.handle(ben, {"t": "presence"})
             out += self.core.tick()
         self.assertIn("step_pause", types(out, ben))
         self.assertEqual(self.core.step_phase, "sync")
@@ -888,6 +962,8 @@ class StepLockstepTest(unittest.TestCase):
         self.core.handle(ben, {"t": "speed_request", "speed": 0})
         for _ in range(200):                      # 50 s Pause
             self.clock.t += 0.25
+            self.core.handle(ben, {"t": "presence"})   # auch pausiert meldet sich die Mod
+            self.core.handle(HOST_PID, {"t": "presence"})
             self.assertEqual(self.core.tick(), [])
         self.core.handle(ben, {"t": "speed_request", "speed": 1})
         self.assertEqual(self.turn()[0]["n"], 2)

@@ -726,15 +726,15 @@ check(res == true and csp and #csp.edgesToAdd == 1 and #csp.nodesToAdd == 2 and 
 -- auch bei Kanten-Nummern ab -1001 (Spiel-Log 0.5.31, proposal_util.cpp:206)
 do
   local G32 = freshApi()
-  local seenEo, seenIds = {}, {}
+  local seenEo, seenIds, splitTries = {}, {}, 0
   api.cmd.makeWorldBuildProposalCmd = function(proposal)
     local sp = proposal.streetProposal
-    local n = #sp.edgesToAdd
-    if sp.edgesToAdd[1] and sp.edgesToAdd[1].entity > -1000 then error("Unknown exception") end
-    for _, eo in ipairs(sp.edgeObjectsToAdd or {}) do
-      seenEo[#seenEo + 1] = eo.edgeEntity
-      if not (eo.edgeEntity < 0 and eo.edgeEntity >= -n) then error("Unknown exception") end
+    -- 0.5.32-Absturz: Kanten-Objekt in einem "split"-Vorschlag (Kanten ab -1001)
+    if sp.edgesToAdd[1] and sp.edgesToAdd[1].entity <= -1000 then
+      splitTries = splitTries + 1
+      error("Unknown exception")
     end
+    for _, eo in ipairs(sp.edgeObjectsToAdd or {}) do seenEo[#seenEo + 1] = eo.edgeEntity end
     seenIds[#seenIds + 1] = sp.edgesToAdd[1] and sp.edgesToAdd[1].entity
     return { kind = "build" }
   end
@@ -744,9 +744,10 @@ do
   s2.data.template = "street/lanes.lua"
   G32.applyBuild({ edgesAdd = { s2 }, objectsAdd = { { p0 = s2.p0, p1 = s2.p1, param = 0.5, left = false,
     model = "signal.mdl", kind = "SIGNAL" } } }, function(ok, e) res, resErr = ok, e end)
-  check(res == true and seenIds[#seenIds] == -1001 and seenEo[#seenEo] == -1,
-    "Split-Nummerierung: Signal verweist auf Kante -1 (Stelle), Kante selbst -1001 (" ..
-    tostring(seenIds[#seenIds]) .. "/" .. tostring(seenEo[#seenEo]) .. ")" .. (resErr and (" – " .. resErr) or ""))
+  check(res == true and splitTries == 0 and seenIds[#seenIds] == -1 and seenEo[#seenEo] == -1,
+    "Kanten-Objekt auf neuer Kante: nie \"split\", Signal verweist auf Kante -1 (" ..
+    tostring(splitTries) .. "/" .. tostring(seenIds[#seenIds]) .. "/" .. tostring(seenEo[#seenEo]) .. ")" ..
+    (resErr and (" – " .. resErr) or ""))
 end
 api.type.SimpleProposal, api.type.SegmentAndEntity, api.type.NodeAndEntity = origSP, origSeg, origNode
 api.cmd.sendCommand = origSend

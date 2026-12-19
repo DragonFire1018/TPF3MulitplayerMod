@@ -54,6 +54,7 @@ MOD_MESSAGES = {"hello", "presence", "sync_check", "op", "ack", "applyResult", "
                 "tpos", "tlate"}
 MOD_TIMEOUT = 10.0           # so lange ohne Nachricht der Mod gilt sie als getrennt
 MOD_LEFT_TIMEOUT = 20.0      # s: schweigt die Mod eines Mitspielers im laufenden Spiel so lange, hat er das Spiel verlassen
+SYNC_LOAD_TIMEOUT = 300.0    # s: so lange darf ein Mitspieler nach der Übertragung schweigen (Karte laden)
 KNOWN_OPS = {"build", "fleet"}
 
 COLORS = [
@@ -285,6 +286,8 @@ class Player:
         self.sync_requested_at = None
         self.save_mtime = None       # Zeitpunkt des übertragenen Spielstands
         self.files_sent = False
+        self.files_sent_at = None
+        self.sync_from_game = False  # war beim Start des Abgleichs im Spiel (0.5.33)
         self.mod_seen = False
         self.mod_last = None         # Zeitpunkt der letzten Nachricht der Mod
         self.mod_version = None
@@ -301,7 +304,7 @@ class Player:
         if not self.connected:
             return "offline"
         if self.left_game and not self.active and not self.sync_token:
-            return "Spiel verlassen – bekommt beim Zurückkommen die Karte"
+            return "Spiel verlassen (geschlossen/abgestürzt) – bekommt beim Zurückkommen die Karte"
         if self.active:
             return "im Spiel"
         if self.sync_token:
@@ -604,6 +607,7 @@ class HostCore:
 
     def _start_sync_one(self, pid, token=None):
         p = self.players[pid]
+        p.sync_from_game = p.active and p.mod_last is not None and not p.mod_lost
         p.active = False
         p.sync_token = token or uuid.uuid4().hex[:16]
         p.sync_requested_at = self.clock()
@@ -653,6 +657,7 @@ class HostCore:
         if not p or not p.connected:
             return []
         p.files_sent = True
+        p.files_sent_at = self.clock()
         self.log(f"Karte an {p.name} übertragen")
         return [(pid, {"t": "sync_ready", "token": p.sync_token, "name": SAVE_NAME})] + self._broadcast_players()
 
@@ -807,24 +812,55 @@ class HostCore:
             self.log(f"Mod von {p.name} antwortet nicht mehr (Spiel beendet, im Menü oder hängt?)")
         out = []
         for p in self.players.values():
-            if (p.pid == HOST_PID or not p.connected or not p.active or p.sync_token or p.left_game
-                    or p.mod_last is None or now - p.mod_last <= MOD_LEFT_TIMEOUT):
+            if p.pid == HOST_PID or not p.connected or p.left_game or p.mod_last is None:
                 continue
-            if self.step_mode and self.step_phase not in (None, "run"):
-                continue          # im Abgleich schweigt die Mod beim Laden
-            out += self._left_game(p)
+            silent = now - p.mod_last
+            if p.active:
+                # 0.5.33: der Merker sync_token bleibt nach dem Laden stehen – er
+                # schaltete die Erkennung bisher ganz ab (abgestürzter Mitspieler
+                # wurde nie als „Spiel verlassen“ erkannt)
+                if silent <= MOD_LEFT_TIMEOUT:
+                    continue
+                if self.step_mode and self.step_phase not in (None, "run"):
+                    continue
+                out += self._left_game(p, silent)
+            elif p.sync_token and self.started:
+                # Wartet auf die Karte: Bis zur Übertragung läuft sein Spiel weiter
+                # (die Mod meldet sich); danach lädt er und darf länger schweigen.
+                if p.files_sent:
+                    since = max(p.mod_last, p.files_sent_at or 0)
+                    if now - since > SYNC_LOAD_TIMEOUT:
+                        out += self._left_game(p, now - since)
+                elif p.sync_from_game and silent > MOD_LEFT_TIMEOUT:
+                    out += self._left_game(p, silent)
         return out
 
-    def _left_game(self, p):
+    def _left_game(self, p, silent=MOD_LEFT_TIMEOUT):
+        """Das Spiel dieses Mitspielers ist zu (beendet, abgestürzt, Hauptmenü).
+        0.5.33: Er fällt auch aus einem laufenden Abgleich heraus – die Karte
+        wird nicht mehr an ihn geschickt, und der Gleichtakt wartet nicht auf ihn."""
         p.left_game = True
         p.active = False
-        self.log(f"{p.name} hat das Spiel verlassen (Mod antwortet seit {MOD_LEFT_TIMEOUT:.0f} s nicht) – "
-                 "es geht ohne ihn weiter; kommt er zurück, bekommt er die aktuelle Karte")
+        p.sync_token = None
+        p.save_mtime = None
+        p.files_sent = False
+        self.log(f"{p.name} hat das Spiel verlassen (Mod antwortet seit {silent:.0f} s nicht – Spiel "
+                 "geschlossen oder abgestürzt) – es geht ohne ihn weiter; kommt er zurück, bekommt er "
+                 "die aktuelle Karte")
         out = self._broadcast_players()
-        out += self._info_all(f"{p.name} hat das Spiel verlassen (keine Antwort mehr).", exclude=p.pid)
-        if self.step_mode and self.step:
-            self.step["done"].pop(p.pid, None)
-        if not self.step_mode:
+        out += self._info_all(f"{p.name} hat das Spiel verlassen (geschlossen oder abgestürzt).", exclude=p.pid)
+        if self.step_mode:
+            if self.step:
+                self.step["done"].pop(p.pid, None)
+                for key in ("gt", "grant", "grant_at", "grant_speed", "busy", "moved"):
+                    if isinstance(self.step.get(key), dict):
+                        self.step[key].pop(p.pid, None)
+                if (self.step.get("stall") or {}).get("pid") == p.pid:
+                    self.step["stall"] = None
+            if self.step_phase in ("sync", "hostload"):
+                self.step_targets = [pid for pid in self.step_targets if pid != p.pid]
+                out += self._step_after_sync()
+        else:
             out += self._maybe_unpause()
         return out
 
@@ -1147,7 +1183,8 @@ class HostCore:
 
     def _step_sync(self, reason):
         """Alle Mitspieler laden die Karte des Gastgebers, danach der Gastgeber selbst."""
-        targets = self._others(HOST_PID)
+        # 0.5.33: wer das Spiel geschlossen hat, bekommt keine Karte (erst wenn er zurückkommt)
+        targets = [pid for pid in self._others(HOST_PID) if not self.players[pid].left_game]
         self.step = None
         self.last_world_sync = self.clock()
         if not targets:
@@ -1188,7 +1225,8 @@ class HostCore:
         if self.step_phase != "sync":
             return []
         targets = [pid for pid in self.step_targets
-                   if pid in self.players and self.players[pid].connected]
+                   if pid in self.players and self.players[pid].connected
+                   and not self.players[pid].left_game]
         self.step_targets = targets
         if any(not self.players[pid].active for pid in targets):
             return []
@@ -1356,6 +1394,8 @@ class HostCore:
             return []
         waited = now - stall["since"]
         name = self.players[pid].name
+        if self.players[pid].mod_lost:
+            return []     # Mod schweigt: _check_mods nimmt ihn heraus, kein Abgleich für alle
         if waited > STEP_STALL_SYNC:
             self.step_stats["stalls"] = self.step_stats.get("stalls", 0) + 1
             self.log(f"Schritt-Lockstep: {name} hat Runde {done + 1} seit {waited:.0f} s nicht gemeldet")
@@ -1505,6 +1545,8 @@ class HostCore:
         waited = now - stall["since"]
         name = self.players[pid].name
         what = "meldet keine Spielzeit" if gt is None else f"steht bei Spielzeit {gt / 1000.0:.1f} s"
+        if self.players[pid].mod_lost:
+            return []     # Mod schweigt (Spiel zu?): _check_mods nimmt ihn heraus, kein Abgleich
         if waited > STEP_STALL_SYNC:
             self.step_stats["stalls"] = self.step_stats.get("stalls", 0) + 1
             self.log(f"Gleichtakt: {name} {what} – seit {waited:.0f} s")

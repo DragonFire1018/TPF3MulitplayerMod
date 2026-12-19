@@ -1162,13 +1162,12 @@ local function buildProposal(op, mode, segStyle)
         else kindCode = EOT and (x.left and EOT.STOP_LEFT or EOT.STOP_RIGHT) end
         refs[#refs + 1] = { -400000000 - #objToAdd, kindCode }
         local eo = api.type.SimpleStreetProposal.EdgeObject.new()
-        -- 0.5.32: Das Spiel prüft edgeEntity gegen die Stelle der Kante in
-        -- edgesToAdd (Spiel-Log 0.5.31, proposal_util.cpp:206: "edgeEntity <
-        -- 0 && edgeEntity >= -addedSegments.size()"). Bei "split" (Kanten ab
-        -- -1001) scheiterte darum jeder Vorschlag mit Kanten-Objekten. Die
-        -- Kanten werden in Vergabe-Reihenfolge angehängt: -1001 ist die erste.
-        -- OFFEN: dass -k die k-te neue Kante meint, folgt nur aus dieser Prüfung.
-        eo.edgeEntity = (mode == "split" and t.id <= -1001) and (t.id + 1000) or t.id
+        -- 0.5.33: wieder die Kanten-ID selbst. Die 0.5.32-Umrechnung (-1001 ->
+        -- -1) bestand die Prüfung in proposal_util.cpp:206, ließ das Spiel
+        -- beim Beitretenden aber im Probelauf abstürzen (Spiel-Log 0.5.32,
+        -- Weiche mit Signal). Vorschläge mit Objekten auf neuen Kanten laufen
+        -- darum nur noch mit fortlaufender Nummerierung (sendBuild, ohne "split").
+        eo.edgeEntity = t.id
         eo.param = x.param
         eo.left = x.left and true or false
         eo.oneWay = x.oneWay and true or false
@@ -1489,6 +1488,20 @@ local function sendBuild(op, cb)
   for _, v in ipairs(VARIANTS) do if v.name ~= goodVariant then order[#order + 1] = v end end
   local errors, rejected = {}, {}
   local hasEdges = #(op.edgesAdd or {}) > 0 or #(op.objectsAdd or {}) > 0 or #(op.objectsRemove or {}) > 0
+  -- 0.5.33: Objekte (Signale, Haltestellen) auf neuen Kanten verweisen per
+  -- edgeEntity auf die Kante. Mit "split" (Kanten ab -1001) stürzte das Spiel
+  -- im Probelauf ab (Spiel-Log 0.5.32), mit der Stelle der Kante ebenfalls –
+  -- solche Vorschläge also nie mit "split".
+  local edgeObjects = false
+  for _, e in ipairs(op.edgesAdd or {}) do
+    if e.objects and #e.objects > 0 then edgeObjects = true end
+  end
+  if #(op.objectsAdd or {}) > 0 then edgeObjects = true end
+  if edgeObjects then
+    local r = {}
+    for _, v in ipairs(order) do if v.ids ~= "split" then r[#r + 1] = v end end
+    order = r
+  end
   -- ohne Kanten (nur Bauwerke) ändern Bauart und Nummerierung nichts: nur die Kontexte probieren
   if not hasEdges then
     local seen, r = {}, {}
